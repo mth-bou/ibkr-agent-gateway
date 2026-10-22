@@ -60,6 +60,18 @@ pub enum PaperBrokerChoice {
 /// Top-level commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Diagnose a deployed OAuth MCP endpoint using a dedicated health-only token.
+    CompatProbe {
+        /// Canonical public HTTPS MCP resource URL.
+        #[arg(long)]
+        endpoint: String,
+        /// Expected OAuth issuer URL; never discovered from untrusted input.
+        #[arg(long)]
+        issuer: String,
+        /// Environment variable containing a dedicated health-only OAuth token.
+        #[arg(long)]
+        token_env: String,
+    },
     /// Gateway health.
     Health,
     /// Broker backend commands.
@@ -651,6 +663,14 @@ pub async fn run_from_args(
 
 /// Runs the parsed CLI.
 pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> {
+    if let Command::CompatProbe {
+        endpoint,
+        issuer,
+        token_env,
+    } = &cli.command
+    {
+        return commands::compat::run(endpoint, issuer, token_env, cli.json).await;
+    }
     if let Command::Sidecar { command } = &cli.command
         && let Some(result) = commands::sidecar::network_command(command).await
     {
@@ -673,6 +693,11 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
     }
 
     let result = match &cli.command {
+        Command::CompatProbe {
+            endpoint,
+            issuer,
+            token_env,
+        } => commands::compat::run(endpoint, issuer, token_env, cli.json).await,
         Command::Health => commands::health::run(cli.json),
         Command::KillSwitch { command } => {
             commands::kill_switch::run(
@@ -1134,6 +1159,7 @@ struct CommandAuditMetadata<'a> {
 
 fn command_audit_metadata(command: &Command) -> Option<CommandAuditMetadata<'_>> {
     match command {
+        Command::CompatProbe { .. } => None,
         Command::KillSwitch { command } => Some(meta(
             "ibkr_kill_switch_control",
             match command {

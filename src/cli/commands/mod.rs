@@ -5,6 +5,7 @@ pub mod accounts;
 pub mod approvals;
 pub mod audit;
 pub mod backend;
+pub mod compat;
 pub mod contracts;
 pub mod health;
 pub mod kill_switch;
