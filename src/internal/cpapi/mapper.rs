@@ -13,17 +13,16 @@ use time::OffsetDateTime;
 /// Maps a CPAPI session response into a safe domain status.
 #[must_use]
 pub fn map_session_response(response: CpapiSessionResponse) -> BrokerSessionStatus {
-    let (status, error_code, user_action) = if response.authenticated {
+    let (status, error_code, user_action) = if response.authenticated
+        && response.competing != Some(true)
+        && response.connected != Some(false)
+    {
         (BrokerSessionVisibility::Usable, None, None)
     } else {
         (
             BrokerSessionVisibility::ManualActionRequired,
             Some(ErrorCode::BrokerSessionRequired),
-            Some(
-                response
-                    .message
-                    .unwrap_or_else(|| "Complete broker login manually".to_string()),
-            ),
+            Some("Complete broker login manually".to_string()),
         )
     };
 

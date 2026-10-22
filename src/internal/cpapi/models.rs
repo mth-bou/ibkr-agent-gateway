@@ -9,6 +9,8 @@ pub struct CpapiSessionResponse {
     pub authenticated: bool,
     /// Whether manual action is required.
     pub competing: Option<bool>,
+    /// Whether the brokerage connection is established, when reported.
+    pub connected: Option<bool>,
     /// Safe status message.
     pub message: Option<String>,
 }
@@ -33,12 +35,15 @@ pub struct CpapiAccountsResponse {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CpapiAccount {
     /// Raw broker account id.
+    #[serde(alias = "accountId")]
     pub account_id: String,
     /// Optional display label.
+    #[serde(alias = "accountAlias")]
     pub account_label: Option<String>,
     /// Account mode.
     pub account_mode: Option<String>,
     /// Base currency.
+    #[serde(alias = "currency")]
     pub base_currency: Option<String>,
 }
 

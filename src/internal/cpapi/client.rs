@@ -68,17 +68,33 @@ impl ClientPortalClient {
 
     /// Calls the session status endpoint family.
     pub async fn session_status(&self) -> Result<CpapiSessionResponse, GatewayError> {
-        self.get_json(&["iserver", "auth", "status"], &[]).await
+        self.post_json(&["iserver", "auth", "status"], &serde_json::json!({}))
+            .await
     }
 
     /// Calls the keepalive endpoint family.
     pub async fn tickle(&self) -> Result<CpapiTickleResponse, GatewayError> {
-        self.get_json(&["tickle"], &[]).await
+        let response: serde_json::Value =
+            self.post_json(&["tickle"], &serde_json::json!({})).await?;
+        let status: CpapiSessionResponse = serde_json::from_value(
+            response
+                .pointer("/iserver/authStatus")
+                .cloned()
+                .ok_or_else(invalid_broker_response)?,
+        )
+        .map_err(map_json_error)?;
+        Ok(CpapiTickleResponse {
+            ok: status.authenticated
+                && status.competing != Some(true)
+                && status.connected != Some(false),
+            message: None,
+        })
     }
 
     /// Calls the account discovery endpoint family.
     pub async fn accounts(&self) -> Result<CpapiAccountsResponse, GatewayError> {
-        self.get_json(&["portfolio", "accounts"], &[]).await
+        let accounts = self.get_json(&["portfolio", "accounts"], &[]).await?;
+        Ok(CpapiAccountsResponse { accounts })
     }
 
     /// Calls the account summary endpoint family.
@@ -86,14 +102,30 @@ impl ClientPortalClient {
         &self,
         account_id: &str,
     ) -> Result<CpapiJsonResponse, GatewayError> {
-        self.get_json(&["portfolio", account_id, "summary"], &[])
-            .await
+        let value = self
+            .get_json(&["portfolio", account_id, "summary"], &[])
+            .await?;
+        Ok(CpapiJsonResponse { value })
     }
 
     /// Calls the positions endpoint family.
     pub async fn positions(&self, account_id: &str) -> Result<CpapiJsonResponse, GatewayError> {
-        self.get_json(&["portfolio", account_id, "positions"], &[])
-            .await
+        let mut positions = Vec::new();
+        // Never silently return a truncated portfolio if the broker fails to terminate paging.
+        for page in 0..100 {
+            let page = page.to_string();
+            let batch: Vec<serde_json::Value> = self
+                .get_json(&["portfolio", account_id, "positions", &page], &[])
+                .await?;
+            let complete = batch.len() < 100;
+            positions.extend(batch);
+            if complete {
+                return Ok(CpapiJsonResponse {
+                    value: serde_json::Value::Array(positions),
+                });
+            }
+        }
+        Err(invalid_broker_response())
     }
 
     /// Calls the portfolio snapshot endpoint family.
@@ -101,8 +133,11 @@ impl ClientPortalClient {
         &self,
         account_id: &str,
     ) -> Result<CpapiJsonResponse, GatewayError> {
-        self.get_json(&["portfolio", account_id, "snapshot"], &[])
-            .await
+        let summary = self.account_summary(account_id).await?.value;
+        let positions = self.positions(account_id).await?.value;
+        Ok(CpapiJsonResponse {
+            value: serde_json::json!({ "account_id": account_id, "summary": summary, "positions": positions }),
+        })
     }
 
     /// Calls the contract search endpoint family.
@@ -478,6 +513,15 @@ fn map_json_error(_error: serde_json::Error) -> GatewayError {
     )
 }
 
+fn invalid_broker_response() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::BrokerResponseInvalid,
+        "Client Portal Gateway response is incomplete or invalid",
+        true,
+        Some("Retry or inspect broker response safely".to_string()),
+    )
+}
+
 fn map_body_too_large() -> GatewayError {
     GatewayError::new(
         ErrorCode::BrokerResponseInvalid,
@@ -541,6 +585,115 @@ mod tests {
         };
 
         assert_eq!(empty.code, control.code);
+        Ok(())
+    }
+    // Broker fixtures follow the official Web API v1 endpoint reference,
+    // not the normalized payloads used by FakeBackend.
+    async fn mock_client()
+    -> Result<(wiremock::MockServer, ClientPortalClient), Box<dyn std::error::Error>> {
+        let server = wiremock::MockServer::start().await;
+        let client =
+            ClientPortalClient::new(Url::parse(&format!("{}/v1/api/", server.uri()))?, false)?;
+        Ok((server, client))
+    }
+
+    #[tokio::test]
+    async fn official_session_accounts_and_portfolio_contracts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, cpapi) = mock_client().await?;
+        Mock::given(method("POST"))
+            .and(path("/v1/api/iserver/auth/status"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"authenticated":true,"competing":false,"connected":true}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path("/v1/api/tickle"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"session":"secret-never-exposed","iserver":{"authStatus":{"authenticated":true,"competing":false,"connected":true}}})))
+            .expect(1).mount(&server).await;
+        Mock::given(method("GET")).and(path("/v1/api/portfolio/accounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"accountId":"DU123","accountAlias":"Paper","currency":"EUR","type":"DEMO"}])))
+            .expect(1).mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/api/portfolio/DU123/summary"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"netliquidation":{"amount":123,"currency":"EUR"}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(cpapi.session_status().await?.authenticated);
+        let tickle = cpapi.tickle().await?;
+        assert!(tickle.ok);
+        assert!(!serde_json::to_string(&tickle)?.contains("secret-never-exposed"));
+        let accounts = cpapi.accounts().await?;
+        assert_eq!(accounts.accounts[0].account_id, "DU123");
+        assert_eq!(accounts.accounts[0].base_currency.as_deref(), Some("EUR"));
+        assert_eq!(
+            cpapi.account_summary("DU123").await?.value["netliquidation"]["amount"],
+            123
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn positions_collect_all_pages_and_snapshot_composes_documented_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, cpapi) = mock_client().await?;
+        Mock::given(method("GET"))
+            .and(path("/v1/api/portfolio/DU123/positions/0"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(vec![json!({"conid":265598,"position":1}); 100]),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/api/portfolio/DU123/positions/1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!([{"conid":8314,"position":2}])),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/api/portfolio/DU123/summary"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"netliquidation":{"amount":123}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            cpapi
+                .positions("DU123")
+                .await?
+                .value
+                .as_array()
+                .ok_or("expected positions")?
+                .len(),
+            101
+        );
+        let portfolio = cpapi.portfolio_snapshot("DU123").await?.value;
+        assert_eq!(
+            portfolio["positions"]
+                .as_array()
+                .ok_or("expected positions")?
+                .len(),
+            101
+        );
+        assert_eq!(portfolio["summary"]["netliquidation"]["amount"], 123);
         Ok(())
     }
 }
