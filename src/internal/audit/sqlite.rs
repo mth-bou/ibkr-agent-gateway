@@ -1505,9 +1505,19 @@ impl SqliteAuditWriter {
                 continue;
             }
             counts.submitted_in_session = counts.submitted_in_session.saturating_add(1);
-            if let (Some(currency), Some(notional)) = (session_currency, lifecycle.notional)
-                && &notional.currency == currency
-            {
+            if let Some(currency) = session_currency {
+                let Some(notional) = lifecycle.notional.filter(|notional| {
+                    &notional.currency == currency && notional.amount >= rust_decimal::Decimal::ZERO
+                }) else {
+                    return Err(GatewayError::new(
+                        ErrorCode::LiveLimitRefused,
+                        "Historical live exposure cannot be established in the session limit currency",
+                        false,
+                        Some(
+                            "Reconcile historical exposure before bounded live trading".to_string(),
+                        ),
+                    ));
+                };
                 add_session_notional(&mut counts, notional)?;
             }
             if window_start.is_none_or(|start| created_at >= start) {
