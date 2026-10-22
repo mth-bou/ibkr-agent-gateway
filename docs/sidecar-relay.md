@@ -1,7 +1,10 @@
 # Sidecar Relay
 
-The sidecar relay lets a remote MCP gateway route authorized broker requests to
-a local Client Portal Gateway without exposing IBKR session material remotely.
+The planned sidecar relay connects a remote MCP gateway to a local Client
+Portal Gateway without exposing IBKR session material remotely. The repository
+currently implements identity, pairing, heartbeat and request-safety primitives.
+It does not include a persistent authenticated network daemon, broker tunnel or
+automatic reconnect workflow. The topology below remains an integration goal.
 
 Required gates for a remote deployment:
 

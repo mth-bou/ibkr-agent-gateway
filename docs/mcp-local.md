@@ -6,6 +6,33 @@ remote HTTP clients.
 Broker authentication remains separate from MCP authorization. MCP bearer
 tokens must never be forwarded to IBKR.
 
+## Result Contract
+
+Successful `tools/call` responses use an object envelope:
+
+```json
+{ "structuredContent": { "data": [] }, "isError": false }
+```
+
+`data` contains the tool's underlying object or collection. `content` also
+contains that value serialized as JSON text. The advertised `outputSchema`
+describes the structured envelope; clients reading structured results must use
+`structuredContent.data`. Input schemas are enforced before handlers execute,
+including required, unknown and nested properties. Redaction is performed at
+the output boundary, not by schema annotations alone.
+
+When a valid tool invocation fails with a broker/business error, it returns
+`isError: true` with sanitized text. Unknown tools and invalid arguments are
+JSON-RPC invalid-params errors. Authorization or audit failures remain
+fail-closed protocol/permission errors; they do not become successful data.
+A returned lifecycle receipt can itself have `Refused`, `Cancelled` or `Filled`
+status. Inspect that domain status: `isError: false` means the tool completed,
+not that a working broker order exists.
+
+The server negotiates protocol versions `2025-11-25`, `2025-06-18`,
+`2025-03-26` and `2024-11-05`; its default is `2025-11-25`. Local protocol and
+schema tests do not prove compatibility with an actual provider client.
+
 ## Local Stdio
 
 ```bash
@@ -123,8 +150,10 @@ modify additions are explicit (`ibkr_paper_order_modify` and
 `ibkr_live_order_modify`), while the generic `ibkr_order_modify` name remains
 forbidden.
 
-The same maturity spec adds contextual reads for news, fundamentals, market
-session/holiday data, FX rates, and transfer history. `ibkr_approvals_create`
+The same maturity spec declares contextual reads for news, fundamentals,
+market session/holiday data, FX rates and transfer history. The fake backend
+supports those fixtures; real CPAPI capability is narrower and explicitly
+refuses unimplemented operations. See [production readiness](production-readiness.md). `ibkr_approvals_create`
 is a gateway workflow write, not a broker write: it requires
 `ibkr:approvals:create` and an existing unexpired preview persisted by the
 server.

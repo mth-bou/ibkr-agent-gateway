@@ -4,7 +4,22 @@
 
 **Created**: 2026-05-14
 
-**Status**: Draft
+**Status**: Active roadmap; historical implementation 001–009, current phase 010
+
+**Reviewed**: 2026-10-22
+
+## Implementation Snapshot
+
+The code now lives in one Rust package under `src/`, with a stable facade in
+`src/public/` and implementation modules under `src/internal/`. The current
+architecture and verified capability limits are in [plan.md](plan.md); current
+correctness work is in [spec 010](../010-correctness-readiness/tasks.md).
+
+The user stories and success criteria below preserve the original product
+intent and phase boundaries. Historical checkmarks are local implementation
+evidence, not proof of a deployed broker/provider integration. Sidecar network
+operation, real provider sessions, broker qualification and target deployment
+remain explicit open tasks in [tasks.md](tasks.md).
 
 **Input**: Product vision: Rust-first MCP/OAuth gateway for Interactive Brokers, provider-neutral, auditable, scoped, deterministic, with read-only first delivery, future order preview/risk, paper approvals, remote OAuth MCP, local sidecar relay, provider compatibility, and gated live trading.
 
@@ -66,7 +81,7 @@ As a developer, I want the same MCP tool server to work with OpenAI, Anthropic, 
 
 **Why this priority**: The project value is a broker gateway, not a hard-coded OpenAI or Anthropic wrapper.
 
-**Independent Test**: Provider compatibility tests prove that the MCP tool schemas, auth behavior, errors, and redactions work across target clients while no provider-specific code exists in `ibkr-domain`, `ibkr-backend`, `ibkr-risk`, or order execution logic.
+**Independent Test**: Provider compatibility tests prove that the MCP tool schemas, auth behavior, errors, and redactions work across target clients while no provider-specific code exists in `src/internal/domain/`, `src/internal/backend/`, `src/internal/risk/`, or order execution logic.
 
 ---
 
@@ -95,7 +110,7 @@ As an advanced user, I want live trading to remain disabled unless explicitly co
 
 ### Functional Requirements
 
-- **FR-001**: The project MUST be Rust-first with a Cargo workspace that keeps domain, broker adapters, MCP transport, OAuth/auth, risk, orders, audit, sidecar, CLI, and provider compatibility concerns separated.
+- **FR-001**: The project MUST be Rust-first with a single-package Cargo workspace that keeps domain, broker adapters, MCP transport, OAuth/auth, risk, orders, audit, sidecar, CLI, and provider compatibility concerns separated in modules.
 - **FR-002**: The broker-facing core MUST expose deterministic typed operations, never executable free-form prompts.
 - **FR-003**: The first shippable increment MUST be local, single-user, read-only, and compatible with a local Interactive Brokers Client Portal Gateway session.
 - **FR-004**: The gateway MUST expose provider-neutral MCP tools as the primary agent integration boundary.
@@ -121,7 +136,7 @@ As an advanced user, I want live trading to remain disabled unless explicitly co
 ### Constitutional Requirements *(mandatory for broker, MCP, auth, audit, risk, or order features)*
 
 - **CR-001**: The finance domain is deterministic. LLM output may propose structured intents; deterministic Rust code validates, refuses, previews, approves, submits, and audits.
-- **CR-002**: MCP is the provider-neutral boundary. Provider adapters and compatibility tests must not contaminate broker, domain, risk, or order execution crates.
+- **CR-002**: MCP is the provider-neutral boundary. Provider adapters and compatibility tests must not contaminate broker, domain, risk, or order execution modules.
 - **CR-003**: IBKR secrets stay server/sidecar-side. They are never returned to MCP clients, model contexts, logs, user-visible errors, or audit records.
 - **CR-004**: Missing account context, unsupported asset class, ambiguous contract, stale market data, missing scope, unavailable audit storage for writes, and unavailable broker session fail closed.
 - **CR-005**: Write capabilities are unavailable until their specific feature spec enables them. No feature may silently smuggle order preview, submit, cancel, or live trading into an earlier phase.
@@ -164,7 +179,7 @@ As an advanced user, I want live trading to remain disabled unless explicitly co
 
 ## Assumptions
 
-- The project starts from zero and intentionally avoids copying IBKR official client code.
+- The project was originally planned from zero; implemented phases now live in this repository. No IBKR official client source is copied.
 - The first target user is a local retail/individual IBKR user using Client Portal Gateway.
 - MCP is the default agent integration strategy; direct OpenAI/Anthropic SDK usage is optional compatibility work, not core architecture.
 - Direct broker OAuth2 support is future/conditional and must be implemented behind the same backend abstraction.

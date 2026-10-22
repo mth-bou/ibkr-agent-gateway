@@ -124,26 +124,24 @@ broker-side write.
 ## Live-Gated Candidates
 
 ```bash
-ibkr-agent orders live-submit \
+ibkr-agent --config <live-config.yaml> orders live-submit \
   --account DU1234567 \
   --approval-id <approval_id> \
   --idempotency-key live-submit-001 \
   --enable-live \
   --live-scope \
-  --open-kill-switch \
   --acknowledge-paper-to-live \
   --live-broker local-candidate \
   --json
 ```
 
 ```bash
-ibkr-agent orders live-cancel \
+ibkr-agent --config <live-config.yaml> orders live-cancel \
   --account DU1234567 \
   --broker-order-id local-candidate-live-submit-001 \
   --idempotency-key live-cancel-001 \
   --enable-live \
   --live-scope \
-  --open-kill-switch \
   --acknowledge-paper-to-live \
   --live-broker local-candidate \
   --json
@@ -156,9 +154,10 @@ Live submit, cancel, and modify run the full gate stack and then call a
 `broker.backend: client_portal_gateway`.
 
 When `--config` is supplied, live commands use the validated
-`live_trading.allowed_accounts` and `live_trading.risk_policy_id` from that
-runtime config. The CLI invocation flags (`--enable-live`, `--live-scope`,
-`--open-kill-switch`, and `--acknowledge-paper-to-live`) do not add the target
+`live_trading.allowed_accounts` and the full `live_trading.limit_policy` from
+that runtime config; its `policy_id` must match `risk_policy_id`. No live policy
+is synthesized when config is absent. The CLI invocation flags (`--enable-live`,
+`--live-scope`, and `--acknowledge-paper-to-live`) do not add the target
 account to the allowlist and cannot replace the configured live policy.
 
 Live submit rate counters and session notional are derived from durable audit
@@ -177,7 +176,9 @@ MCP exposes explicit bracket tools for grouped entry, take-profit, and stop-loss
 workflows: `ibkr_bracket_order_preview`,
 `ibkr_paper_bracket_order_submit`, and `ibkr_live_bracket_order_submit`. See
 [bracket-orders.md](bracket-orders.md). OCA is not exposed as an MCP tool in
-this release.
+this release. The bundled Client Portal writer refuses grouped submission
+until broker-native linkage is implemented; local-candidate simulation remains
+available.
 
 ## Audit and MCP
 

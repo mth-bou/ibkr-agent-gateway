@@ -1,0 +1,71 @@
+//! Keep shipped guides and the source-checkout resume path navigable.
+use std::path::Path;
+
+#[test]
+fn shipped_guide_links_resolve() -> Result<(), Box<dyn std::error::Error>> {
+    for document in [
+        "docs/developer-guide.md",
+        "docs/public-api.md",
+        "docs/testing.md",
+        "docs/production-readiness.md",
+        "docs/scopes.md",
+        "docs/paper-orders.md",
+        "docs/paper-to-live.md",
+        "docs/live-runbook.md",
+        "docs/sidecar-relay.md",
+        "docs/provider-compatibility.md",
+        "docs/order-preview.md",
+        "docs/bracket-orders.md",
+        "docs/tools.md",
+        "docs/remote-mcp-oauth.md",
+        "docs/mcp-local.md",
+    ] {
+        check_links(document)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn roadmap_links_resolve_in_the_checkout() -> Result<(), Box<dyn std::error::Error>> {
+    // Cargo packages ship docs but exclude specs and repository administration
+    // files. Their navigation is checked only in a full source checkout.
+    if !Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("specs/000-project-roadmap/plan.md")
+        .is_file()
+    {
+        return Ok(());
+    }
+    for document in [
+        "README.md",
+        "CHANGELOG.md",
+        "specs/000-project-roadmap/plan.md",
+        "specs/000-project-roadmap/spec.md",
+        "specs/000-project-roadmap/tasks.md",
+        "specs/000-project-roadmap/quickstart.md",
+        "specs/000-project-roadmap/contracts/feature-roadmap.md",
+        "specs/010-correctness-readiness/spec.md",
+        "specs/010-correctness-readiness/plan.md",
+        "specs/010-correctness-readiness/tasks.md",
+        "specs/010-correctness-readiness/validation.md",
+    ] {
+        check_links(document)?;
+    }
+    Ok(())
+}
+
+fn check_links(document: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(document);
+    let content = std::fs::read_to_string(&path)?;
+    let parent = path.parent().ok_or("documentation path has no parent")?;
+    for link in content.split("](").skip(1) {
+        let target = link.split(')').next().ok_or("missing link target")?;
+        let target = target.split('#').next().ok_or("missing link path")?;
+        if target.is_empty() || target.contains("://") || target.starts_with("mailto:") {
+            continue;
+        }
+        if !parent.join(target).exists() {
+            return Err(format!("{document}: broken local link {target}").into());
+        }
+    }
+    Ok(())
+}

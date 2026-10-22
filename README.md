@@ -52,8 +52,10 @@ The package is a single Cargo crate with two supported entrypoints:
 Implemented surfaces include:
 
 - ✅ offline fake backend fixtures for fast development and CI;
-- ✅ local Client Portal Gateway read calls for session, accounts, portfolio,
-  positions, contracts, market data, read-only orders, and executions;
+- ✅ local Client Portal Gateway read adapters for session, accounts, portfolio,
+  positions, contracts, market data, orders/status and trades; mock HTTP
+  contracts validate wire normalization, while actual IBKR qualification is
+  a separate operational task;
 - ✅ local MCP stdio serving, scope-filtered tool discovery, consultative and
   contextual read tools, preview/paper/live-gated order tools, bracket tools,
   MCP approval creation, and tool-call audit;
@@ -65,16 +67,29 @@ Implemented surfaces include:
 - ✅ live submit/cancel/modify and MCP bracket safety gates, kill switch,
   limits, server-side rate counters, lifecycle reconciliation, and
   paper-to-live checklist checks;
-- ✅ pluggable live order writer with a bundled Client Portal Gateway
-  implementation that returns broker-generated order ids and handles the
-  IBKR reply-chain confirmation protocol.
+- ✅ pluggable paper/live writers with bundled Client Portal adapters and
+  IBKR reply-chain handling, plus simulated and refusing writers.
 
-The live CLI commands default to a local-candidate writer so the full gate
-stack (kill switch, allowlist, approval, idempotency, paper-to-live) is
-exercised end-to-end offline — see the live-submit row in
-[Common CLI Commands](#common-cli-commands) for the complete invocation.
+The high-level SDK `Gateway` exposes session status, keepalive, accounts and
+contract search; CLI/MCP have a wider surface. Some contextual tools are
+fake-only: the real CPAPI backend explicitly refuses unsupported operations.
+Sidecar code provides protocol/state primitives without a persistent network
+daemon. Provider snapshots are local contract tests, not authenticated sessions
+with the external clients. Real linked broker brackets remain unavailable.
+See [production readiness](docs/production-readiness.md) for exact boundaries.
+
+The current phase is [010 correctness and readiness](specs/010-correctness-readiness/tasks.md).
+[Roadmap status](specs/000-project-roadmap/tasks.md) distinguishes completed
+local implementations from remaining broker, provider and deployment work.
+
+The live CLI commands default to a local-candidate writer, whose receipts are
+simulated. They still require explicit enabled live configuration, a matching
+`live_trading.limit_policy`, an approved preview, current valid market data and
+an explicitly opened durable kill switch (`kill-switch open --reason ...`).
+The live-submit command below shows the invocation after that setup; invoking
+it without a policy deliberately refuses.
 Use `--live-broker client-portal` with a Client Portal Gateway config to call
-the bundled production writer — see
+the bundled broker adapter — see
 [docs/production-readiness.md](docs/production-readiness.md).
 
 The MCP registry currently exposes 45 explicit tools when all scopes are
@@ -89,8 +104,8 @@ Defaults are deliberately conservative:
   material must never be returned to agents, CLI output, logs, fixtures, or
   audit payloads;
 - 🧪 fake backend is available for offline development;
-- 🚪 remote MCP, sidecar relay, paper trading, and live trading all require
-  explicit enablement;
+- 🚪 remote MCP and broker-connected paper/live writes require explicit
+  configuration; the default fake paper workflow is a simulation;
 - 👀 order preview is non-executable;
 - 🧾 paper workflows require approval and idempotency;
 - 🚨 live workflows require scope, config, approval, risk, kill switch, audit,
@@ -120,6 +135,10 @@ cargo install ibkr-agent-gateway
 ibkr-agent health --json
 ```
 
+`health` checks process liveness. It does not prove a broker session, account
+access or trading integration. Qualify those through explicit backend config,
+session checks and actual reads.
+
 Use the SDK from another Rust project:
 
 ```bash
@@ -148,6 +167,10 @@ async fn main() -> Result<(), GatewayError> {
 }
 ```
 
+The SDK fake example assumes the checkout as working directory. Outside it,
+point `GatewayConfig::fake_with_fixture_root(...)` at a fixture directory or
+configure Client Portal explicitly.
+
 ## Common CLI Commands
 
 | Workflow | Command |
@@ -162,11 +185,13 @@ async fn main() -> Result<(), GatewayError> {
 | Order preview | `ibkr-agent orders preview --account DU1234567 --symbol AAPL --side buy --quantity 1 --limit-price 100 --enable-preview --json` |
 | Approval | `ibkr-agent approvals create --account DU1234567 --preview-id <preview_id> --ttl-seconds 300 --json` |
 | Paper submit | `ibkr-agent orders submit --account DU1234567 --approval-id <approval_id> --idempotency-key paper-submit-001 --enable-paper --json` |
-| Live-gated submit | `ibkr-agent orders live-submit --account DU1234567 --approval-id <approval_id> --idempotency-key live-submit-001 --enable-live --live-scope --open-kill-switch --acknowledge-paper-to-live --live-broker local-candidate --json` |
+| Live-gated submit | `ibkr-agent --config <live-config.yaml> orders live-submit --account DU1234567 --approval-id <approval_id> --idempotency-key live-submit-001 --enable-live --live-scope --acknowledge-paper-to-live --live-broker local-candidate --json` |
 | Executions list | `ibkr-agent executions list --account DU1234567 --json` |
 | MCP stdio | `ibkr-agent mcp serve --transport stdio --json` |
 | MCP HTTP | `ibkr-agent --config config/remote.example.yaml mcp serve --transport http --enable-remote-mcp --bind 127.0.0.1:8080` |
 | Sidecar relay accept | `ibkr-agent sidecar relay accept --remote-instance-id remote-1 --sidecar-id sidecar-example --tool-name ibkr_accounts_list --scope ibkr:accounts:read --payload-json '{}' --json` |
+| Live gate status | `ibkr-agent --config <live-config.yaml> kill-switch status --json` |
+| Emergency close | `ibkr-agent --config <live-config.yaml> kill-switch close --reason "operator incident" --json` |
 | Audit tail | `ibkr-agent audit tail --limit 20 --json` |
 | Audit verification | `ibkr-agent audit verify --json` |
 
@@ -177,7 +202,11 @@ Use the repo-native gates before changing public behavior:
 ```bash
 cargo fmt --check
 cargo clippy --workspace --all-targets --features unstable-internal-test-support -- -D warnings
+cargo test --workspace
 cargo test --workspace --features unstable-internal-test-support
+cargo doc --workspace --no-deps
+mdbook build
+cargo audit --deny warnings
 # Focused replay of secret-scan and redaction tests by name filter:
 cargo test --workspace --features unstable-internal-test-support secret
 ```

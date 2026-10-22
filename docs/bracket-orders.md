@@ -29,12 +29,15 @@ acknowledgement. The MCP handler also inserts durable pending idempotency state
 before the writer boundary, persists the successful replay payload, and marks
 all three approvals consumed after success.
 
-The bundled MCP wiring delegates each live bracket leg to the configured
-`LiveOrderWriter` through `SequentialLiveOrderGroupWriter`. That gives the same
-writer boundary as live submit, but it is not broker-native OCA atomicity. If a
-later leg fails after earlier legs have already been submitted, the writer
-returns an error that lists every already-submitted broker order id in the
-message, `user_action`, and `tracing` log entry so operators can clean up the
-orphaned legs before retrying. A deployment that requires native IBKR
-bracket/OCA behavior should add a dedicated `LiveOrderGroupWriter`
-implementation and validate it in paper before enabling live trading.
+The bundled Client Portal writer does not declare broker-native linked-bracket
+capability. Real grouped submission is therefore refused before the first leg
+is sent. The sequential group writer can exercise local-candidate simulations;
+it is not an implementation of native IBKR parent/child or OCA linkage.
+A deployment needs a dedicated linked-capable broker group writer and real
+paper qualification before enabling that workflow.
+
+All approvals are reserved exclusively before a grouped writer call and are
+consumed atomically with the successful persisted receipt. Pending/uncertain
+results retain ownership for reconciliation. Configured live notional caps also
+refuse a stop-loss leg with no limit price; removing a production cap to make a
+bracket simulation pass is not qualification.

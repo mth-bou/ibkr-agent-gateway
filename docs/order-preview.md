@@ -34,7 +34,8 @@ asset class so live allowlist checks evaluate the actual previewed instrument.
 MCP preview accepts `limit`, `stop`, `stop_limit`, and `trailing_stop`
 candidates. Limit candidates require `limit_price`; stop candidates require
 `stop_price`; stop-limit candidates require both; trailing-stop candidates
-require `trailing_amount` or `trailing_percent`. Market candidates remain
+require exactly one positive `trailing_amount` or `trailing_percent` strictly
+between 0 and 100. Market candidates remain
 refused by the default deterministic policy.
 
 Generic submit, cancel, approve, and modify tool names remain forbidden; use
@@ -46,7 +47,18 @@ Risk checks are deterministic. The default policy is disabled and therefore
 fails closed. Enabled policy checks currently cover account mode, asset class,
 positive quantity, fractional quantity, quantity limit, order type, required
 price fields for the selected order type, trailing offsets, and estimated
-notional.
+notional. Prices and quantities must be positive, prices must match the
+contract trading currency, and policy notional currency must match the order.
+Overflow produces a refusal, not a panic or wrapped exposure. Configured
+notional limits require an executable limit price; stop/trailing candidates
+without one cannot bypass the cap.
+
+The preview is a local estimate; commissions and margin are not broker-provided
+in the current normal flow. The standalone preview risk evaluator has no
+submission history, quote or approval context. If configured, frequency,
+freshness and preview-approval requirements are returned as explicit
+`ORDER_*_NOT_EVALUATED` warnings. Treat those controls as unevaluated and perform
+the contextual gate separately before any execution.
 
 ## Audit
 

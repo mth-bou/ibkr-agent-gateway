@@ -3,6 +3,14 @@ broker:
   base_url: https://localhost:5000
   allow_insecure_tls_for_localhost: true
 
+# Optional read snapshot policy (these are the defaults). Live execution uses
+# stricter guards from live_trading.limit_policy independently.
+# market_data:
+#   max_snapshot_age_seconds: 900
+#   allow_delayed: true
+#   stale_policy: warn
+#   missing_timestamp_policy: refuse
+
 auth:
   enabled_scopes:
     - ibkr:health:read
@@ -56,17 +64,39 @@ remote_mcp:
   max_connections: 64
   # token_id_hmac_secret_env: IBKR_REMOTE_TOKEN_HMAC_SECRET
 
+# Real paper writes also require --paper-broker client-portal and explicit
+# paper scopes; the Client Portal backend and authenticated paper account must
+# be available. These examples keep broker writes disabled.
+paper_trading:
+  enabled: false
+  allowed_accounts: []
+
 live_trading:
   enabled: false
   allowed_accounts: []
   risk_policy_id:
   paper_to_live_checklist_acknowledged: false
   reconciler_interval_seconds: 5
+  # To enable live trading, choose reviewed values and set risk_policy_id to
+  # the exact limit_policy.policy_id. This schema example keeps live disabled.
+  # limit_policy:
+  #   policy_id: reviewed-live-policy
+  #   enabled: true
+  #   max_notional: { amount: "1000", currency: USD }
+  #   max_quantity: { value: "10" }
+  #   allowed_symbols: [AAPL]
+  #   allowed_asset_classes: [stock, etf]
+  #   frequency_limit: { max_orders: 5, window_seconds: 300 }
+  #   session_limit:
+  #     max_orders_per_session: 20
+  #     max_session_notional: { amount: "5000", currency: USD }
+  #   max_price_deviation_bps: 500
+  #   max_quote_age_seconds: 30
 
 sidecar:
   enabled: false
-  # Required only when sidecar.enabled and safety.sidecar_enabled are true,
-  # and only after remote MCP OAuth is enabled and validated:
+  # Sidecar state/protocol primitives only: no persistent network daemon yet.
+  # These endpoints describe the planned remote topology:
   # remote_relay_url: https://relay.example.com
   # local_client_portal_base_url: https://localhost:5000
   heartbeat_interval_seconds: 15

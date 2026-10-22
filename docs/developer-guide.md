@@ -3,6 +3,22 @@
 This guide is the shortest path for developers who want to use or extend
 `ibkr-agent-gateway`.
 
+## Codebase and Current Scope
+
+The package is a single Cargo crate. `src/public/` defines the supported Rust
+facade, `src/cli/` constructs command/server runtimes, and `src/internal/`
+contains domain, broker, risk, approval, orders, audit, MCP/OAuth, sidecar and
+provider modules. Historical specs mentioning `crates/ibkr-*/` predate this
+consolidation.
+
+The high-level `Gateway` SDK supports session status, keepalive, account listing
+and contract search. CLI/MCP have a wider surface. Tool discovery declares an
+interface; fake fixture availability does not guarantee a real CPAPI adapter.
+See [production readiness](production-readiness.md) for supported broker reads
+and remaining qualification work. Sidecar commands expose state/protocol
+primitives, and provider tests are local snapshots; neither proves the target
+remote integration.
+
 ## Install and Run
 
 From this checkout:
@@ -18,6 +34,10 @@ Install the CLI locally:
 cargo install --path .
 ibkr-agent health --json
 ```
+
+`health` is a process-liveness check. Verify broker status, session requirements
+and authenticated reads separately before concluding that the integration
+works. An installed binary does not imply an authenticated IBKR session.
 
 Embed the library from another local Rust project:
 
@@ -37,6 +57,12 @@ async fn main() -> Result<(), GatewayError> {
 }
 ```
 
+`GatewayConfig::fake_local()` resolves `tests/fixtures/cpapi/` relative to the
+process working directory. When embedding outside this checkout, use
+`GatewayConfig::fake_with_fixture_root(...)` with a fixture directory or use an
+explicit Client Portal configuration. Installing the binary does not install a
+fixture directory into every caller's working directory.
+
 ## Backend Modes
 
 Use `GatewayConfig::fake_local()` while developing. It reads deterministic
@@ -50,7 +76,9 @@ For production-like deployments, read
 [production-readiness.md](production-readiness.md). The CLI runner defaults to
 fake fixtures only when `--config` is omitted. A real broker CLI run should pass
 an explicit YAML config, such as `config/local.example.yaml`, and supply the
-configured audit HMAC secret through the environment.
+configured audit HMAC secret through the environment. Offline fixture timestamps
+are historical; do not disable live freshness guards to make a fake quote look
+current.
 
 ## CLI Surface
 
@@ -65,6 +93,10 @@ ibkr-agent positions list --account DU1234567 --json
 ibkr-agent market snapshot --contract-id 265598 --json
 ibkr-agent executions list --account DU1234567 --json
 ```
+
+CLI contract search/resolve apply the requested asset class, currency and
+exchange before unique resolution. Unsupported or mismatched filters refuse
+instead of silently selecting another instrument.
 
 Order preview is non-executable and must be explicitly enabled:
 
@@ -90,26 +122,45 @@ ibkr-agent orders submit --account DU1234567 --approval-id <approval_id> --idemp
 ibkr-agent orders cancel --account DU1234567 --broker-order-id paper-order-local --idempotency-key paper-cancel-001 --enable-paper --json
 ```
 
+The examples above use the default simulated paper writer. A real paper run
+requires explicit `paper_trading.enabled`, an account allowlist, the Client
+Portal backend and `--paper-broker client-portal` on submit/cancel or MCP server
+startup. See [paper-orders.md](paper-orders.md) for setup and qualification.
+
 CLI live submit and cancel run the full gate stack and then call a
 `LiveOrderWriter`. The CLI defaults to `LocalCandidateLiveWriter`, so the
 broker order id is a deterministic `local-candidate-*` value. Use
 `--live-broker client-portal` with a Client Portal Gateway config to call
 `ClientPortalLiveWriter` from the CLI; `--live-broker refusing` is available
-for fail-closed checks. Production deployments can also inject their own
-writer through the SDK boundary (see `docs/production-readiness.md`):
+for fail-closed checks. Every live invocation also requires a complete enabled
+`live_trading.limit_policy` matching `live_trading.risk_policy_id`; no AAPL,
+quantity or dollar limit is silently created. The command below assumes that
+configuration, an approved preview and current valid quotes. SDK applications
+can inject their own writer and trusted policy registry (see
+[production readiness](production-readiness.md)):
 
 ```bash
-ibkr-agent orders live-submit \
+ibkr-agent --config <live-config.yaml> kill-switch open --reason "review complete" --json
+ibkr-agent --config <live-config.yaml> orders live-submit \
   --account DU1234567 \
   --approval-id <approval_id> \
   --idempotency-key live-submit-001 \
   --enable-live \
   --live-scope \
-  --open-kill-switch \
   --acknowledge-paper-to-live \
   --live-broker local-candidate \
   --json
 ```
+
+Live incident control uses the persistent database shared with the server:
+
+```bash
+ibkr-agent --config <live-config.yaml> kill-switch status --json
+ibkr-agent --config <live-config.yaml> kill-switch close --reason "operator incident" --json
+```
+
+See [live-runbook.md](live-runbook.md) for reopening, scopes and existing-order
+handling. A local development database is not the deployed server's control.
 
 Audit review:
 
@@ -150,13 +201,16 @@ Example client configs live under `examples/mcp-clients/`.
 
 ## Validation
 
-Run these before changing package behavior:
+Run these after behavior changes and before committing:
 
 ```bash
 cargo fmt --check
 cargo clippy --workspace --all-targets --features unstable-internal-test-support -- -D warnings
+cargo test --workspace
 cargo test --workspace --features unstable-internal-test-support
-cargo test --workspace --features unstable-internal-test-support secret
+cargo doc --workspace --no-deps
+mdbook build
+cargo audit --deny warnings
 ```
 
 Run packaging checks before release work:

@@ -1,10 +1,15 @@
 # Provider Compatibility
 
 Provider compatibility is a test and configuration layer around MCP. It does
-not add provider SDKs to broker, risk, auth, audit, backend, or MCP core crates,
+not add provider SDKs to broker, risk, auth, audit, backend, or MCP core modules,
 and it does not change broker execution semantics.
 
-Supported targets:
+The automated provider tests generate local scenarios and snapshots. They do
+not launch or authenticate actual OpenAI, Anthropic, Cursor or Continue clients.
+External compatibility requires a recorded session against the intended server
+and client versions after deployment.
+
+Target clients:
 
 - generic MCP inspector over stdio
 - Cursor MCP client over stdio
@@ -41,7 +46,7 @@ any broker access. MCP bearer tokens are never forwarded to IBKR and are never
 written to audit payloads.
 
 Provider-specific behavior belongs in `src/internal/provider_compat/` tests or
-examples. Core implementation stays provider-neutral; compatibility is proven
+examples. Core implementation stays provider-neutral; local contracts are checked
 through:
 
 - schema snapshots generated from the broker MCP tool registry

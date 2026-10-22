@@ -87,11 +87,11 @@ Request behavior:
 - `initialize` and `tools/list` validate the bearer token without a single
   required tool scope; visible tools are filtered to the token scopes allowed
   by `remote_mcp.allowed_scopes`
-- `tools/call` requires the called tool scope before any backend, order writer,
-  or audit workflow access
+- `tools/call` requires the called tool scope before any backend access or
+  writer call; authorization and scope denials themselves are audited
 
 Production builds validate RS256 JWTs against RSA JWKS keys. HS256 and JWKS
 `oct` key material are compiled only with the `unstable-internal-test-support`
 feature for deterministic local and CI coverage. Adding ES256 provider keys
-should stay inside the OAuth verifier without changing broker-core crates or
+should stay inside the OAuth verifier without changing broker-core modules or
 tool schemas.

@@ -1,101 +1,89 @@
-# Tasks: IBKR Agent Gateway Complete Roadmap
+# Tasks: IBKR Agent Gateway Roadmap
 
-**Input**: Design documents from `/specs/000-project-roadmap/`
+**Updated**: 2026-10-22
+**Latest local implementation**: [010 correctness and readiness](../010-correctness-readiness/tasks.md)
 
-**Prerequisites**: spec.md, plan.md, research.md, data-model.md, contracts/, quickstart.md
+A checked historical task means its repository implementation exists. It does
+not certify production readiness or a real broker/provider integration. Earlier
+feature task lists retain their original paths and acceptance history; the
+[current plan](plan.md) maps the consolidated codebase.
 
-**Tests**: Every feature spec must include unit tests, integration tests, contract tests, audit/redaction tests, and explicit forbidden-capability tests.
+## Roadmap Baseline
 
-**Organization**: Roadmap tasks are grouped by future feature spec. Detailed task lists live in each numbered feature spec.
+- [X] R001 Create product roadmap in `specs/000-project-roadmap/spec.md`.
+- [X] R002 Record architecture in `specs/000-project-roadmap/plan.md`.
+- [X] R003 Record planned entities in `specs/000-project-roadmap/data-model.md`.
+- [X] R004 Record architecture boundaries in `specs/000-project-roadmap/contracts/architecture-boundaries.md`.
+- [X] R005 Record feature roadmap in `specs/000-project-roadmap/contracts/feature-roadmap.md`.
+- [X] R006 Record scopes in `specs/000-project-roadmap/contracts/scopes.md`.
+- [X] R007 Record lifecycle contract in `specs/000-project-roadmap/contracts/order-lifecycle.md`.
+- [X] R008 Record sidecar design in `specs/000-project-roadmap/contracts/sidecar-relay.md`.
+- [X] R009 Record provider design in `specs/000-project-roadmap/contracts/provider-compatibility.md`.
 
-## Format: `[ID] [P?] [Spec] Description`
+## Historical Implementation: Specs 001–003
 
-- **[P]**: Can run in parallel with other roadmap tasks.
-- **[Spec]**: Target feature spec.
-- Every task includes at least one exact file or folder path.
+- [X] R010 [001] Deliver `specs/001-gateway-mvp-spec/tasks.md` implementation.
+- [X] R011 [001] Preserve separate read-only tier in `src/internal/auth/` and `src/internal/mcp/` after later writes were added.
+- [X] R012 [001] Add CLI/backend/audit/fake acceptance tests under `tests/`.
+- [X] R013 [002] Create `specs/002-order-preview-risk/spec.md`.
+- [X] R014 [002] Implement deterministic preview risk in `src/internal/risk/` and `src/internal/orders/`.
+- [X] R015 [002] Record preview contracts in `specs/002-order-preview-risk/contracts/`.
+- [X] R016 [002] Expose preview through `src/internal/mcp/` and `src/cli/commands/`.
+- [X] R017 [002] Isolate non-executable preview in `tests/contract_order_preview_no_submit.rs`.
+- [X] R018 [003] Create `specs/003-paper-submit-approval/spec.md`.
+- [X] R019 [003] Implement approval models/service in `src/internal/approval/`.
+- [X] R020 [003] Implement paper workflow/idempotency in `src/internal/orders/`.
+- [X] R021 [003] Exercise paper lifecycle in `tests/integration_order_lifecycle_paper.rs`.
+- [X] R022 [003] Preserve paper/live separation in `tests/contract_paper_no_live.rs`.
 
-## Phase 0: Product Roadmap Baseline
+## Historical Implementation: Specs 004–006
 
-- [X] R001 Create full roadmap documentation in `specs/000-project-roadmap/spec.md`
-- [X] R002 Create architecture and crate boundary plan in `specs/000-project-roadmap/plan.md`
-- [X] R003 Create complete roadmap data model in `specs/000-project-roadmap/data-model.md`
-- [X] R004 [P] Create architecture boundary contract in `specs/000-project-roadmap/contracts/architecture-boundaries.md`
-- [X] R005 [P] Create feature roadmap contract in `specs/000-project-roadmap/contracts/feature-roadmap.md`
-- [X] R006 [P] Create scope contract in `specs/000-project-roadmap/contracts/scopes.md`
-- [X] R007 [P] Create order lifecycle contract in `specs/000-project-roadmap/contracts/order-lifecycle.md`
-- [X] R008 [P] Create sidecar relay contract in `specs/000-project-roadmap/contracts/sidecar-relay.md`
-- [X] R009 [P] Create provider compatibility contract in `specs/000-project-roadmap/contracts/provider-compatibility.md`
+- [X] R023 [004] Create `specs/004-remote-mcp-oauth/spec.md`.
+- [X] R024 [004] Implement JWT/JWKS and scope checks in `src/internal/oauth/`.
+- [X] R025 [004] Implement HTTP MCP in `src/internal/mcp/`.
+- [X] R026 [004] Exercise denials in `tests/contract_remote_oauth_denials.rs`.
+- [X] R027 [004] Document OAuth metadata in `docs/remote-mcp-oauth.md`.
+- [X] R028 [005] Create `specs/005-sidecar-relay/spec.md`.
+- [X] R029 [005] Implement sidecar state/protocol primitives in `src/internal/sidecar/`; persistent daemon remains open below.
+- [X] R030 [005] Exercise disconnect/heartbeat in `tests/integration_sidecar_heartbeat.rs`.
+- [X] R031 [005] Exercise secret isolation in `tests/replay_sidecar_secret_scan.rs`.
+- [X] R032 [005] Document primitives in `docs/sidecar-relay.md`.
+- [X] R033 [006] Create `specs/006-provider-compatibility/spec.md`.
+- [X] R034 [006] Implement local provider scenarios in `src/internal/provider_compat/`.
+- [X] R035 [006] Add local schema snapshots in `tests/provider_schema_snapshots.rs`.
+- [X] R036 [006] Add local auth/redaction snapshots in `tests/provider_auth_denial_snapshots.rs` and `tests/provider_redaction_snapshots.rs`.
+- [X] R037 [006] Add client examples under `examples/mcp-clients/`; real client sessions remain open below.
 
-## Phase 1: Spec 001 - Local Read-Only MVP
+## Historical Implementation: Specs 007–009
 
-- [X] R010 [001] Implement `specs/001-gateway-mvp-spec/tasks.md` completely before any write-capable spec begins
-- [X] R011 [001] Validate no order preview, submit, cancel, sidecar, remote MCP, or live trading code path exists in `crates/`
-- [X] R012 [001] Validate local MCP/CLI/audit/fake-backend acceptance through `cargo test --workspace`
+- [X] R038 [007] Create `specs/007-live-trading-gated/spec.md`.
+- [X] R039 [007] Implement live config in `src/internal/config/live.rs`.
+- [X] R040 [007] Implement live gates in `src/internal/risk/live_gate.rs` and `src/internal/risk/live_limits.rs`.
+- [X] R041 [007] Implement kill-switch state in `src/internal/orders/kill_switch.rs`.
+- [X] R042 [007] Enforce audit/write gates in `src/internal/orders/live_submit.rs`.
+- [X] R043 [007] Exercise default denials in `tests/contract_live_disabled_by_default.rs`.
+- [X] R044 [008] Create `specs/008-operations-hardening/spec.md`.
+- [X] R045 [008] Implement local metrics in `src/internal/observability/metrics.rs`.
+- [X] R046 [008] Implement audit export in `src/internal/audit/export.rs`.
+- [X] R047 [008] Document deployment prerequisites in `docs/production-readiness.md`.
+- [X] R048 [008] Document incident/live operations in `docs/incident-review.md` and `docs/live-runbook.md`.
+- [X] R049 [009] Deliver local MCP maturity surface from `specs/009-mcp-tool-maturity/tasks.md`.
+- [X] R050 [009] Expose explicit schemas/scopes in `src/internal/mcp/` and `src/internal/auth/`.
+- [X] R051 [009] Exercise modify/bracket and contextual fake workflows under `tests/`.
+- [X] R052 [010] Create `specs/010-correctness-readiness/` to track current fixes and acceptance evidence.
 
-## Phase 2: Spec 002 - Order Preview and Risk
+## Remaining Operational Work
 
-- [X] R013 [002] Create `specs/002-order-preview-risk/spec.md` with preview-only scope and forbidden submit/cancel/live behavior
-- [X] R014 [002] Add `crates/ibkr-risk/` for deterministic policies and `crates/ibkr-orders/` for preview models
-- [X] R015 [002] Add `OrderIntent`, `RiskPolicy`, `RiskCheckResult`, `ValidatedOrder`, and `OrderPreview` contracts in `specs/002-order-preview-risk/contracts/`
-- [X] R016 [002] Add MCP/CLI preview tools that cannot submit in `crates/ibkr-mcp/src/tools/orders.rs` and `crates/ibkr-cli/src/commands/orders.rs`
-- [X] R017 [002] Add forbidden submit/cancel tests in `tests/contract_order_preview_no_submit.rs`
+- [ ] R053 [005] Deliver and exercise a persistent authenticated sidecar network daemon beyond `src/internal/sidecar/` primitives, including reconnect and session renewal.
+- [ ] R054 [006] Record actual provider/client sessions against deployed OAuth MCP using `examples/mcp-clients/` and `docs/provider-compatibility.md`.
+- [ ] R055 [001/003/007] Exercise authenticated IBKR reads, paper submit/status/modify/cancel, restart recovery and failure cases described in `docs/production-readiness.md`.
+- [ ] R056 [008] Verify target-host deployment, external OAuth/JWKS, audit export/restore, kill-switch incident procedure and concurrency/load behavior in `docs/production-readiness.md`.
+- [ ] R057 [009] Implement documented, entitlement-aware CPAPI contextual operations and broker-native linked brackets before enabling those real broker workflows; preserve refusal in `src/internal/cpapi/` until then.
 
-## Phase 3: Spec 003 - Paper Submit and Approval
+## Execution Rules
 
-- [X] R018 [003] Create `specs/003-paper-submit-approval/spec.md` with paper-only write scope
-- [X] R019 [003] Add `crates/ibkr-approval/` for explicit approval records
-- [X] R020 [003] Implement paper submit/cancel idempotency in `crates/ibkr-orders/src/paper_submit.rs`, `crates/ibkr-orders/src/paper_cancel.rs`, and `crates/ibkr-orders/src/idempotency.rs`
-- [X] R021 [003] Add order lifecycle state machine tests in `tests/integration_order_lifecycle_paper.rs`
-- [X] R022 [003] Add live trading forbidden tests in `tests/contract_paper_no_live.rs`
-
-## Phase 4: Spec 004 - Remote MCP OAuth/OIDC
-
-- [ ] R023 [004] Create `specs/004-remote-mcp-oauth/spec.md` with HTTP MCP and OAuth/OIDC boundaries
-- [ ] R024 [004] Add `crates/ibkr-oauth/` for issuer, audience, signature, expiry, and scope validation
-- [ ] R025 [004] Add HTTP MCP transport in `crates/ibkr-mcp/src/http_server.rs`
-- [ ] R026 [004] Add remote auth denial tests in `tests/contract_remote_oauth_denials.rs`
-- [ ] R027 [004] Add auth metadata documentation in `docs/remote-mcp-oauth.md`
-
-## Phase 5: Spec 005 - Sidecar Relay
-
-- [ ] R028 [005] Create `specs/005-sidecar-relay/spec.md` with local sidecar and remote relay scope
-- [ ] R029 [005] Add `crates/ibkr-sidecar/` for local sidecar client and remote relay protocol
-- [ ] R030 [005] Add sidecar heartbeat/disconnect tests in `tests/integration_sidecar_relay.rs`
-- [ ] R031 [005] Add sidecar secret-leak tests in `tests/replay_sidecar_secret_scan.rs`
-- [ ] R032 [005] Add sidecar runbook in `docs/sidecar-relay.md`
-
-## Phase 6: Spec 006 - Provider Compatibility
-
-- [ ] R033 [006] Create `specs/006-provider-compatibility/spec.md`
-- [ ] R034 [006] Add `crates/ibkr-provider-compat/` for MCP compatibility fixtures and snapshots
-- [ ] R035 [006] Add OpenAI remote MCP compatibility snapshots in `tests/provider_openai_mcp.rs`
-- [ ] R036 [006] Add Anthropic remote MCP compatibility snapshots in `tests/provider_anthropic_mcp.rs`
-- [ ] R037 [006] Add Cursor/Continue/local inspector compatibility snapshots in `tests/provider_mcp_clients.rs`
-
-## Phase 7: Spec 007 - Live Trading Gated
-
-- [ ] R038 [007] Create `specs/007-live-trading-gated/spec.md` with live-gated behavior only
-- [ ] R039 [007] Add live account allowlist validation in `crates/ibkr-config/src/live.rs`
-- [ ] R040 [007] Add live risk gates in `crates/ibkr-risk/src/live.rs`
-- [ ] R041 [007] Add kill switch in `crates/ibkr-orders/src/kill_switch.rs`
-- [ ] R042 [007] Add audit availability gate for live writes in `crates/ibkr-orders/src/submit.rs`
-- [ ] R043 [007] Add live-disabled-by-default tests in `tests/contract_live_disabled_by_default.rs`
-
-## Phase 8: Spec 008 - Operations Hardening
-
-- [ ] R044 [008] Create `specs/008-operations-hardening/spec.md` for packaging, observability, audit export, replay, and runbooks
-- [ ] R045 [008] Add structured metrics in `crates/ibkr-audit/src/metrics.rs` and `crates/ibkr-mcp/src/metrics.rs`
-- [ ] R046 [008] Add audit JSONL export in `crates/ibkr-audit/src/export.rs`
-- [ ] R047 [008] Add deployment docs in `docs/deployment.md`
-- [ ] R048 [008] Add incident/runbook docs in `docs/runbooks.md`
-
-## Dependencies & Execution Order
-
-- `001` must complete before `002`.
-- `002` must complete before `003`.
-- `003` should complete before `007`.
-- `004` must complete before `005` and `006` remote provider compatibility.
-- `005` depends on `004` but not on `007`.
-- `006` depends on the MCP transport and auth mode it tests.
-- `007` depends on `002`, `003`, `004`, and audit maturity from `001`.
-- `008` can begin partially after `001`, but production hardening for live trading depends on `007`.
+Use [spec 010](../010-correctness-readiness/tasks.md) as the latest corrected
+baseline and its validation record before taking an open operational task. One conventional
+commit per corrected problem, with an automated regression test that reproduced
+the failure. Do not enable broker writes, publish, deploy or mark the operational
+tasks complete based only on offline tests.

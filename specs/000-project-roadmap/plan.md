@@ -1,136 +1,118 @@
-# Implementation Plan: IBKR Agent Gateway Complete Roadmap
+# Implementation Plan: IBKR Agent Gateway Roadmap
 
-**Branch**: `000-project-roadmap` | **Date**: 2026-05-14 | **Spec**: [spec.md](./spec.md)
+**Updated**: 2026-10-22 | **Spec**: [spec.md](spec.md)
+**Latest local delivery**: [010 correctness and readiness](../010-correctness-readiness/tasks.md), source checks complete.
+Operational qualification remains open in [tasks.md](tasks.md).
 
-**Input**: Complete product roadmap for a Rust-first MCP/OAuth gateway for Interactive Brokers.
+## Current State
 
-## Summary
+The repository is a single Rust package, `ibkr-agent-gateway`, version 0.5.2,
+inside a single-member Cargo workspace. The CLI binary is `ibkr-agent`; the
+stable library facade is `src/public/` re-exported by `src/lib.rs`.
 
-Build `ibkr-agent-gateway`: a provider-neutral Rust gateway that exposes Interactive Brokers capabilities through typed MCP tools, CLI/operator commands, scoped authorization, redacted audit, deterministic risk checks, and staged order capabilities.
-
-The project is intentionally staged:
-
-1. local read-only Client Portal Gateway MVP;
-2. order preview and deterministic risk engine;
-3. paper trading submission/cancel with explicit approval;
-4. remote MCP over OAuth/OIDC;
-5. local sidecar relay for retail Client Portal Gateway sessions;
-6. provider compatibility with OpenAI, Anthropic, Cursor, Continue, and MCP inspectors;
-7. live trading behind strict gates.
+Specs 001–009 contain completed historical implementation task lists. Those
+checks record the delivered local code and tests at that phase. They do not
+prove a real IBKR connection, successful broker trading, deployed OAuth, a
+working remote sidecar, or interoperability with an external provider today.
+Spec 010 tracks corrections found during the October 2026 codebase review.
 
 ## Technical Context
 
-**Language/Version**: Rust stable, Rust 2024 edition. Pin the selected toolchain in `rust-toolchain.toml` during repository bootstrap rather than hard-coding a guessed compiler version in the spec.
-
-**Primary Dependencies**: `tokio`, `reqwest`, `serde`, `serde_json`, `thiserror`, `tracing`, `clap`, `config`, `rust_decimal`, `time`, `uuid`, `url`, `secrecy`, `zeroize`, `hmac`, `sha2`, `sqlx` with SQLite, `async-trait`, `schemars`, `rmcp`, `wiremock`, and OAuth/JWT crates selected during the remote MCP feature.
-
-**Storage**: SQLite for local audit in early phases. Remote/multi-user deployments may add Postgres later behind an audit storage trait. Broker data is not cached as source of truth in early phases.
-
-**Testing**: Unit tests, Cargo-discovered integration tests, contract tests, MCP tool/schema snapshots, OAuth token validation tests, audit/redaction replay tests, fake broker fixtures, provider compatibility tests, and paper/live smoke tests gated by explicit environment flags.
-
-**Target Platforms**: Linux first for local development and CI; macOS/Windows can be added after local MVP if sidecar packaging requires them. Remote gateway targets containerized Linux.
-
-**Project Type**: Rust Cargo workspace with multiple crates and one or more binaries.
-
-**Performance Goals**: Local read-only gateway overhead under 500 ms p95 excluding broker latency; audit write p95 under 50 ms locally; order preview/risk checks under 250 ms p95 excluding broker preview calls; remote auth checks under 50 ms p95 excluding JWKS refresh.
-
-**Constraints**: No copied IBKR official source code; no broker secrets returned to agents; fail closed on ambiguity or missing authorization; no live trading until the live feature spec; no provider-specific coupling in core crates.
-
-## Architecture
-
-```text
-MCP Client / CLI / Provider Connector
-        │
-        ▼
-ibkr-mcp / ibkr-cli
-        │
-        ▼
-Auth + Scope Guard ── Audit Recorder
-        │
-        ▼
-Domain Services
-        ├── Read Services
-        ├── Risk Engine
-        ├── Approval Service
-        └── Order Service
-        │
-        ▼
-IbkrBackend trait
-        ├── Client Portal Gateway backend
-        ├── Fake backend
-        ├── Future IBKR OAuth2 Web API backend
-        └── Optional future TWS/IB Gateway backend
-```
+- Rust 2024; the compiler version is pinned in `rust-toolchain.toml` and the
+  package minimum is declared in `Cargo.toml`.
+- Tokio for async execution; Reqwest for HTTP; Serde and Schemars for DTOs and
+  schemas; Clap for CLI; `rust_decimal` for financial arithmetic; `time` for
+  timestamps; SQLite through SQLx for audit and durable workflow state.
+- OAuth RS256 verification uses Ring and the repository's JWT/JWKS logic. MCP
+  stdio and HTTP are implemented locally; the package does not depend on an
+  MCP framework or provider SDK.
+- Linux is the locally exercised target. Other platforms and deployment
+  topologies need their own validation evidence.
+- Fake fixtures, unit/integration tests, wiremock HTTP contracts, schema
+  validation, redaction replay, and local performance budgets are automated.
+  Fake performance budgets exclude broker/network latency and production load.
 
 ## Repository Structure
 
 ```text
-Cargo.toml
-rust-toolchain.toml
-crates/
-├── ibkr-domain/              # pure identifiers, money, contracts, accounts, market data, orders, errors
-├── ibkr-cpapi/               # Client Portal Gateway HTTP adapter
-├── ibkr-backend/             # backend trait, fake backend, backend factory
-├── ibkr-config/              # runtime config loading/validation
-├── ibkr-auth/                # local scopes, future OAuth/OIDC validation facade
-├── ibkr-audit/               # audit models, HMAC redaction, append-only storage
-├── ibkr-mcp/                 # MCP tools, schemas, stdio/http transports
-├── ibkr-cli/                 # operator CLI
-├── ibkr-risk/                # future deterministic order risk policies
-├── ibkr-orders/              # future order preview/submit/cancel lifecycle
-├── ibkr-approval/            # future approval workflow
-├── ibkr-oauth/               # future remote MCP OAuth/OIDC front-door
-├── ibkr-sidecar/             # future local sidecar relay client/server
-└── ibkr-provider-compat/     # future provider compatibility tests/helpers
-docs/
-specs/
-└── 000-project-roadmap/
+Cargo.toml / Cargo.lock / rust-toolchain.toml
+src/
+├── lib.rs                 # stable exports; optional internal test facade
+├── bin/ibkr-agent.rs      # CLI entrypoint
+├── public/               # SDK facade: Gateway, config, audit, mcp, orders
+├── cli/                  # commands, runtime construction, config loading
+└── internal/
+    ├── domain/           # typed accounts, contracts, money, market, orders
+    ├── backend/          # IbkrBackend, fake and Client Portal reads
+    ├── cpapi/            # wire contracts, HTTP client, mappers, writers
+    ├── config/           # feature flags, limits, OAuth and storage config
+    ├── auth/ / oauth/    # scopes, identities, JWT/JWKS authorization
+    ├── mcp/              # registry, schemas, handlers, stdio/HTTP transport
+    ├── risk/             # deterministic preview and live risk checks
+    ├── orders/           # preview, submit/cancel/modify, recovery, writers
+    ├── approval/         # approval models and lifecycle
+    ├── audit/            # HMAC log, SQLite migrations, workflow persistence
+    ├── sidecar/          # pairing, heartbeat and relay safety primitives
+    ├── provider_compat/  # local provider scenarios and compatibility data
+    └── observability/    # local metrics primitives
+tests/                    # Cargo integration tests, shared helpers, fixtures
+docs/                     # operator and developer guides; mdBook source
+specs/                    # historical phases and current correctness work
 ```
 
-## Feature Specs
+The original multi-crate layout was consolidated. Old `crates/ibkr-*/` paths in
+historical feature artifacts describe the original plan, not current files.
+New code belongs under the existing modules; avoid recreating that layout.
 
-| Spec | Feature | Purpose | Write Capability |
-|------|---------|---------|------------------|
-| `001-gateway-mvp-spec` | Local read-only MVP | CP Gateway read backend, CLI, local MCP, scopes, audit, fixtures | None |
-| `002-order-preview-risk` | Order preview + risk | `OrderIntent`, risk policy, preview, no submit | Preview only |
-| `003-paper-submit-approval` | Paper submit/cancel | approval, idempotency, lifecycle, paper only | Paper only |
-| `004-remote-mcp-oauth` | Remote MCP OAuth/OIDC | HTTP MCP, JWT/OIDC, scopes, audience, issuer | Same as enabled features |
-| `005-sidecar-relay` | Local sidecar relay | bridge remote MCP to local CP Gateway | Same as enabled features |
-| `006-provider-compatibility` | Provider tests | OpenAI/Anthropic/Cursor/Continue compatibility | None new |
-| `007-live-trading-gated` | Live trading | live gates, limits, kill switch, audit retention | Live gated |
-| `008-operations-hardening` | Observability/replay/export | monitoring, audit export, runbooks, packaging | None new |
-
-## Topologies
-
-### Local Read-Only
+## Boundaries
 
 ```text
-MCP client or CLI -> local gateway -> local Client Portal Gateway -> IBKR
+CLI / MCP clients / SDK callers
+    -> scoped transport or public facade
+    -> deterministic read, risk, approval and order services
+    -> IbkrBackend (reads) / PaperOrderWriter or LiveOrderWriter (writes)
+    -> fake implementation or Client Portal Gateway
+
+Audit + SQLite workflow state surround authorization and broker writes.
+MCP OAuth authorization and IBKR session authentication remain separate.
 ```
 
-### Remote OAuth MCP With Direct Broker OAuth2
+`Gateway` currently offers session status, keepalive, account listing and
+contract search. CLI/MCP expose more operations than this high-level SDK.
+Internal test exports require `unstable-internal-test-support` and are not a
+stable downstream API.
 
-```text
-MCP client -> remote gateway OAuth/OIDC -> IBKR OAuth2 backend
-```
+## Feature Status
 
-### Remote OAuth MCP With Local Sidecar Relay
+| Spec | Implemented locally | Remaining validation or capability |
+|------|---------------------|------------------------------------|
+| [001](../001-gateway-mvp-spec/tasks.md) | CLI/stdio reads, fake/CPAPI backends, scopes, audit | Real broker session and read contract smoke |
+| [002](../002-order-preview-risk/tasks.md) | Non-executable local preview and deterministic risk | Broker commission/margin estimates; contextual preview controls |
+| [003](../003-paper-submit-approval/tasks.md) | Approval, paper workflow, writer boundary and idempotency | Authenticated IBKR paper round trip |
+| [004](../004-remote-mcp-oauth/tasks.md) | HTTP MCP and OAuth/JWKS front door | Deployment and external identity-provider/client evidence |
+| [005](../005-sidecar-relay/tasks.md) | Pairing, identity, heartbeat, relay validations | Persistent sidecar daemon, authenticated network tunnel and reconnect flow |
+| [006](../006-provider-compatibility/tasks.md) | Local schemas, snapshots and SDK dependency boundaries | Actual OpenAI/Anthropic/Cursor/Continue client sessions |
+| [007](../007-live-trading-gated/tasks.md) | Live gates, writer interface, CPAPI adapter, reconciliation | Broker paper qualification and operator live approval |
+| [008](../008-operations-hardening/tasks.md) | Audit export/verification, metrics, packaging/runbooks | Target-host deployment, retention export and incident drills |
+| [009](../009-mcp-tool-maturity/tasks.md) | Broader MCP registry, contextual fake reads, modify/bracket workflows | Unsupported CPAPI contextual reads and broker-native bracket/OCA support |
+| [010](../010-correctness-readiness/tasks.md) | Correctness regressions and documentation reconciliation | See its task list for checked evidence and open deployment gates |
 
-```text
-MCP client -> remote gateway OAuth/OIDC -> sidecar relay -> local sidecar -> local Client Portal Gateway -> IBKR
-```
+## Supported and Planned Topologies
 
-## Constitution Check
+Local direct access is implemented: CLI/stdio MCP -> gateway -> manually
+authenticated local Client Portal Gateway. HTTP MCP can use a gateway with a
+reachable Client Portal instance after independent OAuth configuration.
 
-- **Provider-neutral MCP**: PASS. MCP is the agent boundary; OpenAI/Anthropic are compatibility targets.
-- **Deterministic finance core**: PASS. Broker and order actions use typed inputs and deterministic services.
-- **Read-only first**: PASS. The first spec exposes no write tool.
-- **Separated auth**: PASS. MCP authorization is separate from IBKR broker authentication.
-- **Audit first**: PASS. Audit is present before remote MCP and before write features.
-- **Risk before submit**: PASS. Preview/risk is a separate spec before paper submit.
-- **Paper before live**: PASS. Paper submission is a separate spec before live trading.
-- **Sidecar realism**: PASS. Remote retail usage accounts for local/manual Client Portal Gateway authentication.
+A remote MCP server connected through a persistent local sidecar is a planned
+integration. Current sidecar commands exercise protocol/state primitives; they
+do not run that full topology. Direct IBKR OAuth2 and TWS/IB Gateway backends
+remain future adapters.
 
-## Complexity Tracking
+## Verification and Completion
 
-No constitution violations. The major complexity is intentionally deferred into separate specs rather than merged into the MVP.
+Use [docs/testing.md](../../docs/testing.md) for the current commands. Require
+format, Clippy, default/feature tests, rustdoc, mdBook, security audit, and
+package inventory as appropriate. A phase is locally complete only when its
+code, regression tests and current docs agree. Keep local tests, remote CI,
+package publication, deployment, real broker behavior and provider sessions as
+separate evidence.

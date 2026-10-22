@@ -35,6 +35,12 @@ async fn main() -> Result<(), GatewayError> {
 }
 ```
 
+`GatewayConfig::fake_local()` resolves `tests/fixtures/cpapi/` relative to the
+process working directory. When embedding outside this checkout, use
+`GatewayConfig::fake_with_fixture_root(...)` with a fixture directory or use an
+explicit Client Portal configuration. Installing the binary does not install a
+fixture directory into every caller's working directory.
+
 ## GatewayConfig
 
 Use safe constructors instead of manually assembling internals:
@@ -83,17 +89,21 @@ Embedding helpers for MCP usage:
 - local transport descriptions;
 - scope guard helpers and forbidden generic write-tool refusals.
 
-The MCP schema facade includes the mature local tool surface: consultative
+The MCP schema facade declares the local tool surface: consultative
 reads, safety visibility, advanced market reads, bracket workflows, contextual
-data reads, explicit paper/live write tools, and MCP approval creation. The
+data reads, explicit paper/live write tools, and MCP approval creation. A schema
+entry is not a capability guarantee for every backend: unsupported CPAPI reads
+return an explicit refusal while fake fixtures remain usable. The
 domain DTOs for those internal MCP handlers are intentionally not all re-exported
-through the stable public facade in `0.4.x`; consumers should treat the schema
+through the stable public facade in `0.5.x`; consumers should treat the schema
 helpers and CLI/MCP transports as the compatibility boundary.
 
 Remote HTTP MCP serving is available through the CLI and uses internal
 authorization, protected-resource metadata, and scope-filtered JSON-RPC
-routing. Production remote MCP requires OAuth/OIDC configuration and the
-independent safety flag.
+routing. Successful transport tool results use the object envelope
+`structuredContent: {"data": value}` matching the advertised output schema;
+the domain result is inside `data`. Production remote MCP requires OAuth/OIDC
+configuration and the independent safety flag.
 
 ### `audit`
 
@@ -115,7 +125,7 @@ Order/risk facade exports:
 - deterministic risk policy and refusal types;
 - paper submit/cancel lifecycle functions with approval and idempotency;
 - paper and live modify types remain internal to the MCP/CLI maturity surface in
-  `0.4.x`;
+  `0.5.x`;
 - live submit/cancel gate functions with limits, kill switch, audit, and
   paper-to-live checklist checks;
 - `LivePolicyRegistry` and `StaticPolicyRegistry` for server-side live policy
@@ -132,6 +142,21 @@ the bundled local-candidate/refusing writers or implement their own adapter.
 The Client Portal live writer is currently wired through the CLI/runtime and
 internal test support, not exported as a stable public facade type.
 
+The exported service functions are lower-level building blocks. `IdempotencyStore`
+is an in-memory, process-local store: identical completed requests replay cached
+receipts, pending/unknown requests refuse, and conflicting requests refuse.
+Restart-safe state and concurrent one-use approval reservation are provided by
+the CLI/MCP SQLite workflow layer, not automatically by direct SDK embedding.
+Applications embedding the lower-level services must supply their own durable
+coordination, current broker context, authorization and approval lifecycle.
+
+Preview checks refuse nonpositive prices, invalid trailing percentages,
+inconsistent currencies and unrepresentable decimal arithmetic. `RiskPolicy`
+fields for frequency, market freshness or preview approval lack contextual data
+in the standalone preview evaluator; explicit `*_NOT_EVALUATED` warnings report
+that limitation. They are not evidence those controls passed. Live evaluation
+has separate contextual limits and strict market-data guards.
+
 ### `config`
 
 Configuration facade exports typed config structures:
@@ -147,7 +172,7 @@ The public config module intentionally does not re-export every internal
 `validate_*` helper. Use the typed configuration methods and gateway
 constructors as the stable boundary.
 
-## Compatibility Rules for `0.4.x`
+## Compatibility Rules for `0.5.x`
 
 - Public consumers should use only crate-root exports and facade modules.
 - Internal module layout may change without a semver guarantee.

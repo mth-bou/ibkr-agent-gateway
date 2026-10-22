@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Reserve one-use approvals before broker calls; replay completed SDK receipts
+  without repeating writes; preserve ambiguous pending outcomes for recovery.
+- Serialize live account execution, refresh durable limits after reservation,
+  keep paper history separate, and refuse missing or overflowing exposure.
+- Normalize documented Client Portal session, portfolio, contract, market,
+  order and trade wire formats; preserve account scope and broker outcomes.
+  CLI asset-class, currency and exchange filters now apply before unique
+  contract resolution instead of being discarded.
+- Reject nonpositive prices, invalid trailing offsets, currency mismatches and
+  decimal overflow. Verify actual quote timestamps, contract, live status and
+  coherent prices before live execution.
+- Validate MCP argument schemas at runtime, return schema-conformant structured
+  results and distinguish execution refusals from protocol failures.
+- Preserve MCP principal/request/session/scopes and input/output fingerprints
+  in audit, with a durable event recorded before tool execution.
+- Redact sensitive output fields and credential-name aliases at real CLI/MCP
+  boundaries, including nested data and error messages.
+- Bound and isolate HTTP/stdio framing and connection failures; negotiate MCP
+  versions and run broker keepalive/reconciliation on both server transports.
+- Refresh locked dependencies to resolve the reviewed RustSec advisories.
+
+### Changed
+
+- Live CLI/MCP configuration requires a full `live_trading.limit_policy` whose
+  id matches `live_trading.risk_policy_id`; policy limits are no longer invented.
+- The durable operator commands `kill-switch status|open|close` share SQLite
+  state with running servers. The old order-command `--open-kill-switch` flag
+  is refused; use `kill-switch open --reason ...` after review. Closing does not
+  recall an in-flight request or cancel existing IBKR orders.
+- `--paper-broker local-candidate|client-portal|refusing` selects the paper
+  writer for CLI and MCP. Real paper writes require the Client Portal backend
+  and explicit `paper_trading.enabled/allowed_accounts` deployment settings.
+- MCP consumers must read domain results from `structuredContent.data`; the
+  structured envelope is always an object and matches the output schema.
+- Unimplemented contextual CPAPI capabilities now refuse before networking.
+  Advertised tools and fake fixtures do not establish real broker support.
+  Real paper/live brackets refuse until a broker-native linked adapter exists.
+- YAML `market_data` policy is applied to CLI/MCP reads, recomputing source age
+  and warning/relabeling or refusing stale data. Live execution stays stricter.
+
+### Documentation
+
+- Reconcile the single-package architecture, historical phases 001–009 and
+  correctness phase 010; track broker, provider, sidecar and deployment
+  qualification separately from local implementation.
+- Update SDK scope, writer selection, policy/kill-switch migration, MCP result
+  shape, testing and production guides; add automated current-document links.
+
+
 ## [0.5.2] - 2026-05-26
 
 ### Fixed
