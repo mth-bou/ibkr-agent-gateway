@@ -1,7 +1,8 @@
 //! Remote MCP HTTP auth enforcement.
 
 use super::{
-    http_server::HttpMcpResponse, oauth_metadata::protected_resource_metadata,
+    http_server::HttpMcpResponse,
+    oauth_metadata::{protected_resource_metadata, protected_resource_metadata_url},
     session::HttpMcpSessionIds,
 };
 use crate::internal::auth::{OAuthContextInput, RemoteAuthContext, remote_auth_context_from_input};
@@ -68,8 +69,7 @@ fn authorize_remote_request_with_optional_scope(
     headers: &BTreeMap<String, String>,
     required_scope: Option<&str>,
 ) -> Result<RemoteAuthContext, HttpMcpResponse> {
-    let token =
-        bearer_token(headers).ok_or_else(|| auth_error_response(config, missing_token()))?;
+    let token = require_bearer_token(config, headers)?;
     let validated = verifier
         .verifier
         .validate_bearer_jwt(token, required_scope, OffsetDateTime::now_utc())
@@ -132,6 +132,29 @@ fn oauth_issuer_config(config: &RemoteMcpConfig) -> Result<OAuthIssuerConfig, Ga
     })
 }
 
+/// Checks for a structurally complete Bearer JWT before fetching verification keys.
+/// This does not authenticate the token; signature and claim checks remain mandatory.
+pub fn require_bearer_token<'a>(
+    config: &RemoteMcpConfig,
+    headers: &'a BTreeMap<String, String>,
+) -> Result<&'a str, HttpMcpResponse> {
+    let token =
+        bearer_token(headers).ok_or_else(|| auth_error_response(config, missing_token()))?;
+    let segments: Vec<_> = token.split('.').collect();
+    if segments.len() != 3 || segments.iter().any(|segment| segment.is_empty()) {
+        return Err(auth_error_response(
+            config,
+            GatewayError::new(
+                ErrorCode::AuthTokenInvalid,
+                "JWT must contain header, claims, and signature",
+                false,
+                None,
+            ),
+        ));
+    }
+    Ok(token)
+}
+
 fn bearer_token(headers: &BTreeMap<String, String>) -> Option<&str> {
     let value = headers
         .iter()
@@ -155,7 +178,7 @@ fn auth_error_response(config: &RemoteMcpConfig, error: GatewayError) -> HttpMcp
         ErrorCode::BrokerBackendUnavailable => 503,
         _ => 401,
     };
-    let mut response = HttpMcpResponse::json(
+    let response = HttpMcpResponse::json(
         status,
         json!({
             "error": error.code,
@@ -163,10 +186,30 @@ fn auth_error_response(config: &RemoteMcpConfig, error: GatewayError) -> HttpMcp
             "oauth_protected_resource": protected_resource_metadata(config)
         }),
     );
-    if status == 401 {
+    with_resource_metadata_challenge(config, response)
+}
+
+/// Adds one canonical discovery challenge to unauthorized responses.
+pub(crate) fn with_resource_metadata_challenge(
+    config: &RemoteMcpConfig,
+    mut response: HttpMcpResponse,
+) -> HttpMcpResponse {
+    if response.status == 401 {
+        let metadata = match protected_resource_metadata_url(config) {
+            Ok(url) => url,
+            Err(_) => {
+                return HttpMcpResponse::json(
+                    500,
+                    json!({
+                        "error": ErrorCode::ConfigInvalid,
+                        "message": auth_response_message(500),
+                    }),
+                );
+            }
+        };
         response.headers.insert(
             "www-authenticate".to_string(),
-            "Bearer resource_metadata=\"/.well-known/oauth-protected-resource\"".to_string(),
+            format!("Bearer resource_metadata=\"{metadata}\""),
         );
     }
     response

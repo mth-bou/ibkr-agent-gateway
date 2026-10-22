@@ -1,8 +1,11 @@
 //! Streamable HTTP MCP transport facade.
 
 use super::{
-    http_auth::{RemoteMcpAuthVerifier, authorize_remote_request_with_verifier},
-    oauth_metadata::{PROTECTED_RESOURCE_METADATA_PATH, protected_resource_metadata},
+    http_auth::{
+        RemoteMcpAuthVerifier, authorize_remote_request_with_verifier,
+        with_resource_metadata_challenge,
+    },
+    oauth_metadata::{is_protected_resource_metadata_path, protected_resource_metadata},
     registry::find_broker_tool_schema_with_live,
     session::HttpMcpSessionIds,
 };
@@ -179,7 +182,7 @@ pub fn handle_http_mcp_request(
     jwks: Option<&Jwks>,
     request: &HttpMcpRequest,
 ) -> HttpMcpResponse {
-    if request.path == PROTECTED_RESOURCE_METADATA_PATH {
+    if is_protected_resource_metadata_path(config, &request.path) {
         return protected_resource_metadata_response(config);
     }
 
@@ -213,21 +216,27 @@ pub fn handle_http_mcp_request(
         );
     }
     let Some(jwks) = jwks else {
-        return HttpMcpResponse::json(
-            401,
-            json!({
-                "error": "jwks_unavailable",
-                "message": "Remote MCP cannot validate tokens without JWKS"
-            }),
+        return with_resource_metadata_challenge(
+            config,
+            HttpMcpResponse::json(
+                401,
+                json!({
+                    "error": "jwks_unavailable",
+                    "message": "Remote MCP cannot validate tokens without JWKS"
+                }),
+            ),
         );
     };
     let Ok(runtime) = HttpMcpRuntime::new(config, jwks) else {
-        return HttpMcpResponse::json(
-            401,
-            json!({
-                "error": "jwks_unavailable",
-                "message": "Remote MCP cannot prepare token validation"
-            }),
+        return with_resource_metadata_challenge(
+            config,
+            HttpMcpResponse::json(
+                401,
+                json!({
+                    "error": "jwks_unavailable",
+                    "message": "Remote MCP cannot prepare token validation"
+                }),
+            ),
         );
     };
 
@@ -241,7 +250,7 @@ pub fn handle_http_mcp_request_with_runtime(
     runtime: &HttpMcpRuntime,
     request: &HttpMcpRequest,
 ) -> HttpMcpResponse {
-    if request.path == PROTECTED_RESOURCE_METADATA_PATH {
+    if is_protected_resource_metadata_path(config, &request.path) {
         return protected_resource_metadata_response(config);
     }
 
@@ -276,7 +285,7 @@ pub fn handle_http_mcp_request_with_runtime(
         );
     };
     if !has_structurally_valid_bearer_jwt(&request.headers) {
-        return bearer_token_invalid_response();
+        return bearer_token_invalid_response(config);
     }
     if !runtime_rate_limit_allows(runtime, &request.headers) {
         return HttpMcpResponse::json(
@@ -331,19 +340,15 @@ fn has_structurally_valid_bearer_jwt(headers: &BTreeMap<String, String>) -> bool
     token.split('.').count() == 3
 }
 
-fn bearer_token_invalid_response() -> HttpMcpResponse {
-    let mut response = HttpMcpResponse::json(
+fn bearer_token_invalid_response(config: &RemoteMcpConfig) -> HttpMcpResponse {
+    let response = HttpMcpResponse::json(
         401,
         json!({
             "error": "AUTH_TOKEN_INVALID",
             "message": "Authentication failed"
         }),
     );
-    response.headers.insert(
-        "www-authenticate".to_string(),
-        "Bearer resource_metadata=\"/.well-known/oauth-protected-resource\"".to_string(),
-    );
-    response
+    with_resource_metadata_challenge(config, response)
 }
 
 fn runtime_rate_limit_allows(runtime: &HttpMcpRuntime, headers: &BTreeMap<String, String>) -> bool {
