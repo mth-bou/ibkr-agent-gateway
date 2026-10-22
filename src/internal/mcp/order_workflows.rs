@@ -205,7 +205,12 @@ pub async fn handle_paper_submit(
     };
     context
         .audit_writer
-        .insert_order_pending_with_context(&idempotency_key, &request_hash, Some(&recovery_context))
+        .insert_order_pending_with_approvals(
+            &idempotency_key,
+            &request_hash,
+            Some(&recovery_context),
+            std::slice::from_ref(&request.approval),
+        )
         .await?;
 
     let mut idempotency_store = IdempotencyStore::default();

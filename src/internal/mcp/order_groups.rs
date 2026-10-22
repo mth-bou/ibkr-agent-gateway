@@ -143,7 +143,12 @@ pub async fn handle_paper_bracket_submit(
     };
     context
         .audit_writer
-        .insert_order_pending_with_context(&idempotency_key, &request_hash, Some(&recovery_context))
+        .insert_order_pending_with_approvals(
+            &idempotency_key,
+            &request_hash,
+            Some(&recovery_context),
+            &approved_group.approvals,
+        )
         .await?;
     let mut idempotency_store = IdempotencyStore::default();
     let lifecycle = match submit_paper_group_order(
@@ -231,7 +236,12 @@ pub async fn handle_live_bracket_submit(
     };
     context
         .audit_writer
-        .insert_order_pending_with_context(&idempotency_key, &request_hash, Some(&recovery_context))
+        .insert_order_pending_with_approvals(
+            &idempotency_key,
+            &request_hash,
+            Some(&recovery_context),
+            &approved_group.approvals,
+        )
         .await?;
     let mut idempotency_store = IdempotencyStore::default();
     let lifecycle =

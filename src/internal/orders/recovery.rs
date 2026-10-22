@@ -79,8 +79,9 @@ pub async fn recover_pending_order_idempotency(
             }
         };
         let payload = recovered_payload(&context, order)?;
+        let approvals = audit_writer.reserved_approvals(&idempotency_key).await?;
         audit_writer
-            .complete_order_idempotency(&idempotency_key, &record.request_hash, &payload)
+            .complete_order_workflow(&idempotency_key, &record.request_hash, &payload, &approvals)
             .await?;
         report.completed += 1;
     }

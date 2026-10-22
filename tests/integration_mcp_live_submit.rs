@@ -560,3 +560,81 @@ impl LiveOrderWriter for PendingCancelWriter {
         ))
     }
 }
+
+struct BlockingFirstWriter {
+    calls: std::sync::atomic::AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl LiveOrderWriter for BlockingFirstWriter {
+    async fn submit_live(
+        &self,
+        order: &ValidatedOrder,
+        key: &IdempotencyKey,
+    ) -> Result<LiveSubmitReceipt, GatewayError> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        LocalCandidateLiveWriter.submit_live(order, key).await
+    }
+    async fn cancel_live(
+        &self,
+        account: &AccountId,
+        order: &BrokerOrderId,
+        key: &IdempotencyKey,
+    ) -> Result<LiveCancelReceipt, GatewayError> {
+        LocalCandidateLiveWriter
+            .cancel_live(account, order, key)
+            .await
+    }
+    async fn modify_live(
+        &self,
+        account: &AccountId,
+        order: &BrokerOrderId,
+        changes: &OrderModifyFields,
+        key: &IdempotencyKey,
+    ) -> Result<LiveModifyReceipt, GatewayError> {
+        LocalCandidateLiveWriter
+            .modify_live(account, order, changes, key)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn concurrent_submits_cannot_share_one_approval() -> Result<(), Box<dyn std::error::Error>> {
+    let audit =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let request = live::live_submit_request()?;
+    let preview = create_order_preview(&request.order, AuditEventId::new(), None, None)?;
+    audit.append_order_preview(&preview, &request.order).await?;
+    audit.append_approval(&request.approval).await?;
+    let writer = BlockingFirstWriter {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    };
+    let context = live_context_with_live_writer(&audit, request.order.account_id.clone(), &writer)?;
+    let scopes = ScopeSet::local_with_live([ORDERS_LIVE_SUBMIT])?;
+    let first_args = serde_json::json!({"account_id":request.order.account_id.as_str(), "preview_id":request.order.preview_id.as_uuid().to_string(), "approval_id":request.approval.approval_id.as_uuid().to_string(), "idempotency_key":"first-reservation"});
+    let mut second_args = first_args.clone();
+    second_args["idempotency_key"] = serde_json::json!("second-reservation");
+    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(handle_live_submit(&context, &scopes, &first_args), async {
+            writer.entered.notified().await;
+            let result = handle_live_submit(&context, &scopes, &second_args).await;
+            writer.release.notify_one();
+            result
+        })
+    })
+    .await?;
+    first?;
+    assert_eq!(
+        second.err().map(|error| error.code),
+        Some(ErrorCode::ApprovalConsumed)
+    );
+    assert_eq!(writer.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    Ok(())
+}

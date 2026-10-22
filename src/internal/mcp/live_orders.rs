@@ -154,7 +154,12 @@ pub async fn handle_live_submit(
     };
     context
         .audit_writer
-        .insert_order_pending_with_context(&idempotency_key, &request_hash, Some(&recovery_context))
+        .insert_order_pending_with_approvals(
+            &idempotency_key,
+            &request_hash,
+            Some(&recovery_context),
+            std::slice::from_ref(&request.approval),
+        )
         .await?;
 
     let result = match submit_live_order_without_local_idempotency(
@@ -360,7 +365,12 @@ pub async fn handle_live_modify(
     };
     context
         .audit_writer
-        .insert_order_pending_with_context(&idempotency_key, &request_hash, Some(&recovery_context))
+        .insert_order_pending_with_approvals(
+            &idempotency_key,
+            &request_hash,
+            Some(&recovery_context),
+            std::slice::from_ref(&request.approval),
+        )
         .await?;
 
     let result = match modify_live_order_without_local_idempotency(

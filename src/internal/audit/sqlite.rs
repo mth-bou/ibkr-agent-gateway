@@ -135,6 +135,14 @@ pub struct OrderIdempotencyRecoveryContext {
 }
 
 impl SqliteAuditWriter {
+    /// Derives the audit-safe account identity without exposing key material.
+    pub fn compute_account_id_hash(
+        &self,
+        account_id: &str,
+    ) -> Result<crate::internal::domain::AccountIdHash, GatewayError> {
+        self.audit_hmac_key.compute_account_id_hash(account_id)
+    }
+
     /// Opens a SQLite audit writer and ensures the schema exists.
     ///
     /// The connection is configured for WAL journalling and `NORMAL`
@@ -179,6 +187,10 @@ impl SqliteAuditWriter {
             .execute(&pool)
             .await
             .map_err(|err| map_audit_error(err, "apply order group schema migration"))?;
+        query(include_str!("migrations/0005_approval_reservations.sql"))
+            .execute(&pool)
+            .await
+            .map_err(|err| map_audit_error(err, "apply approval reservation migration"))?;
         ensure_order_idempotency_columns(&pool).await?;
 
         let last_chain_hash = load_last_chain_hash(&pool).await?;
@@ -763,6 +775,25 @@ impl SqliteAuditWriter {
         request_hash: &str,
         recovery_context: Option<&OrderIdempotencyRecoveryContext>,
     ) -> Result<(), GatewayError> {
+        self.insert_order_pending_with_approvals(
+            idempotency_key,
+            request_hash,
+            recovery_context,
+            &[],
+        )
+        .await
+    }
+
+    /// Atomically reserves each one-use approval and records the pending writer.
+    /// Reservations survive crashes and ambiguous broker failures. They are released
+    /// only when validation proves that the writer was never reached.
+    pub async fn insert_order_pending_with_approvals(
+        &self,
+        idempotency_key: &IdempotencyKey,
+        request_hash: &str,
+        recovery_context: Option<&OrderIdempotencyRecoveryContext>,
+        approvals: &[ApprovalRecord],
+    ) -> Result<(), GatewayError> {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let payload_json = match recovery_context {
             Some(context) => {
@@ -770,36 +801,94 @@ impl SqliteAuditWriter {
             }
             None => "{}".to_string(),
         };
-        query(
-            "INSERT INTO order_idempotency_records (idempotency_key, request_hash, result_hash, created_at, payload_json, status, updated_at, failure_json) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, NULL)",
-        )
-        .bind(idempotency_key.as_str())
-        .bind(request_hash)
-        .bind(now)
-        .bind(payload_json)
-        .bind("pending_writer")
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(|err| map_audit_error(err, "insert pending order idempotency record"))?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|err| map_audit_error(err, "begin approval reservation"))?;
+        for approval in approvals {
+            let row = query("SELECT status, expires_at, account_id_hash FROM approval_records WHERE approval_id = ?1")
+                .bind(approval.approval_id.as_uuid().to_string()).fetch_optional(&mut *tx).await
+                .map_err(|err| map_audit_error(err, "load approval for reservation"))?;
+            let Some(row) = row else {
+                return Err(approval_reservation_error());
+            };
+            let status: String = row
+                .try_get("status")
+                .map_err(|err| map_audit_error(err, "decode approval status"))?;
+            let expires_at: i64 = row
+                .try_get("expires_at")
+                .map_err(|err| map_audit_error(err, "decode approval expiry"))?;
+            let account_hash: String = row
+                .try_get("account_id_hash")
+                .map_err(|err| map_audit_error(err, "decode approval account"))?;
+            if status != "approved"
+                || expires_at <= now
+                || account_hash
+                    != self
+                        .audit_hmac_key
+                        .compute_account_id_hash(approval.account_id.as_str())?
+                        .as_str()
+            {
+                return Err(approval_reservation_error());
+            }
+            let inserted = query("INSERT OR IGNORE INTO approval_reservations (approval_id, idempotency_key, reserved_at) VALUES (?1, ?2, ?3)")
+                .bind(approval.approval_id.as_uuid().to_string()).bind(idempotency_key.as_str()).bind(now)
+                .execute(&mut *tx).await.map_err(|err| map_audit_error(err, "reserve one-use approval"))?;
+            if inserted.rows_affected() != 1 {
+                return Err(approval_reservation_error());
+            }
+        }
+        query("INSERT INTO order_idempotency_records (idempotency_key, request_hash, result_hash, created_at, payload_json, status, updated_at, failure_json) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, NULL)")
+            .bind(idempotency_key.as_str()).bind(request_hash).bind(now).bind(payload_json).bind("pending_writer").bind(now)
+            .execute(&mut *tx).await.map_err(|err| map_audit_error(err, "insert pending order idempotency record"))?;
+        tx.commit()
+            .await
+            .map_err(|err| map_audit_error(err, "commit approval reservation"))?;
         Ok(())
     }
 
-    /// Removes a pending writer call when validation failed before the writer.
+    /// Loads the approvals held by a workflow for crash recovery.
+    pub async fn reserved_approvals(
+        &self,
+        key: &IdempotencyKey,
+    ) -> Result<Vec<ApprovalRecord>, GatewayError> {
+        let rows = query("SELECT a.payload_json FROM approval_records a JOIN approval_reservations r ON a.approval_id = r.approval_id WHERE r.idempotency_key = ?1")
+            .bind(key.as_str()).fetch_all(&self.pool).await.map_err(|err| map_audit_error(err, "load reserved approvals"))?;
+        rows.into_iter()
+            .map(|row| {
+                let payload: String = row
+                    .try_get("payload_json")
+                    .map_err(|err| map_audit_error(err, "decode reserved approval"))?;
+                serde_json::from_str(&payload).map_err(|_| approval_reservation_error())
+            })
+            .collect()
+    }
+
+    /// Removes a pre-writer refusal and releases its approvals in one transaction.
     pub async fn delete_order_pending(
         &self,
         idempotency_key: &IdempotencyKey,
         request_hash: &str,
     ) -> Result<(), GatewayError> {
-        query(
-            "DELETE FROM order_idempotency_records WHERE idempotency_key = ?1 AND request_hash = ?2 AND status = ?3",
-        )
-        .bind(idempotency_key.as_str())
-        .bind(request_hash)
-        .bind("pending_writer")
-        .execute(&self.pool)
-        .await
-        .map_err(|err| map_audit_error(err, "delete pending order idempotency record"))?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|err| map_audit_error(err, "begin pre-writer cleanup"))?;
+        let deleted = query("DELETE FROM order_idempotency_records WHERE idempotency_key = ?1 AND request_hash = ?2 AND status = ?3")
+            .bind(idempotency_key.as_str()).bind(request_hash).bind("pending_writer").execute(&mut *tx).await
+            .map_err(|err| map_audit_error(err, "delete pending workflow"))?;
+        if deleted.rows_affected() == 1 {
+            query("DELETE FROM approval_reservations WHERE idempotency_key = ?1")
+                .bind(idempotency_key.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| map_audit_error(err, "release pre-writer approvals"))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|err| map_audit_error(err, "commit pre-writer cleanup"))?;
         Ok(())
     }
 
@@ -1506,5 +1595,14 @@ fn map_audit_error(error: SqlxError, operation: &str) -> GatewayError {
         "Audit storage operation failed",
         true,
         Some("Check local audit SQLite storage".to_string()),
+    )
+}
+
+fn approval_reservation_error() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::ApprovalConsumed,
+        "Approval is expired, consumed, or reserved by another workflow",
+        false,
+        Some("Use a fresh approval or reconcile its existing workflow".to_string()),
     )
 }

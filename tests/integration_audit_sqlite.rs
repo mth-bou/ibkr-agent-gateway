@@ -371,3 +371,113 @@ fn live_lifecycle(
         updated_at: OffsetDateTime::now_utc(),
     }
 }
+
+#[tokio::test]
+async fn approval_reservations_are_atomic_and_pre_writer_refusals_release_them()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{
+        approval::ApprovalService,
+        domain::{AccountId, LocalUserId, OrderPreviewId},
+        orders::IdempotencyKey,
+    };
+    let writer = SqliteAuditWriter::connect(
+        "sqlite::memory:",
+        std::sync::Arc::new(AuditHmacKey::ephemeral()?),
+    )
+    .await?;
+    let mut service = ApprovalService::default();
+    let first = service.create_approval(
+        OrderPreviewId::new(),
+        AccountId::from_static("DU1234567"),
+        LocalUserId::from_static("operator"),
+        300,
+    );
+    let second = service.create_approval(
+        OrderPreviewId::new(),
+        first.account_id.clone(),
+        first.approved_by.clone(),
+        300,
+    );
+    writer.append_approval(&first).await?;
+    writer.append_approval(&second).await?;
+    let key = IdempotencyKey::new("approval-owner")?;
+    writer
+        .insert_order_pending_with_approvals(&key, "hash", None, std::slice::from_ref(&first))
+        .await?;
+    let competing = IdempotencyKey::new("competing")?;
+    let result = writer
+        .insert_order_pending_with_approvals(
+            &competing,
+            "other",
+            None,
+            &[second.clone(), first.clone()],
+        )
+        .await;
+    assert_eq!(
+        result.err().map(|error| error.code),
+        Some(ibkr_agent_gateway::prelude::ErrorCode::ApprovalConsumed)
+    );
+    assert!(
+        writer.reserved_approvals(&competing).await?.is_empty(),
+        "partial bracket reservations must roll back"
+    );
+    writer.delete_order_pending(&key, "wrong-hash").await?;
+    assert_eq!(
+        writer.reserved_approvals(&key).await?.len(),
+        1,
+        "wrong key/hash cannot release ownership"
+    );
+    writer.delete_order_pending(&key, "hash").await?;
+    assert!(writer.reserved_approvals(&key).await?.is_empty());
+    writer
+        .insert_order_pending_with_approvals(&competing, "other", None, &[first, second])
+        .await?;
+    assert_eq!(writer.reserved_approvals(&competing).await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ambiguous_writer_failures_keep_approvals_reserved()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{
+        approval::ApprovalService,
+        domain::{AccountId, ErrorCode, GatewayError, LocalUserId, OrderPreviewId},
+        orders::IdempotencyKey,
+    };
+    let writer = SqliteAuditWriter::connect(
+        "sqlite::memory:",
+        std::sync::Arc::new(AuditHmacKey::ephemeral()?),
+    )
+    .await?;
+    let approval = ApprovalService::default().create_approval(
+        OrderPreviewId::new(),
+        AccountId::from_static("DU1234567"),
+        LocalUserId::from_static("operator"),
+        300,
+    );
+    writer.append_approval(&approval).await?;
+    let key = IdempotencyKey::new("ambiguous")?;
+    writer
+        .insert_order_pending_with_approvals(&key, "hash", None, std::slice::from_ref(&approval))
+        .await?;
+    writer
+        .mark_order_failed_after_writer(
+            &key,
+            "hash",
+            &GatewayError::new(ErrorCode::BrokerBackendUnavailable, "timeout", true, None),
+        )
+        .await?;
+    assert_eq!(writer.reserved_approvals(&key).await?.len(), 1);
+    assert!(
+        writer
+            .insert_order_pending_with_approvals(
+                &IdempotencyKey::new("retry")?,
+                "retry",
+                None,
+                &[approval]
+            )
+            .await
+            .is_err()
+    );
+    Ok(())
+}
