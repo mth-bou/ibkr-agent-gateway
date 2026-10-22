@@ -176,3 +176,140 @@ fn validated_order(account_id: AccountId) -> Result<ValidatedOrder, Box<dyn std:
         warnings: Vec::new(),
     })
 }
+
+#[tokio::test]
+async fn cli_paper_client_portal_submit_cancel_and_replay_use_real_selected_writer()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/iserver/account/DU1234567/orders"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!([{"order_id":"paper-real-receipt","order_status":"Submitted"}]),
+            ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/iserver/account/DU1234567/order/paper-real-receipt"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({"order_id":"paper-real-receipt","order_status":"PendingCancel"}),
+            ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let directory = std::env::temp_dir().join(format!("ibkr-paper-cli-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory)?;
+    let config_path = directory.join("config.yaml");
+    let database = directory.join("audit.sqlite3");
+    let secret = "paper-cli-fixture-secret-00000000000000000000000000000000";
+    let sqlite_url = format!("sqlite://{}?mode=rwc", database.display());
+    let writer = SqliteAuditWriter::connect(
+        &sqlite_url,
+        Arc::new(AuditHmacKey::new(secret.as_bytes().to_vec())?),
+    )
+    .await?;
+    let account = AccountId::from_static("DU1234567");
+    let order = validated_order(account.clone())?;
+    let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
+    writer.append_order_preview(&preview, &order).await?;
+    let approval = ApprovalService::default().create_approval(
+        order.preview_id.clone(),
+        account,
+        LocalUserId::from_static("operator"),
+        300,
+    );
+    writer.append_approval(&approval).await?;
+    let config = |enabled: bool, allowlist: &str| {
+        format!(
+            "broker:\n  backend: client_portal_gateway\n  base_url: {}/\nauth:\n  enabled_scopes: [ibkr:orders:paper:submit, ibkr:orders:paper:cancel]\naudit:\n  sqlite_path: {}\n  hmac_secret_env: IBKR_PAPER_CLI_TEST_SECRET\npaper_trading:\n  enabled: {}\n  allowed_accounts: [{}]\n",
+            server.uri(),
+            database.display(),
+            enabled,
+            allowlist
+        )
+    };
+    std::fs::write(&config_path, config(true, "DU1234567"))?;
+    let submit_args = vec![
+        "orders".to_string(),
+        "submit".to_string(),
+        "--account".to_string(),
+        "DU1234567".to_string(),
+        "--approval-id".to_string(),
+        approval.approval_id.as_uuid().to_string(),
+        "--idempotency-key".to_string(),
+        "cli-real-paper".to_string(),
+        "--enable-paper".to_string(),
+        "--paper-broker".to_string(),
+        "client-portal".to_string(),
+    ];
+    for _ in 0..2 {
+        let output = run_paper_cli(&config_path, secret, submit_args.clone()).await?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(value["broker_order_id"], "paper-real-receipt");
+    }
+    let cancel_args = |key: &str| {
+        [
+            "orders",
+            "cancel",
+            "--account",
+            "DU1234567",
+            "--broker-order-id",
+            "paper-real-receipt",
+            "--idempotency-key",
+            key,
+            "--enable-paper",
+            "--paper-broker",
+            "client-portal",
+        ]
+        .map(str::to_string)
+        .to_vec()
+    };
+    let output = run_paper_cli(&config_path, secret, cancel_args("cli-real-cancel")).await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::write(&config_path, config(false, "DU1234567"))?;
+    let disabled = run_paper_cli(&config_path, secret, cancel_args("cli-disabled-cancel")).await?;
+    assert!(!disabled.status.success());
+    assert!(String::from_utf8_lossy(&disabled.stderr).contains("PAPER_TRADING_DISABLED"));
+    std::fs::write(&config_path, config(true, "DU9999999"))?;
+    let denied = run_paper_cli(&config_path, secret, cancel_args("cli-other-cancel")).await?;
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("PAPER_TRADING_DISABLED"));
+    assert_eq!(server.received_requests().await.ok_or("requests")?.len(), 2);
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+async fn run_paper_cli(
+    config: &std::path::Path,
+    secret: &str,
+    args: Vec<String>,
+) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    let config = config.to_path_buf();
+    let secret = secret.to_string();
+    Ok(tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+            .arg("--config")
+            .arg(config)
+            .arg("--json")
+            .args(args)
+            .env("IBKR_PAPER_CLI_TEST_SECRET", secret)
+            .output()
+    })
+    .await??)
+}

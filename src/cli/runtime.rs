@@ -4,15 +4,15 @@ use crate::internal::audit::{AuditHmacKey, SqliteAuditWriter};
 use crate::internal::auth::{LOCAL_SCOPES, ScopeSet};
 use crate::internal::backend::{BackendFactoryConfig, IbkrBackend, create_backend};
 use crate::internal::config::{
-    AuditRetentionConfig, LiveTradingConfig, RemoteMcpConfig, SidecarConfig,
-    validate_audit_retention_config, validate_live_trading_config, validate_remote_mcp_config,
-    validate_sidecar_config, validate_tls_bypass_localhost_only,
+    AuditRetentionConfig, LiveTradingConfig, PaperTradingConfig, RemoteMcpConfig, SidecarConfig,
+    validate_audit_retention_config, validate_live_trading_config, validate_paper_trading_config,
+    validate_remote_mcp_config, validate_sidecar_config, validate_tls_bypass_localhost_only,
 };
-use crate::internal::cpapi::{ClientPortalClient, ClientPortalLiveWriter};
+use crate::internal::cpapi::{ClientPortalClient, ClientPortalLiveWriter, ClientPortalPaperWriter};
 use crate::internal::domain::{AccountId, BrokerBackendKind, ErrorCode, GatewayError};
 use crate::internal::orders::{
-    LiveOrderWriter, LocalCandidateLiveWriter, RefusingLiveWriter,
-    recover_pending_order_idempotency,
+    LiveOrderWriter, LocalCandidateLiveWriter, LocalCandidatePaperWriter, PaperOrderWriter,
+    RefusingLiveWriter, RefusingPaperWriter, recover_pending_order_idempotency,
 };
 use crate::internal::risk::LiveLimitPolicy;
 use serde::Deserialize;
@@ -40,6 +40,8 @@ pub struct CliRuntime {
     pub live_trading_config: LiveTradingConfig,
     /// Explicit operator-owned limits; no policy is synthesized from its id.
     pub live_limit_policy: Option<LiveLimitPolicy>,
+    /// Validated deployment-owned paper enablement and account allowlist.
+    pub paper_trading_config: PaperTradingConfig,
     /// Remote MCP configuration loaded from the CLI config file.
     pub remote_mcp_config: RemoteMcpConfig,
     /// Sidecar relay configuration loaded from the CLI config file.
@@ -80,12 +82,48 @@ impl CliRuntime {
             live_reconciler_interval_seconds: config.live_reconciler_interval_seconds,
             live_trading_config: config.live_trading_config,
             live_limit_policy: config.live_limit_policy,
+            paper_trading_config: config.paper_trading_config,
             remote_mcp_config: config.remote_mcp_config,
             sidecar_config: config.sidecar_config,
             backend_kind: config.backend,
             client_portal_base_url: config.client_portal_base_url,
             verify_tls: config.verify_tls,
         })
+    }
+
+    /// Builds an explicit paper writer; a real writer requires the real read backend.
+    pub fn paper_order_writer(
+        &self,
+        choice: crate::cli::PaperBrokerChoice,
+    ) -> Result<Box<dyn PaperOrderWriter>, GatewayError> {
+        match choice {
+            crate::cli::PaperBrokerChoice::LocalCandidate => {
+                Ok(Box::new(LocalCandidatePaperWriter))
+            }
+            crate::cli::PaperBrokerChoice::Refusing => Ok(Box::new(RefusingPaperWriter)),
+            crate::cli::PaperBrokerChoice::ClientPortal => {
+                if self.backend_kind != BrokerBackendKind::ClientPortalGateway {
+                    return Err(GatewayError::new(
+                        ErrorCode::ConfigInvalid,
+                        "Client Portal paper writer requires the Client Portal Gateway backend",
+                        false,
+                        Some("Configure broker.backend: client_portal_gateway".to_string()),
+                    ));
+                }
+                let base_url = self.client_portal_base_url.clone().ok_or_else(|| {
+                    GatewayError::new(
+                        ErrorCode::ConfigMissingBrokerBaseUrl,
+                        "Client Portal Gateway base URL is required for paper writer",
+                        false,
+                        Some("Configure broker.base_url".to_string()),
+                    )
+                })?;
+                Ok(Box::new(ClientPortalPaperWriter::with_config(
+                    ClientPortalClient::new(base_url, self.verify_tls)?,
+                    self.paper_trading_config.clone(),
+                )))
+            }
+        }
     }
 
     /// Builds the live order writer selected by the CLI.
@@ -132,6 +170,7 @@ struct CliRuntimeConfig {
     live_reconciler_interval_seconds: u64,
     live_trading_config: LiveTradingConfig,
     live_limit_policy: Option<LiveLimitPolicy>,
+    paper_trading_config: PaperTradingConfig,
     remote_mcp_config: RemoteMcpConfig,
     sidecar_config: SidecarConfig,
 }
@@ -150,6 +189,10 @@ impl CliRuntimeConfig {
             live_reconciler_interval_seconds: default_live_reconciler_interval_seconds(),
             live_trading_config: LiveTradingConfig::default(),
             live_limit_policy: None,
+            paper_trading_config: PaperTradingConfig {
+                enabled: true,
+                allowed_accounts: vec![AccountId::from_static("DU1234567")],
+            },
             remote_mcp_config: RemoteMcpConfig::default(),
             sidecar_config: SidecarConfig::default(),
         })
@@ -178,6 +221,7 @@ impl CliRuntimeConfig {
                 )
             })?;
 
+        let paper_trading_config = file_config.paper_trading.into_paper_config()?;
         let backend = parse_backend(&file_config.broker.backend)?;
         let client_portal_base_url = match backend {
             BrokerBackendKind::Fake => None,
@@ -239,6 +283,7 @@ impl CliRuntimeConfig {
             live_reconciler_interval_seconds,
             live_trading_config,
             live_limit_policy,
+            paper_trading_config,
             remote_mcp_config,
             sidecar_config,
         })
@@ -276,6 +321,8 @@ struct CliConfigFile {
     safety: SafetyConfigFile,
     #[serde(default)]
     live_trading: LiveTradingConfigFile,
+    #[serde(default)]
+    paper_trading: PaperTradingConfigFile,
     #[serde(default)]
     remote_mcp: RemoteMcpConfigFile,
     #[serde(default)]
@@ -338,6 +385,33 @@ struct SafetyConfigFile {
     live_trading_enabled: bool,
     #[serde(default)]
     sidecar_enabled: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PaperTradingConfigFile {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    allowed_accounts: Vec<String>,
+}
+
+impl PaperTradingConfigFile {
+    fn into_paper_config(self) -> Result<PaperTradingConfig, GatewayError> {
+        let allowed_accounts = self.allowed_accounts.into_iter().map(|value| {
+            let account = AccountId::new(value).ok_or_else(|| GatewayError::new(ErrorCode::ConfigInvalid,"Invalid paper account allowlist",false,None))?;
+            if !crate::internal::cpapi::orders_write::is_paper_account(&account) {
+                return Err(GatewayError::new(ErrorCode::ConfigInvalid,"paper_trading.allowed_accounts requires explicit DU paper account identifiers",false,None));
+            }
+            Ok(account)
+        }).collect::<Result<Vec<_>,GatewayError>>()?;
+        let config = PaperTradingConfig {
+            enabled: self.enabled,
+            allowed_accounts,
+        };
+        validate_paper_trading_config(&config)?;
+        Ok(config)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -636,6 +710,52 @@ mod tests {
         validate_tls_bypass_localhost_only,
     };
     use crate::internal::domain::{AccountId, ErrorCode};
+
+    #[tokio::test]
+    async fn real_paper_writer_requires_real_backend() -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = super::CliRuntime::load(None).await?;
+        let error = runtime
+            .paper_order_writer(crate::cli::PaperBrokerChoice::ClientPortal)
+            .err()
+            .ok_or("real writer accepted fake backend")?;
+        assert_eq!(error.code, ErrorCode::ConfigInvalid);
+        Ok(())
+    }
+
+    #[test]
+    fn paper_config_requires_explicit_du_allowlist_and_preserves_disabled_default()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(
+            !super::PaperTradingConfigFile::default()
+                .into_paper_config()?
+                .enabled
+        );
+        for accounts in [
+            Vec::new(),
+            vec!["U1234567".to_string()],
+            vec!["DU".to_string()],
+            vec!["DU12abc".to_string()],
+        ] {
+            assert!(
+                super::PaperTradingConfigFile {
+                    enabled: true,
+                    allowed_accounts: accounts
+                }
+                .into_paper_config()
+                .is_err()
+            );
+        }
+        let config = super::PaperTradingConfigFile {
+            enabled: true,
+            allowed_accounts: vec!["DU1234567".to_string()],
+        }
+        .into_paper_config()?;
+        assert_eq!(
+            config.allowed_accounts,
+            vec![AccountId::from_static("DU1234567")]
+        );
+        Ok(())
+    }
 
     #[test]
     fn live_config_file_preserves_operator_allowlist() -> Result<(), Box<dyn std::error::Error>> {

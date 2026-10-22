@@ -46,6 +46,17 @@ pub enum LiveBrokerChoice {
     Refusing,
 }
 
+/// Paper writer explicitly selected by the operator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum PaperBrokerChoice {
+    /// Simulate paper writes without broker network calls.
+    LocalCandidate,
+    /// Submit to configured, allowlisted Client Portal paper accounts.
+    ClientPortal,
+    /// Refuse all paper writes.
+    Refusing,
+}
+
 /// Top-level commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -343,6 +354,9 @@ pub enum OrdersCommand {
         /// Explicitly enable paper submit.
         #[arg(long, default_value_t = false)]
         enable_paper: bool,
+        /// Paper writer backend.
+        #[arg(long, value_enum, default_value_t = PaperBrokerChoice::LocalCandidate)]
+        paper_broker: PaperBrokerChoice,
     },
     /// Cancel a paper order candidate when explicitly enabled.
     Cancel {
@@ -358,6 +372,9 @@ pub enum OrdersCommand {
         /// Explicitly enable paper cancel.
         #[arg(long, default_value_t = false)]
         enable_paper: bool,
+        /// Paper writer backend.
+        #[arg(long, value_enum, default_value_t = PaperBrokerChoice::LocalCandidate)]
+        paper_broker: PaperBrokerChoice,
     },
     /// Live order submit gated by explicit live flags.
     LiveSubmit {
@@ -485,6 +502,9 @@ pub enum McpCommand {
         /// Live writer backend for explicit live MCP tools.
         #[arg(long, value_enum, default_value_t = LiveBrokerChoice::LocalCandidate)]
         live_broker: LiveBrokerChoice,
+        /// Paper writer backend for explicit paper MCP tools.
+        #[arg(long, value_enum, default_value_t = PaperBrokerChoice::LocalCandidate)]
+        paper_broker: PaperBrokerChoice,
         /// Open the in-memory live kill switch for this MCP server process.
         #[arg(long, default_value_t = false)]
         open_live_kill_switch: bool,
@@ -761,6 +781,7 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
                     approval_id,
                     idempotency_key,
                     enable_paper,
+                    paper_broker,
                 },
         } => match (
             account.as_deref(),
@@ -768,8 +789,13 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
             idempotency_key.as_deref(),
         ) {
             (Some(account), Some(approval_id), Some(idempotency_key)) => {
-                commands::orders_paper::submit(
-                    &runtime.audit_writer,
+                let writer = runtime.paper_order_writer(*paper_broker)?;
+                commands::orders_paper::submit_with_runtime(
+                    commands::orders_paper::PaperOrderCommandRuntime {
+                        audit_writer: &runtime.audit_writer,
+                        writer: writer.as_ref(),
+                        config: &runtime.paper_trading_config,
+                    },
                     account,
                     approval_id,
                     idempotency_key,
@@ -793,6 +819,7 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
                     broker_order_id,
                     idempotency_key,
                     enable_paper,
+                    paper_broker,
                 },
         } => match (
             account.as_deref(),
@@ -800,8 +827,13 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
             idempotency_key.as_deref(),
         ) {
             (Some(account), Some(broker_order_id), Some(idempotency_key)) => {
-                commands::orders_paper::cancel(
-                    &runtime.audit_writer,
+                let writer = runtime.paper_order_writer(*paper_broker)?;
+                commands::orders_paper::cancel_with_runtime(
+                    commands::orders_paper::PaperOrderCommandRuntime {
+                        audit_writer: &runtime.audit_writer,
+                        writer: writer.as_ref(),
+                        config: &runtime.paper_trading_config,
+                    },
                     account,
                     broker_order_id,
                     idempotency_key,
@@ -928,10 +960,12 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
                     enable_remote_mcp,
                     bind,
                     live_broker,
+                    paper_broker,
                     open_live_kill_switch,
                 },
         } => {
             let live_writer = runtime.live_order_writer(*live_broker)?;
+            let _paper_writer = runtime.paper_order_writer(*paper_broker)?;
             commands::mcp::serve(
                 runtime.backend.as_ref(),
                 &runtime.audit_writer,

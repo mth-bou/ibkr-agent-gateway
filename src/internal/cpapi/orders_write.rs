@@ -10,7 +10,8 @@ use super::live_writer::{
     SubmitOutcome, build_modify_body, build_submit_body, interpret_submit_response,
     is_cancel_accepted_status, is_modify_accepted_status, read_broker_order_id, too_many_replies,
 };
-use crate::internal::domain::{AccountId, BrokerOrderId, GatewayError, ValidatedOrder};
+use crate::internal::config::PaperTradingConfig;
+use crate::internal::domain::{AccountId, BrokerOrderId, ErrorCode, GatewayError, ValidatedOrder};
 use crate::internal::orders::{
     IdempotencyKey, OrderModifyFields, PaperCancelReceipt, PaperModifyReceipt, PaperOrderWriter,
     PaperSubmitReceipt,
@@ -42,29 +43,72 @@ pub struct ClientPortalPaperCancelResponse {
 pub struct ClientPortalPaperWriter {
     client: ClientPortalClient,
     max_reply_rounds: usize,
+    paper_config: PaperTradingConfig,
 }
 
 impl ClientPortalPaperWriter {
-    /// Creates a writer with the default reply-chain depth.
+    /// Creates a fail-closed writer with paper trading disabled.
+    /// Use [`Self::with_config`] to authorize deployment-owned paper accounts.
     #[must_use]
-    pub const fn new(client: ClientPortalClient) -> Self {
+    pub fn new(client: ClientPortalClient) -> Self {
         Self {
             client,
             max_reply_rounds: DEFAULT_MAX_REPLY_ROUNDS,
+            paper_config: PaperTradingConfig::default(),
         }
     }
 
-    /// Creates a writer with a custom reply-chain depth.
+    /// Creates an unauthorized writer with a custom reply-chain depth.
+    /// Apply [`Self::with_paper_config`] before any paper operation.
     #[must_use]
-    pub const fn with_max_reply_rounds(
-        client: ClientPortalClient,
-        max_reply_rounds: usize,
-    ) -> Self {
+    pub fn with_max_reply_rounds(client: ClientPortalClient, max_reply_rounds: usize) -> Self {
         Self {
             client,
             max_reply_rounds,
+            paper_config: PaperTradingConfig::default(),
         }
     }
+
+    /// Creates a broker writer with explicit deployment-owned paper authorization.
+    #[must_use]
+    pub fn with_config(client: ClientPortalClient, paper_config: PaperTradingConfig) -> Self {
+        Self {
+            client,
+            max_reply_rounds: DEFAULT_MAX_REPLY_ROUNDS,
+            paper_config,
+        }
+    }
+
+    /// Applies the explicit deployment policy to an existing writer.
+    #[must_use]
+    pub fn with_paper_config(mut self, paper_config: PaperTradingConfig) -> Self {
+        self.paper_config = paper_config;
+        self
+    }
+
+    fn validate_account(&self, account_id: &AccountId) -> Result<(), GatewayError> {
+        if !is_paper_account(account_id)
+            || !self.paper_config.enabled
+            || !self.paper_config.allowed_accounts.contains(account_id)
+        {
+            return Err(GatewayError::new(
+                ErrorCode::PaperTradingDisabled,
+                "Paper writer requires an explicitly enabled, allowlisted DU paper account",
+                false,
+                Some("Configure paper_trading.enabled and a DU account allowlist".to_string()),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn is_paper_account(account_id: &AccountId) -> bool {
+    account_id
+        .as_str()
+        .strip_prefix("DU")
+        .is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 
 #[async_trait]
@@ -74,6 +118,7 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
         order: &ValidatedOrder,
         idempotency_key: &IdempotencyKey,
     ) -> Result<PaperSubmitReceipt, GatewayError> {
+        self.validate_account(&order.account_id)?;
         let body = build_submit_body(order, idempotency_key)?;
         let path = ["iserver", "account", order.account_id.as_str(), "orders"];
         let mut response: Value = self.client.post_json(&path, &body).await?;
@@ -105,6 +150,7 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
         broker_order_id: &BrokerOrderId,
         _idempotency_key: &IdempotencyKey,
     ) -> Result<PaperCancelReceipt, GatewayError> {
+        self.validate_account(account_id)?;
         let path = [
             "iserver",
             "account",
@@ -139,6 +185,7 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
         changes: &OrderModifyFields,
         idempotency_key: &IdempotencyKey,
     ) -> Result<PaperModifyReceipt, GatewayError> {
+        self.validate_account(account_id)?;
         let body = build_modify_body(account_id, changes, idempotency_key)?;
         let path = [
             "iserver",
