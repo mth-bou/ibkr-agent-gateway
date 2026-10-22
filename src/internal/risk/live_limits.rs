@@ -191,14 +191,82 @@ pub fn evaluate_live_limits(
         ));
     }
 
-    if let (Some(limit_price), Some(max_notional)) = (&order.limit_price, &policy.max_notional) {
-        let notional = limit_price.amount * order.quantity.value;
-        if notional > max_notional.amount {
+    if order.quantity.value <= Decimal::ZERO {
+        refusals.push(refusal(
+            "LIVE_QUANTITY_INVALID",
+            "Quantity must be positive",
+            "Correct the order quantity",
+        ));
+    }
+    let mut price_currency = None;
+    for price in [
+        &order.limit_price,
+        &order.stop_price,
+        &order.trailing_amount,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if price.amount <= Decimal::ZERO {
             refusals.push(refusal(
-                "LIVE_NOTIONAL_LIMIT_REFUSED",
-                "Estimated notional exceeds live policy maximum",
+                "LIVE_PRICE_INVALID",
+                "Order prices must be positive",
+                "Correct order prices",
+            ));
+        }
+        if price_currency.is_some_and(|currency| currency != &price.currency) {
+            refusals.push(refusal(
+                "LIVE_CURRENCY_MISMATCH",
+                "Order currencies do not match",
+                "Use consistent trading currencies",
+            ));
+        }
+        price_currency = Some(&price.currency);
+    }
+    if order
+        .trailing_percent
+        .is_some_and(|percent| percent <= Decimal::ZERO || percent >= Decimal::from(100))
+    {
+        refusals.push(refusal(
+            "LIVE_PRICE_INVALID",
+            "Trailing percent must be greater than zero and less than 100",
+            "Correct the trailing offset",
+        ));
+    }
+    let candidate_notional = order.limit_price.as_ref().and_then(|price| {
+        let notional = price.amount.checked_mul(order.quantity.value);
+        if notional.is_none() {
+            refusals.push(refusal(
+                "LIVE_NOTIONAL_OVERFLOW",
+                "Order notional exceeds decimal precision",
                 "Reduce quantity or price",
             ));
+        }
+        notional
+    });
+    if let Some(max_notional) = &policy.max_notional {
+        match (&order.limit_price, candidate_notional) {
+            (Some(price), Some(notional)) => {
+                if price.currency != max_notional.currency {
+                    refusals.push(refusal(
+                        "LIVE_CURRENCY_MISMATCH",
+                        "Notional policy currency differs from order currency",
+                        "Use a policy in the trading currency",
+                    ));
+                } else if notional > max_notional.amount {
+                    refusals.push(refusal(
+                        "LIVE_NOTIONAL_LIMIT_REFUSED",
+                        "Estimated notional exceeds live policy maximum",
+                        "Reduce quantity or price",
+                    ));
+                }
+            }
+            (None, _) => refusals.push(refusal(
+                "LIVE_NOTIONAL_UNAVAILABLE",
+                "Configured notional limit requires a limit price",
+                "Use a limit or stop-limit order",
+            )),
+            _ => {}
         }
     }
 
@@ -223,18 +291,49 @@ pub fn evaluate_live_limits(
             ));
         }
 
-        if let (Some(session_limit), Some(session_notional), Some(limit_price)) = (
-            &limit.max_session_notional,
-            &context.session_notional,
-            &order.limit_price,
-        ) {
-            let candidate_notional = limit_price.amount * order.quantity.value;
-            if session_notional.amount + candidate_notional > session_limit.amount {
-                refusals.push(refusal(
-                    "LIVE_SESSION_NOTIONAL_LIMIT_REFUSED",
-                    "Live session notional limit would be exceeded",
-                    "Reduce order size or stop trading for the session",
-                ));
+        if let Some(session_limit) = &limit.max_session_notional {
+            match (
+                &context.session_notional,
+                &order.limit_price,
+                candidate_notional,
+            ) {
+                (Some(session_notional), Some(price), Some(candidate)) => {
+                    if session_notional.currency != session_limit.currency
+                        || price.currency != session_limit.currency
+                    {
+                        refusals.push(refusal(
+                            "LIVE_CURRENCY_MISMATCH",
+                            "Session exposure, limit and order currencies must match",
+                            "Use consistent trading currencies",
+                        ));
+                    } else if session_notional.amount < Decimal::ZERO {
+                        refusals.push(refusal(
+                            "LIVE_NOTIONAL_UNAVAILABLE",
+                            "Session exposure must not be negative",
+                            "Refresh session exposure",
+                        ));
+                    } else {
+                        match session_notional.amount.checked_add(candidate) {
+                            Some(total) if total > session_limit.amount => refusals.push(refusal(
+                                "LIVE_SESSION_NOTIONAL_LIMIT_REFUSED",
+                                "Live session notional limit would be exceeded",
+                                "Reduce order size or stop trading for the session",
+                            )),
+                            None => refusals.push(refusal(
+                                "LIVE_NOTIONAL_OVERFLOW",
+                                "Session notional exceeds decimal precision",
+                                "Reduce order size or stop trading for the session",
+                            )),
+                            _ => {}
+                        }
+                    }
+                }
+                (None, _, _) | (_, None, _) => refusals.push(refusal(
+                    "LIVE_NOTIONAL_UNAVAILABLE",
+                    "Session notional limit requires known exposure and limit price",
+                    "Refresh session exposure and use a limit order",
+                )),
+                _ => {}
             }
         }
     }
@@ -311,8 +410,19 @@ fn evaluate_market_snapshot_limits(
         return;
     }
 
-    let deviation_bps = ((limit_price.amount - reference_price).abs() / reference_price)
-        * Decimal::from(10_000_u32);
+    let Some(deviation_bps) = limit_price
+        .amount
+        .checked_sub(reference_price)
+        .and_then(|difference| difference.abs().checked_div(reference_price))
+        .and_then(|ratio| ratio.checked_mul(Decimal::from(10_000_u32)))
+    else {
+        refusals.push(refusal(
+            "LIVE_PRICE_CALCULATION_OVERFLOW",
+            "Market price comparison exceeds decimal precision",
+            "Refresh prices or reduce order price",
+        ));
+        return;
+    };
     if deviation_bps > Decimal::from(max_deviation_bps) {
         refusals.push(refusal(
             "LIVE_PRICE_COLLAR_REFUSED",
@@ -327,7 +437,9 @@ fn reference_price(snapshot: &MarketSnapshot) -> Option<Decimal> {
         (Some(bid), Some(ask), _)
             if bid.currency == snapshot.currency && ask.currency == snapshot.currency =>
         {
-            Some((bid.amount + ask.amount) / Decimal::from(2_u32))
+            bid.amount
+                .checked_add(ask.amount)?
+                .checked_div(Decimal::from(2_u32))
         }
         (_, _, Some(last)) if last.currency == snapshot.currency => Some(last.amount),
         _ => None,

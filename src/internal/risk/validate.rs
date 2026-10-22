@@ -10,6 +10,8 @@ pub fn validate_order_intent(
     intent: &OrderIntent,
     policy: &RiskPolicy,
 ) -> Result<RiskDecision, GatewayError> {
+    validate_financial_values(intent)?;
+
     if matches!(intent.order_type, PreviewOrderType::Limit) && intent.limit_price.is_none() {
         return Err(GatewayError::new(
             ErrorCode::OrderValidationFailed,
@@ -54,10 +56,10 @@ pub fn validate_order_intent(
                     Some("Use a positive trailing amount".to_string()),
                 ));
             }
-            (None, Some(percent)) if percent <= Decimal::ZERO => {
+            (None, Some(percent)) if percent <= Decimal::ZERO || percent >= Decimal::from(100) => {
                 return Err(GatewayError::new(
                     ErrorCode::OrderValidationFailed,
-                    "Trailing percent must be positive",
+                    "Trailing percent must be greater than zero and less than 100",
                     false,
                     Some("Use a positive trailing percent".to_string()),
                 ));
@@ -67,4 +69,59 @@ pub fn validate_order_intent(
     }
 
     Ok(run_risk_checks(intent, policy))
+}
+
+/// Shape validation shared by the risk engine and resolved-order construction.
+pub(crate) fn validate_financial_values(intent: &OrderIntent) -> Result<(), GatewayError> {
+    if intent.quantity.value <= Decimal::ZERO {
+        return Err(financial_error("Quantity must be positive"));
+    }
+    let mut currency = None;
+    if let crate::internal::domain::OrderContractInput::Query {
+        currency: value, ..
+    } = &intent.contract
+    {
+        currency = Some(value);
+    }
+    for price in [
+        &intent.limit_price,
+        &intent.stop_price,
+        &intent.trailing_amount,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if price.amount <= Decimal::ZERO {
+            return Err(financial_error(
+                "Order prices and trailing amounts must be positive",
+            ));
+        }
+        if currency.is_some_and(|expected| expected != &price.currency) {
+            return Err(financial_error(
+                "Order price currency must match the contract and other prices",
+            ));
+        }
+        currency = Some(&price.currency);
+        if price.amount.checked_mul(intent.quantity.value).is_none() {
+            return Err(financial_error("Order notional exceeds decimal precision"));
+        }
+    }
+    if intent
+        .trailing_percent
+        .is_some_and(|percent| percent <= Decimal::ZERO || percent >= Decimal::from(100))
+    {
+        return Err(financial_error(
+            "Trailing percent must be greater than zero and less than 100",
+        ));
+    }
+    Ok(())
+}
+
+fn financial_error(message: &str) -> GatewayError {
+    GatewayError::new(
+        ErrorCode::OrderValidationFailed,
+        message,
+        false,
+        Some("Correct order financial values".to_string()),
+    )
 }

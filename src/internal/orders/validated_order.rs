@@ -12,6 +12,34 @@ pub fn build_validated_order(
     warnings: Vec<String>,
     ttl_seconds: u64,
 ) -> Result<ValidatedOrder, GatewayError> {
+    crate::internal::risk::validate::validate_financial_values(intent)?;
+    if let crate::internal::domain::OrderContractInput::Query { currency, .. } = &intent.contract
+        && currency != &contract.currency
+    {
+        return Err(GatewayError::new(
+            crate::internal::domain::ErrorCode::OrderValidationFailed,
+            "Requested contract currency differs from resolved contract currency",
+            false,
+            Some("Resolve a contract in the requested trading currency".to_string()),
+        ));
+    }
+    for price in [
+        &intent.limit_price,
+        &intent.stop_price,
+        &intent.trailing_amount,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if price.currency != contract.currency {
+            return Err(GatewayError::new(
+                crate::internal::domain::ErrorCode::OrderValidationFailed,
+                "Order price currency differs from resolved contract currency",
+                false,
+                Some("Use the contract trading currency".to_string()),
+            ));
+        }
+    }
     let ttl = i64::try_from(ttl_seconds).map_err(|_| {
         GatewayError::new(
             crate::internal::domain::ErrorCode::ConfigInvalid,
@@ -21,6 +49,16 @@ pub fn build_validated_order(
         )
     })?;
 
+    let expires_at = OffsetDateTime::now_utc()
+        .checked_add(Duration::seconds(ttl))
+        .ok_or_else(|| {
+            GatewayError::new(
+                crate::internal::domain::ErrorCode::ConfigInvalid,
+                "Preview expiration is out of range",
+                false,
+                None,
+            )
+        })?;
     Ok(ValidatedOrder {
         validated_order_id: ValidatedOrderId::new(),
         preview_id: crate::internal::domain::OrderPreviewId::new(),
@@ -37,7 +75,7 @@ pub fn build_validated_order(
         trailing_amount: intent.trailing_amount.clone(),
         trailing_percent: intent.trailing_percent,
         time_in_force: intent.time_in_force,
-        expires_at: OffsetDateTime::now_utc() + Duration::seconds(ttl),
+        expires_at,
         warnings,
     })
 }

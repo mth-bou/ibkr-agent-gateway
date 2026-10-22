@@ -14,8 +14,15 @@ pub fn create_order_preview(
 ) -> Result<OrderPreview, GatewayError> {
     let price_basis = preview_price_basis(order)?;
 
+    if price_basis.amount <= Decimal::ZERO || order.quantity.value <= Decimal::ZERO {
+        return Err(invalid_preview_values());
+    }
+    let amount = price_basis
+        .amount
+        .checked_mul(order.quantity.value)
+        .ok_or_else(invalid_preview_values)?;
     let estimated_cost = Money {
-        amount: price_basis.amount * order.quantity.value.max(Decimal::ZERO),
+        amount,
         currency: price_basis.currency.clone(),
     };
 
@@ -47,4 +54,13 @@ fn preview_price_basis(order: &ValidatedOrder) -> Result<&Money, GatewayError> {
             Some("Provide a limit, stop, or trailing amount for preview estimation".to_string()),
         )
     })
+}
+
+fn invalid_preview_values() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::OrderValidationFailed,
+        "Preview requires positive values with representable notional",
+        false,
+        Some("Reduce or correct order quantity and price".to_string()),
+    )
 }
