@@ -24,6 +24,8 @@ use tokio::time::{Duration, MissedTickBehavior};
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+/// Both transports refresh the existing broker session every minute; authentication remains manual.
+const BROKER_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
 struct HttpConnectionTimeouts {
@@ -217,6 +219,12 @@ async fn serve_http_listener(
     timeouts: HttpConnectionTimeouts,
 ) -> Result<(), GatewayError> {
     let mut connections: Vec<HttpConnectionFuture<'_>> = Vec::new();
+    let maintenance = run_periodic_maintenance(
+        runtime.backend,
+        runtime.audit_writer,
+        Duration::from_secs(runtime.live_config.reconciler_interval_seconds.max(1)),
+    );
+    tokio::pin!(maintenance);
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -234,6 +242,7 @@ async fn serve_http_listener(
                     tracing::warn!(error_code = ?error.code, "MCP HTTP connection ended with an error");
                 }
             }
+            _ = &mut maintenance => {}
         }
     }
 }
@@ -808,6 +817,73 @@ const fn http_reason(status: u16) -> &'static str {
     }
 }
 
+fn maintenance_interval(period: Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    interval.reset();
+    interval
+}
+
+async fn run_periodic_maintenance(
+    backend: &dyn IbkrBackend,
+    audit_writer: &SqliteAuditWriter,
+    reconciliation_period: Duration,
+) {
+    let reconcile = async {
+        let mut interval = maintenance_interval(reconciliation_period);
+        loop {
+            interval.tick().await;
+            if let Err(error) = run_reconciliation_tick(backend, audit_writer).await {
+                tracing::warn!(error_code = ?error.code, "MCP live reconciliation tick failed");
+            }
+        }
+    };
+    let keepalive = async {
+        let mut interval = maintenance_interval(BROKER_KEEPALIVE_INTERVAL);
+        loop {
+            interval.tick().await;
+            if let Err(error) = run_keepalive_tick(backend, audit_writer).await {
+                tracing::warn!(error_code = ?error.code, "MCP broker keepalive tick failed");
+            }
+        }
+    };
+    tokio::join!(reconcile, keepalive);
+}
+
+async fn run_reconciliation_tick(
+    backend: &dyn IbkrBackend,
+    audit_writer: &SqliteAuditWriter,
+) -> Result<crate::internal::orders::LiveOrderReconciliationReport, GatewayError> {
+    crate::internal::orders::reconcile_live_orders_once(audit_writer, backend).await
+}
+
+async fn run_keepalive_tick(
+    backend: &dyn IbkrBackend,
+    audit_writer: &SqliteAuditWriter,
+) -> Result<crate::internal::domain::BrokerSessionStatus, GatewayError> {
+    let mut event = crate::internal::mcp::build_mcp_tool_event(
+        "ibkr_session_keepalive",
+        crate::internal::auth::HEALTH_READ,
+        AuditResultStatus::Called,
+    );
+    event.user_id = LocalUserId::from_static("mcp-maintenance");
+    audit_writer.append(&event).await?;
+    let result = crate::internal::mcp::keepalive_once(backend).await;
+    event.event_id = crate::internal::domain::AuditEventId::new();
+    event.timestamp = OffsetDateTime::now_utc();
+    event.event_type = crate::internal::audit::AuditEventType::BackendSessionChecked;
+    event.result_status = if result.is_ok() {
+        AuditResultStatus::Completed
+    } else {
+        AuditResultStatus::Failed
+    };
+    if let Err(error) = &result {
+        event.error_code = Some(error.code);
+    }
+    audit_writer.append(&event).await?;
+    result
+}
+
 async fn serve_stdio(
     backend: &dyn IbkrBackend,
     audit_writer: &SqliteAuditWriter,
@@ -830,11 +906,12 @@ async fn serve_stdio(
         live_writer,
         live_limit_policy: options.live_limit_policy,
     };
-    let mut reconciliation_interval = tokio::time::interval(Duration::from_secs(
-        options.live_reconciler_interval_seconds.max(1),
-    ));
-    reconciliation_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    reconciliation_interval.reset();
+    let maintenance = run_periodic_maintenance(
+        backend,
+        audit_writer,
+        Duration::from_secs(options.live_reconciler_interval_seconds.max(1)),
+    );
+    tokio::pin!(maintenance);
 
     loop {
         tokio::select! {
@@ -867,15 +944,7 @@ async fn serve_stdio(
                 stdout.write_all(b"\n").await.map_err(io_error)?;
                 stdout.flush().await.map_err(io_error)?;
             }
-            _ = reconciliation_interval.tick() => {
-                if let Err(error) = crate::internal::orders::reconcile_live_orders_once(audit_writer, backend).await {
-                    tracing::warn!(
-                        target: "orders.reconciler",
-                        error_code = ?error.code,
-                        "live order reconciliation tick failed"
-                    );
-                }
-            }
+            _ = &mut maintenance => {}
         }
     }
 }
@@ -2152,6 +2221,48 @@ mod tests {
                 &BTreeMap::from([("origin".to_string(), origin.to_string())])
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn common_maintenance_ticks_refresh_session_and_reconcile_orders_without_sleep()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let writer = test_writer().await?;
+        let backend = fake_backend();
+        writer
+            .upsert_live_order_pending(&crate::internal::orders::LiveOrderLifecycleRecord {
+                account_id: crate::internal::domain::AccountId::from_static("DU1234567"),
+                broker_order_id: crate::internal::domain::BrokerOrderId::from_static("123"),
+                status: crate::internal::orders::LiveOrderLifecycleStatus::Submitted,
+                notional: None,
+                execution_correlation: None,
+                updated_at: OffsetDateTime::now_utc(),
+            })
+            .await?;
+        let report = run_reconciliation_tick(&backend, &writer).await?;
+        assert_eq!(report.scanned, 1);
+        assert_eq!(report.transitions, 1);
+        assert_eq!(
+            writer.pending_live_orders().await?[0].last_status,
+            crate::internal::orders::LiveOrderLifecycleStatus::Open
+        );
+        let session = run_keepalive_tick(&backend, &writer).await?;
+        assert_eq!(
+            session.status,
+            crate::internal::domain::BrokerSessionVisibility::Usable
+        );
+        assert!(session.last_keepalive_at.is_some());
+        let tail = writer.tail_verified(AuditTailRequest::new(10)).await?;
+        assert_eq!(
+            tail.events[0].event.event_type,
+            crate::internal::audit::AuditEventType::BackendSessionChecked
+        );
+        assert_eq!(tail.events[0].event.user_id.as_str(), "mcp-maintenance");
+        assert_eq!(
+            tail.events[0].event.request_id,
+            tail.events[1].event.request_id
+        );
+        assert_eq!(BROKER_KEEPALIVE_INTERVAL, Duration::from_secs(60));
+        Ok(())
     }
 
     #[tokio::test]
