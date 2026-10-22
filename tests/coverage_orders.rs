@@ -1144,3 +1144,337 @@ async fn mcp_live_dispatch_rejects_missing_state_and_cleans_up_refused_writer_at
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn cli_paper_commands_replay_success_and_release_refused_approvals() -> TestResult {
+    use ibkr_agent_gateway::cli::commands::orders_paper::{self, PaperOrderCommandRuntime};
+    use ibkr_agent_gateway::testing::{
+        approval::ApprovalId, config::PaperTradingConfig, orders::RefusingPaperWriter,
+    };
+    let db = audit_db().await?;
+    let (order, approval) =
+        persist_approved(&db, live::validated_order(live::account_id())?).await?;
+    let owner = order.account_id.as_str();
+    let approval_id = approval.approval_id.as_uuid().to_string();
+    error(
+        orders_paper::submit(&db, owner, &approval_id, "paper-disabled", false, true).await,
+        ErrorCode::PaperTradingDisabled,
+    );
+    assert_eq!(
+        db.load_approval(&approval.approval_id).await?,
+        Some(approval.clone())
+    );
+    let config = PaperTradingConfig {
+        enabled: true,
+        allowed_accounts: vec![order.account_id.clone()],
+    };
+    error(
+        orders_paper::submit_with_runtime(
+            PaperOrderCommandRuntime {
+                audit_writer: &db,
+                writer: &RefusingPaperWriter,
+                config: &config,
+            },
+            owner,
+            &approval_id,
+            "paper-refusing",
+            true,
+            true,
+        )
+        .await,
+        ErrorCode::PaperTradingDisabled,
+    );
+    assert!(db.pending_order_idempotency_records().await?.is_empty());
+    orders_paper::submit(&db, owner, &approval_id, "paper-ok", true, true).await?;
+    orders_paper::submit(&db, owner, &approval_id, "paper-ok", true, true).await?;
+    orders_paper::cancel(&db, owner, "broker-paper", "paper-cancel", true, true).await?;
+    orders_paper::cancel(&db, owner, "broker-paper", "paper-cancel", true, true).await?;
+    error(
+        orders_paper::cancel(
+            &db,
+            owner,
+            "broker-paper",
+            "paper-disabled-cancel",
+            false,
+            true,
+        )
+        .await,
+        ErrorCode::PaperTradingDisabled,
+    );
+    error(
+        orders_paper::cancel(&db, owner, " ", "paper-invalid-cancel", true, true).await,
+        ErrorCode::OrderValidationFailed,
+    );
+    error(
+        orders_paper::submit(
+            &db,
+            owner,
+            &ApprovalId::new().as_uuid().to_string(),
+            "paper-missing-approval",
+            true,
+            true,
+        )
+        .await,
+        ErrorCode::PaperApprovalRequired,
+    );
+    let orphan = live::approval(order.account_id.clone());
+    db.append_approval(&orphan).await?;
+    error(
+        orders_paper::submit(
+            &db,
+            owner,
+            &orphan.approval_id.as_uuid().to_string(),
+            "paper-missing-preview",
+            true,
+            true,
+        )
+        .await,
+        ErrorCode::PaperApprovalRequired,
+    );
+    error(
+        orders_paper::submit(
+            &db,
+            "other-account",
+            &approval_id,
+            "paper-owner",
+            true,
+            true,
+        )
+        .await,
+        ErrorCode::PaperApprovalRequired,
+    );
+    Ok(())
+}
+
+fn live_modify_request()
+-> Result<ibkr_agent_gateway::testing::orders::LiveModifyRequest, GatewayError> {
+    use ibkr_agent_gateway::testing::{
+        domain::BrokerOrderId,
+        orders::{LiveModifyRequest, OrderModifyFields},
+    };
+    let submit = live::live_submit_request()?;
+    Ok(LiveModifyRequest {
+        account_id: submit.order.account_id.clone(),
+        broker_order_id: BrokerOrderId::from_static("existing-order"),
+        changes: OrderModifyFields {
+            quantity: Some(submit.order.quantity.clone()),
+            limit_price: None,
+            stop_price: None,
+            time_in_force: None,
+            trailing_amount: None,
+            trailing_percent: None,
+        },
+        approved_order: submit.order,
+        approval: submit.approval,
+        idempotency_key: submit.idempotency_key,
+        live_config: submit.live_config,
+        live_scope_granted: submit.live_scope_granted,
+        kill_switch: submit.kill_switch,
+        audit_available: submit.audit_available,
+        live_limit_context: submit.live_limit_context,
+        migration_checklist: submit.migration_checklist,
+    })
+}
+
+#[tokio::test]
+async fn live_modify_checks_every_requested_field_against_approved_replacement() -> TestResult {
+    use ibkr_agent_gateway::testing::{
+        domain::TimeInForce,
+        orders::{IdempotencyStore, LocalCandidateLiveWriter, modify_live_order},
+    };
+    for field in [
+        "quantity",
+        "limit",
+        "stop",
+        "time",
+        "trailing_amount",
+        "trailing_percent",
+    ] {
+        let mut request = live_modify_request()?;
+        match field {
+            "quantity" => request.changes.quantity = Some(Quantity::new(Decimal::from(2))),
+            "limit" => request.changes.limit_price = Some(money(101)),
+            "stop" => request.changes.stop_price = Some(money(99)),
+            "time" => request.changes.time_in_force = Some(TimeInForce::GoodTillCancelled),
+            "trailing_amount" => request.changes.trailing_amount = Some(money(1)),
+            _ => request.changes.trailing_percent = Some(Decimal::ONE),
+        }
+        error(
+            modify_live_order(
+                request,
+                &LocalCandidateLiveWriter,
+                &live::live_policy_registry()?,
+                &mut IdempotencyStore::default(),
+            )
+            .await,
+            ErrorCode::ApprovalPreviewMismatch,
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_modify_independent_gates_refuse_before_writer_or_approval_consumption() -> TestResult
+{
+    use ibkr_agent_gateway::testing::{
+        approval::ApprovalStatus,
+        orders::{IdempotencyStore, KillSwitch, LocalCandidateLiveWriter, modify_live_order},
+    };
+    for case in [
+        "missing_policy",
+        "disabled",
+        "allowlist",
+        "account_binding",
+        "scope",
+        "expired",
+        "consumed",
+        "kill_switch",
+        "audit",
+        "migration",
+        "no_changes",
+        "risk",
+    ] {
+        let mut request = live_modify_request()?;
+        let expected = match case {
+            "missing_policy" => {
+                request.live_config.risk_policy_id = None;
+                ErrorCode::LiveGateMissing
+            }
+            "disabled" => {
+                request.live_config.enabled = false;
+                ErrorCode::LiveTradingDisabled
+            }
+            "allowlist" => {
+                request.live_config.allowed_accounts.clear();
+                ErrorCode::LiveGateMissing
+            }
+            "account_binding" => {
+                request.account_id =
+                    ibkr_agent_gateway::testing::domain::AccountId::from_static("other");
+                request
+                    .live_config
+                    .allowed_accounts
+                    .push(request.account_id.clone());
+                ErrorCode::LiveGateMissing
+            }
+            "scope" => {
+                request.live_scope_granted = false;
+                ErrorCode::LiveGateMissing
+            }
+            "expired" => {
+                request.approved_order.expires_at =
+                    OffsetDateTime::now_utc() - time::Duration::seconds(1);
+                ErrorCode::LiveGateMissing
+            }
+            "consumed" => {
+                request.approval.status = ApprovalStatus::Consumed;
+                ErrorCode::ApprovalConsumed
+            }
+            "kill_switch" => {
+                request.kill_switch =
+                    KillSwitch::closed(LocalUserId::from_static("operator"), "closed");
+                ErrorCode::LiveKillSwitchClosed
+            }
+            "audit" => {
+                request.audit_available = false;
+                ErrorCode::LiveGateMissing
+            }
+            "migration" => {
+                request.migration_checklist.limits_reviewed = false;
+                ErrorCode::LiveMigrationRequired
+            }
+            "no_changes" => {
+                request.changes.quantity = None;
+                ErrorCode::OrderValidationFailed
+            }
+            _ => {
+                request.live_limit_context.submitted_in_window = u32::MAX;
+                ErrorCode::LiveLimitRefused
+            }
+        };
+        let mut store = IdempotencyStore::default();
+        error(
+            modify_live_order(
+                request,
+                &LocalCandidateLiveWriter,
+                &live::live_policy_registry()?,
+                &mut store,
+            )
+            .await,
+            expected,
+        );
+        assert!(
+            store.is_empty(),
+            "gate {case} reserved idempotency before refusing"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_cancel_independent_gates_preserve_a_safe_retry() -> TestResult {
+    use ibkr_agent_gateway::testing::{
+        domain::BrokerOrderId,
+        orders::{
+            IdempotencyStore, KillSwitch, LiveCancelRequest, LocalCandidateLiveWriter,
+            cancel_live_order,
+        },
+    };
+    for case in [
+        "disabled",
+        "allowlist",
+        "scope",
+        "kill_switch",
+        "audit",
+        "migration",
+    ] {
+        let base = live::live_submit_request()?;
+        let mut request = LiveCancelRequest {
+            account_id: base.order.account_id,
+            broker_order_id: BrokerOrderId::from_static("existing-order"),
+            idempotency_key: base.idempotency_key,
+            live_config: base.live_config,
+            live_scope_granted: base.live_scope_granted,
+            kill_switch: base.kill_switch,
+            audit_available: base.audit_available,
+            migration_checklist: base.migration_checklist,
+        };
+        let expected = match case {
+            "disabled" => {
+                request.live_config.enabled = false;
+                ErrorCode::LiveTradingDisabled
+            }
+            "allowlist" => {
+                request.live_config.allowed_accounts.clear();
+                ErrorCode::LiveGateMissing
+            }
+            "scope" => {
+                request.live_scope_granted = false;
+                ErrorCode::LiveGateMissing
+            }
+            "kill_switch" => {
+                request.kill_switch =
+                    KillSwitch::closed(LocalUserId::from_static("operator"), "closed");
+                ErrorCode::LiveKillSwitchClosed
+            }
+            "audit" => {
+                request.audit_available = false;
+                ErrorCode::LiveGateMissing
+            }
+            _ => {
+                request.migration_checklist.limits_reviewed = false;
+                ErrorCode::LiveMigrationRequired
+            }
+        };
+        let mut store = IdempotencyStore::default();
+        error(
+            cancel_live_order(request, &LocalCandidateLiveWriter, &mut store).await,
+            expected,
+        );
+        assert!(
+            store.is_empty(),
+            "gate {case} reserved idempotency before refusing"
+        );
+    }
+    Ok(())
+}
