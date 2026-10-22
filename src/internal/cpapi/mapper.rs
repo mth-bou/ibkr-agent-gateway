@@ -280,59 +280,6 @@ pub(crate) fn invalid_wire_response() -> GatewayError {
     )
 }
 
-#[cfg(test)]
-mod wire_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn quote_requires_source_timestamp_and_known_availability()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let currency = CurrencyCode::new("USD").ok_or("currency")?;
-        let mut row = json!({"conid":265598,"31":"100","6509":"RpB"});
-        assert_eq!(
-            map_market_snapshot(&json!([row.clone()]), "265598", currency.clone())
-                .err()
-                .ok_or("missing timestamp accepted")?
-                .code,
-            ErrorCode::MarketDataIncomplete
-        );
-        row["_updated"] = json!(1712596911593i64);
-        row["6509"] = json!("NB");
-        assert_eq!(
-            map_market_snapshot(&json!([row.clone()]), "265598", currency.clone())
-                .err()
-                .ok_or("unknown availability accepted")?
-                .code,
-            ErrorCode::MarketDataIncomplete
-        );
-        row["6509"] = json!("DpB");
-        let snapshot = map_market_snapshot(&json!([row.clone()]), "265598", currency.clone())?;
-        assert_eq!(
-            snapshot.data_status,
-            crate::internal::domain::MarketDataStatus::Delayed
-        );
-        assert!(snapshot.staleness_seconds > 0);
-        row["_updated"] = json!((OffsetDateTime::now_utc().unix_timestamp() + 3600) * 1000);
-        assert!(map_market_snapshot(&json!([row]), "265598", currency).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn session_competition_or_disconnect_cannot_be_usable() -> Result<(), Box<dyn std::error::Error>>
-    {
-        for (competing, connected) in [(true, true), (false, false)] {
-            let response: CpapiSessionResponse = serde_json::from_value(
-                json!({"authenticated":true,"competing":competing,"connected":connected,"message":"private broker text"}),
-            )?;
-            let mapped = map_session_response(response);
-            assert_eq!(mapped.status, BrokerSessionVisibility::ManualActionRequired);
-            assert!(!serde_json::to_string(&mapped)?.contains("private broker text"));
-        }
-        Ok(())
-    }
-}
-
 pub(crate) fn map_order(
     row: &serde_json::Value,
     account_id: &str,
@@ -464,4 +411,57 @@ pub(crate) fn map_option_greeks(
         data_status: wire_market_status(row)?,
         timestamp,
     })
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn quote_requires_source_timestamp_and_known_availability()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let currency = CurrencyCode::new("USD").ok_or("currency")?;
+        let mut row = json!({"conid":265598,"31":"100","6509":"RpB"});
+        assert_eq!(
+            map_market_snapshot(&json!([row.clone()]), "265598", currency.clone())
+                .err()
+                .ok_or("missing timestamp accepted")?
+                .code,
+            ErrorCode::MarketDataIncomplete
+        );
+        row["_updated"] = json!(1712596911593i64);
+        row["6509"] = json!("NB");
+        assert_eq!(
+            map_market_snapshot(&json!([row.clone()]), "265598", currency.clone())
+                .err()
+                .ok_or("unknown availability accepted")?
+                .code,
+            ErrorCode::MarketDataIncomplete
+        );
+        row["6509"] = json!("DpB");
+        let snapshot = map_market_snapshot(&json!([row.clone()]), "265598", currency.clone())?;
+        assert_eq!(
+            snapshot.data_status,
+            crate::internal::domain::MarketDataStatus::Delayed
+        );
+        assert!(snapshot.staleness_seconds > 0);
+        row["_updated"] = json!((OffsetDateTime::now_utc().unix_timestamp() + 3600) * 1000);
+        assert!(map_market_snapshot(&json!([row]), "265598", currency).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn session_competition_or_disconnect_cannot_be_usable() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for (competing, connected) in [(true, true), (false, false)] {
+            let response: CpapiSessionResponse = serde_json::from_value(
+                json!({"authenticated":true,"competing":competing,"connected":connected,"message":"private broker text"}),
+            )?;
+            let mapped = map_session_response(response);
+            assert_eq!(mapped.status, BrokerSessionVisibility::ManualActionRequired);
+            assert!(!serde_json::to_string(&mapped)?.contains("private broker text"));
+        }
+        Ok(())
+    }
 }
