@@ -430,3 +430,176 @@ fn invalid_token(message: &str) -> GatewayError {
         Some("Provide a valid bearer token".to_string()),
     )
 }
+
+#[cfg(all(test, feature = "unstable-internal-test-support"))]
+mod verifier_boundaries {
+    use super::*;
+    use crate::internal::oauth::jwks::Jwk;
+    use serde_json::json;
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    fn key() -> Jwk {
+        Jwk {
+            kid: Some("fixture".into()),
+            kty: "oct".into(),
+            alg: Some("HS256".into()),
+            k: Some(URL_SAFE_NO_PAD.encode(b"fixture-only-key")),
+            n: None,
+            e: None,
+        }
+    }
+    fn config() -> OAuthIssuerConfig {
+        OAuthIssuerConfig {
+            issuer: "https://issuer.example/".into(),
+            jwks_url: "https://issuer.example/jwks".into(),
+            audiences: vec!["gateway".into()],
+            allowed_scopes: vec!["ibkr:health:read".into()],
+            clock_skew_seconds: 0,
+            metadata_url: None,
+            token_id_hmac_secret: b"fixture-hash".to_vec(),
+        }
+    }
+    fn claims() -> serde_json::Value {
+        json!({"sub":"fixture","iss":"https://issuer.example/","aud":["other","gateway"],"exp":4102444800i64,"scope":"ibkr:health:read unknown:scope"})
+    }
+    fn token(
+        header: serde_json::Value,
+        claims: serde_json::Value,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let signed = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?),
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?)
+        );
+        let mut mac = HmacSha256::new_from_slice(b"fixture-only-key")?;
+        mac.update(signed.as_bytes());
+        Ok(format!(
+            "{signed}.{}",
+            URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+        ))
+    }
+    #[test]
+    fn jwt_decoder_rejects_every_malformed_segment_without_panicking() -> TestResult {
+        let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims())?);
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256"}"#);
+        for malformed in [
+            "".to_string(),
+            "a.b".into(),
+            "a.b.c.d".into(),
+            format!("*.{claims}.AA"),
+            format!("{header}.*.AA"),
+            format!("{header}.{claims}.*"),
+            format!("eA.{claims}.AA"),
+            format!("{header}.eA.AA"),
+        ] {
+            assert_eq!(
+                decode_parts(&malformed).err().map(|e| e.code),
+                Some(ErrorCode::AuthTokenInvalid)
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn prepared_keys_refuse_missing_invalid_unsupported_or_ambiguous_material() -> TestResult {
+        let mut missing = key();
+        missing.k = None;
+        let mut malformed = key();
+        malformed.k = Some("*".into());
+        let mut unsupported = key();
+        unsupported.kty = "EC".into();
+        let mut rsa = key();
+        rsa.kty = "RSA".into();
+        rsa.n = Some("AQAB".into());
+        rsa.e = None;
+        for key in [missing, malformed, unsupported, rsa] {
+            assert!(PreparedOAuthVerifier::new(config(), &Jwks { keys: vec![key] }).is_err());
+        }
+        let now = OffsetDateTime::now_utc();
+        let mut duplicate = key();
+        duplicate.kid = Some("other".into());
+        let verifier = PreparedOAuthVerifier::new(
+            config(),
+            &Jwks {
+                keys: vec![key(), duplicate],
+            },
+        )?;
+        for header in [
+            json!({"alg":"HS256"}),
+            json!({"alg":"HS256","kid":"absent"}),
+        ] {
+            assert!(
+                verifier
+                    .validate_bearer_jwt(&token(header, claims())?, None, now)
+                    .is_err()
+            );
+        }
+        let mut mismatched = key();
+        mismatched.alg = Some("RS256".into());
+        assert!(
+            validate_bearer_jwt(
+                &token(json!({"alg":"HS256","kid":"fixture"}), claims())?,
+                &config(),
+                &Jwks {
+                    keys: vec![mismatched]
+                },
+                None,
+                now
+            )
+            .is_err()
+        );
+        for algorithm in ["RS256", "none"] {
+            assert!(
+                validate_bearer_jwt(
+                    &token(json!({"alg":algorithm,"kid":"fixture"}), claims())?,
+                    &config(),
+                    &Jwks { keys: vec![key()] },
+                    None,
+                    now
+                )
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn claims_intersect_scopes_support_multiple_audiences_and_refuse_future_validity() -> TestResult
+    {
+        let header = json!({"alg":"HS256","kid":"fixture"});
+        let now = OffsetDateTime::now_utc();
+        let jwks = Jwks { keys: vec![key()] };
+        let valid = validate_bearer_jwt(
+            &token(header.clone(), claims())?,
+            &config(),
+            &jwks,
+            Some("ibkr:health:read"),
+            now,
+        )?;
+        assert_eq!(valid.audience, "gateway");
+        assert_eq!(valid.granted_scopes.len(), 1);
+        assert!(valid.token_id_hash.is_none());
+        let mut future = claims();
+        future["nbf"] = json!(now.unix_timestamp() + 600);
+        assert!(
+            validate_bearer_jwt(&token(header.clone(), future)?, &config(), &jwks, None, now)
+                .is_err()
+        );
+        let mut wrong = claims();
+        wrong["aud"] = json!(["wrong", "other"]);
+        assert_eq!(
+            validate_bearer_jwt(&token(header.clone(), wrong)?, &config(), &jwks, None, now)
+                .err()
+                .map(|e| e.code),
+            Some(ErrorCode::AuthInvalidAudience)
+        );
+        let mut absent = claims();
+        absent
+            .as_object_mut()
+            .ok_or("claims object")?
+            .remove("scope");
+        assert!(
+            validate_bearer_jwt(&token(header, absent)?, &config(), &jwks, None, now)?
+                .granted_scopes
+                .is_empty()
+        );
+        Ok(())
+    }
+}

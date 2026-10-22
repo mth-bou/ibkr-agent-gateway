@@ -1034,3 +1034,260 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod read_failure_boundaries {
+    use super::*;
+    use serde_json::{Value, json};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    async fn setup() -> Result<(MockServer, ClientPortalClient), Box<dyn std::error::Error>> {
+        let server = MockServer::start().await;
+        let client = ClientPortalClient::new(Url::parse(&format!("{}/", server.uri()))?, false)?;
+        Ok((server, client))
+    }
+    async fn body(server: &MockServer, endpoint: &str, value: Value) {
+        Mock::given(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_json(value))
+            .mount(server)
+            .await;
+    }
+    fn invalid<T>(result: Result<T, GatewayError>) {
+        assert_eq!(
+            result.err().map(|e| e.code),
+            Some(ErrorCode::BrokerResponseInvalid)
+        );
+    }
+
+    #[test]
+    fn endpoint_rejects_malformed_components_and_nonhierarchical_urls() -> TestResult {
+        let client = ClientPortalClient::new(Url::parse("https://localhost/v1/?old=1#old")?, true)?;
+        for segment in [
+            "",
+            " account",
+            "account ",
+            "bad?query",
+            "bad#fragment",
+            "bad\n",
+        ] {
+            assert!(client.endpoint(&[segment], &[]).is_err());
+        }
+        for key in ["", "bad&key", "bad=key", "bad?key", "bad#key", "bad\n"] {
+            assert!(client.endpoint(&["accounts"], &[(key, "valid")]).is_err());
+        }
+        assert_eq!(
+            client.endpoint(&["accounts"], &[])?.as_str(),
+            "https://localhost/v1/accounts"
+        );
+        let opaque = ClientPortalClient::new(Url::parse("mailto:broker@example.com")?, true)?;
+        assert!(opaque.endpoint(&["accounts"], &[]).is_err());
+        for size in ["", "days", "1/day", "2;drop"] {
+            assert!(normalize_history_size(size).is_err());
+        }
+        assert_eq!(normalize_history_size(" 5 MINS ")?, "5min");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn malformed_tickle_and_http_failures_preserve_safe_error_codes() -> TestResult {
+        let (server, client) = setup().await?;
+        for value in [
+            json!({}),
+            json!({"iserver":{"authStatus":{"authenticated":"yes"}}}),
+        ] {
+            body(&server, "/tickle", value).await;
+            invalid(client.tickle().await);
+            server.reset().await;
+        }
+        for status in [403, 500, 503] {
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            assert_eq!(
+                client.session_status().await.err().map(|e| e.code),
+                Some(ErrorCode::BrokerBackendUnavailable)
+            );
+            server.reset().await;
+        }
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not JSON"))
+            .mount(&server)
+            .await;
+        invalid(client.session_status().await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn positions_never_return_a_silently_truncated_hundred_page_portfolio() -> TestResult {
+        let (server, client) = setup().await?;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![json!({"conid":1}); 100]))
+            .expect(100)
+            .mount(&server)
+            .await;
+        invalid(client.positions("DU123").await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_rejects_unbounded_incomplete_and_mismatched_contracts() -> TestResult {
+        let (server, client) = setup().await?;
+        body(
+            &server,
+            "/iserver/secdef/search",
+            json!(vec![json!({}); 51]),
+        )
+        .await;
+        invalid(client.contracts_search("AAPL").await);
+        server.reset().await;
+        body(
+            &server,
+            "/iserver/secdef/search",
+            json!([{"secType":"OPT"}]),
+        )
+        .await;
+        assert!(client.contracts_search("OPTION").await?.is_empty());
+        server.reset().await;
+        body(
+            &server,
+            "/iserver/secdef/search",
+            json!([{"secType":"STK"}]),
+        )
+        .await;
+        invalid(client.contracts_search("AAPL").await);
+        for detail in [
+            json!({"conid":2,"currency":"USD"}),
+            json!({"conid":1,"currency":"INVALID"}),
+            json!({"conid":1,"currency":"USD"}),
+        ] {
+            server.reset().await;
+            body(
+                &server,
+                "/iserver/secdef/search",
+                json!([{"secType":"STK","conid":1}]),
+            )
+            .await;
+            body(&server, "/iserver/contract/1/info", detail).await;
+            invalid(client.contracts_search("AAPL").await);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn order_snapshots_require_readiness_bounded_rows_and_explicit_accounts() -> TestResult {
+        let (server, client) = setup().await?;
+        for snapshot in [
+            json!({"snapshot":false}),
+            json!({"snapshot":true,"orders":{}}),
+            json!({"snapshot":true,"orders":vec![json!({});1000]}),
+            json!({"snapshot":true,"orders":[{}]}),
+        ] {
+            body(
+                &server,
+                "/iserver/accounts",
+                json!({"selectedAccount":"DU123"}),
+            )
+            .await;
+            let not_ready = snapshot["snapshot"] == false;
+            body(&server, "/iserver/account/orders", snapshot).await;
+            let error = client
+                .orders("DU123")
+                .await
+                .err()
+                .ok_or("invalid order snapshot accepted")?;
+            assert_eq!(
+                error.code,
+                if not_ready {
+                    ErrorCode::BrokerCapabilityUnavailable
+                } else {
+                    ErrorCode::BrokerResponseInvalid
+                }
+            );
+            server.reset().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metadata_does_not_attest_permissions_and_checks_discovery_and_identity() -> TestResult
+    {
+        let (server, client) = setup().await?;
+        body(&server, "/portfolio/accounts", json!([])).await;
+        invalid(client.account_metadata("DU123").await);
+        for (mode, expected) in [
+            ("MARGIN", "margin"),
+            ("PMRGN", "margin"),
+            ("unknown", "unknown"),
+        ] {
+            server.reset().await;
+            body(
+                &server,
+                "/portfolio/accounts",
+                json!([{"accountId":"DU123"}]),
+            )
+            .await;
+            body(
+                &server,
+                "/portfolio/DU123/meta",
+                json!({"accountId":"DU123","tradingType":mode,"noClientTrading":true}),
+            )
+            .await;
+            let metadata = client.account_metadata("DU123").await?;
+            assert_eq!(metadata["margin_profile"], expected);
+            assert_eq!(metadata["account_mode"], "unknown");
+            assert_eq!(metadata["restrictions"], json!(["client_trading_disabled"]));
+            assert!(metadata["shorting_allowed"].is_null());
+        }
+        server.reset().await;
+        body(
+            &server,
+            "/portfolio/accounts",
+            json!([{"accountId":"DU123"}]),
+        )
+        .await;
+        body(
+            &server,
+            "/portfolio/DU123/meta",
+            json!({"accountId":"DU456"}),
+        )
+        .await;
+        invalid(client.account_metadata("DU123").await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_default_honors_regular_hours_and_fx_rejects_nonpositive_rates() -> TestResult {
+        let (server, client) = setup().await?;
+        body(&server, "/iserver/accounts", json!({})).await;
+        body(
+            &server,
+            "/iserver/contract/1/info",
+            json!({"conid":1,"currency":"USD"}),
+        )
+        .await;
+        Mock::given(path("/iserver/marketdata/history"))
+            .and(wiremock::matchers::query_param("outsideRth", "false"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"volumeFactor":1,"data":[]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client.historical_bars("1", "1 D", "5 mins").await?,
+            json!([])
+        );
+        assert!(client.historical_bars("1", "bad", "5 mins").await.is_err());
+        assert!(client.currency_rate("invalid", "USD").await.is_err());
+        assert!(client.currency_rate("USD", "invalid").await.is_err());
+        for rate in [0, -1] {
+            body(&server, "/iserver/exchangerate", json!({"rate":rate})).await;
+            invalid(client.currency_rate("USD", "EUR").await);
+            server.reset().await;
+        }
+        Ok(())
+    }
+}

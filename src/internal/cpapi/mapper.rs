@@ -465,3 +465,198 @@ mod wire_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod mapping_boundaries {
+    use super::*;
+    use serde_json::json;
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    fn usd() -> Result<CurrencyCode, Box<dyn std::error::Error>> {
+        CurrencyCode::new("USD").ok_or_else(|| "currency".into())
+    }
+
+    #[test]
+    fn account_mode_and_missing_currency_mapping_preserve_unknown_state() -> TestResult {
+        let key = AuditHmacKey::ephemeral()?;
+        for (mode, expected) in [
+            (Some("paper"), AccountMode::Paper),
+            (Some("live"), AccountMode::Live),
+            (None, AccountMode::Unknown),
+        ] {
+            let mapped = map_account(
+                CpapiAccount {
+                    account_id: "DU123".to_string(),
+                    account_label: Some("fixture".to_string()),
+                    account_mode: mode.map(str::to_string),
+                    base_currency: Some("invalid".to_string()),
+                },
+                &key,
+            )?;
+            assert_eq!(mapped.account_mode, expected);
+            assert!(mapped.base_currency.is_none());
+            assert_eq!(mapped.account_label.as_deref(), Some("fixture"));
+            assert!(mapped.metadata_redacted);
+        }
+        assert_eq!(
+            map_account(
+                CpapiAccount {
+                    account_id: " ".to_string(),
+                    account_label: None,
+                    account_mode: None,
+                    base_currency: None
+                },
+                &key
+            )
+            .err()
+            .ok_or("blank account accepted")?
+            .code,
+            ErrorCode::BrokerResponseInvalid
+        );
+        for message in [Some("reconnect".to_string()), None] {
+            let response = map_tickle_response(CpapiTickleResponse { ok: false, message });
+            assert_eq!(response.error_code, Some(ErrorCode::BrokerSessionExpired));
+            assert!(response.last_keepalive_at.is_none());
+            assert!(response.user_action.is_some());
+        }
+        Ok(())
+    }
+    #[test]
+    fn contract_mapping_rejects_missing_identifier_and_currency_but_accepts_etfs() -> TestResult {
+        let valid = CpapiContractCandidate {
+            contract_id: "123".to_string(),
+            symbol: "SPY".to_string(),
+            description: None,
+            asset_class: "etf".to_string(),
+            exchange: None,
+            currency: "USD".to_string(),
+            is_unique_match: true,
+        };
+        assert_eq!(
+            map_contract_candidate(valid.clone())?.asset_class,
+            AssetClass::Etf
+        );
+        let mut missing = valid.clone();
+        missing.contract_id.clear();
+        assert_eq!(
+            map_contract_candidate(missing)
+                .err()
+                .ok_or("missing conid accepted")?
+                .code,
+            ErrorCode::InputInvalidContract
+        );
+        let mut currency = valid;
+        currency.currency = "US dollars".to_string();
+        assert_eq!(
+            map_contract_candidate(currency)
+                .err()
+                .ok_or("missing currency accepted")?
+                .code,
+            ErrorCode::MarketDataIncomplete
+        );
+        Ok(())
+    }
+    #[test]
+    fn snapshot_mapping_distinguishes_frozen_prefixed_and_structurally_invalid_quotes() -> TestResult
+    {
+        let row =
+            json!({"conid":123,"_updated":1712596911593i64,"6509":"ZpB","84":"99","31":"C100"});
+        let quote = map_market_snapshot(&json!([row.clone()]), "123", usd()?)?;
+        assert_eq!(
+            quote.data_status,
+            crate::internal::domain::MarketDataStatus::Stale
+        );
+        assert!(quote.last.is_none());
+        assert_eq!(quote.warnings.len(), 1);
+        for value in [
+            json!({}),
+            json!([]),
+            json!([{"conid":456}]),
+            json!([{"conid":123,"_updated":i64::MAX,"6509":"RpB","31":"100"}]),
+            json!([{"conid":123,"_updated":1712596911593i64,"6509":"RpB"}]),
+            json!([{"conid":123,"_updated":1712596911593i64,"6509":"RpB","31":true}]),
+        ] {
+            assert!(map_market_snapshot(&value, "123", usd()?).is_err());
+        }
+        assert_eq!(wire_id(&json!(true)), None);
+        assert_eq!(wire_id(&json!(-1)), None);
+        assert!(wire_decimal(&json!({})).is_err());
+        assert!(wire_timestamp(i64::MAX).is_err());
+        Ok(())
+    }
+    #[test]
+    fn historical_volume_scaling_rejects_invalid_and_overflowing_bars() -> TestResult {
+        for value in [
+            json!({"volumeFactor":1,"data":{}}),
+            json!({"volumeFactor":0,"data":[]}),
+            json!({"volumeFactor":2,"data":[{"v":rust_decimal::Decimal::MAX.to_string()}]}),
+            json!({"volumeFactor":1,"data":[{"v":1,"t":i64::MAX}]}),
+            json!({"volumeFactor":1,"data":[{"v":1,"t":1712596911593i64,"o":true}]}),
+        ] {
+            assert!(map_historical_bars(&value, usd()?).is_err());
+        }
+        Ok(())
+    }
+    #[test]
+    fn order_mapping_preserves_terminal_states_and_unknown_fields_without_guessing() -> TestResult {
+        for (broker, status, side) in [
+            (
+                "Filled",
+                crate::internal::domain::ReadOnlyOrderStatus::Filled,
+                "S",
+            ),
+            (
+                "Cancelled",
+                crate::internal::domain::ReadOnlyOrderStatus::Cancelled,
+                "SELL",
+            ),
+            (
+                "ApiCancelled",
+                crate::internal::domain::ReadOnlyOrderStatus::Cancelled,
+                "?",
+            ),
+            (
+                "novel-status",
+                crate::internal::domain::ReadOnlyOrderStatus::Unknown,
+                "?",
+            ),
+        ] {
+            let order = map_order(
+                &json!({"orderId":"123","status":broker,"side":side,"totalSize":"2","filledQuantity":"1","conid":"265598","lastExecutionTime_r":1712596911593i64}),
+                "DU123",
+            )?;
+            assert_eq!(order.status, status);
+            assert!(order.created_at.is_none());
+        }
+        for value in [
+            json!({}),
+            json!({"orderId":true,"status":"Filled"}),
+            json!({"orderId":123,"status":"Filled","totalSize":true}),
+            json!({"orderId":123,"status":"Filled","lastExecutionTime_r":"invalid"}),
+        ] {
+            assert!(map_order(&value, "DU123").is_err());
+        }
+        Ok(())
+    }
+    #[test]
+    fn greek_mapping_requires_source_time_values_and_known_availability() -> TestResult {
+        let now = OffsetDateTime::now_utc().unix_timestamp() * 1000;
+        for value in [
+            json!({}),
+            json!([]),
+            json!([{"conid":123}]),
+            json!([{"conid":123,"_updated":now+3600000,"7308":"0.5","6509":"RpB"}]),
+            json!([{"conid":123,"_updated":now,"6509":"RpB"}]),
+            json!([{"conid":123,"_updated":now,"7308":"invalid","6509":"RpB"}]),
+        ] {
+            assert!(map_option_greeks(&value, "123").is_err());
+        }
+        let greeks = map_option_greeks(
+            &json!([{"conid":123,"_updated":now,"7309":"0.1","6509":"ZpB"}]),
+            "123",
+        )?;
+        assert!(greeks.delta.is_none());
+        assert_eq!(greeks.gamma.ok_or("gamma")?.to_string(), "0.1");
+        assert!(greeks.implied_volatility.is_none());
+        Ok(())
+    }
+}

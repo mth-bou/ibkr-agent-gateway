@@ -275,3 +275,118 @@ mod tests {
         assert_eq!(error.code, ErrorCode::AuthTokenInvalid);
     }
 }
+
+#[cfg(test)]
+mod discovery_boundaries {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    fn keys() -> Jwks {
+        Jwks {
+            keys: vec![Jwk {
+                kid: Some("fixture-key".to_string()),
+                kty: "RSA".to_string(),
+                alg: Some("RS256".to_string()),
+                k: None,
+                n: Some("AQAB".to_string()),
+                e: Some("AQAB".to_string()),
+            }],
+        }
+    }
+    #[tokio::test]
+    async fn bounded_response_reader_accepts_small_documents_and_refuses_declared_oversize()
+    -> TestResult {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/keys"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(keys()))
+            .mount(&server)
+            .await;
+        let response = reqwest::get(format!("{}/keys", server.uri())).await?;
+        let bytes = read_bounded_jwks_body(response, 4096).await?;
+        assert_eq!(serde_json::from_slice::<Jwks>(&bytes)?, keys());
+        let oversized = reqwest::get(format!("{}/keys", server.uri())).await?;
+        assert!(read_bounded_jwks_body(oversized, 1).await.is_err());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn truncated_discovery_body_is_a_safe_auth_failure() -> TestResult {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut buffer = [0; 1024];
+            let _ = stream.read(&mut buffer).await?;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{}")
+                .await?;
+            Ok::<_, std::io::Error>(())
+        });
+        let response = reqwest::get(format!("http://{addr}/keys")).await?;
+        let error = read_bounded_jwks_body(response, 4096)
+            .await
+            .err()
+            .ok_or("truncated body accepted")?;
+        assert_eq!(error.code, ErrorCode::AuthTokenInvalid);
+        server.await??;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn cache_expiry_key_selection_and_failed_refresh_do_not_invent_keys() -> TestResult {
+        let url = Url::parse("http://localhost/jwks")?;
+        let now = OffsetDateTime::now_utc();
+        let mut cache = JwksCache::with_ttl(Duration::seconds(10));
+        let jwks = keys();
+        assert_eq!(
+            jwks.select_key(Some("fixture-key"))
+                .and_then(|key| key.kid.as_deref()),
+            Some("fixture-key")
+        );
+        assert!(jwks.select_key(Some("missing")).is_none());
+        assert!(jwks.select_key(None).is_some());
+        let multiple = Jwks {
+            keys: vec![jwks.keys[0].clone(), jwks.keys[0].clone()],
+        };
+        assert!(multiple.select_key(None).is_none());
+        assert!(cache.get_cached(&url, now).is_none());
+        cache.insert(&url, jwks.clone(), now);
+        assert_eq!(
+            cache
+                .get_or_fetch(&JwksHttpClient::default(), &url, now + Duration::seconds(5))
+                .await?,
+            jwks
+        );
+        assert!(
+            cache
+                .get_cached(&url, now + Duration::seconds(11))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_or_fetch(
+                    &JwksHttpClient::default(),
+                    &url,
+                    now + Duration::seconds(11)
+                )
+                .await
+                .is_err()
+        );
+        assert!(fetch_jwks(&url).await.is_err());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        drop(listener);
+        let offline = Url::parse(&format!("https://{address}/jwks"))?;
+        assert!(
+            JwksHttpClient::new(StdDuration::from_millis(100), 1024)?
+                .fetch(&offline)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+}
