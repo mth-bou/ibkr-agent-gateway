@@ -13,7 +13,7 @@ use crate::internal::risk::{
     LiveLimitContext, LivePolicyRegistry, LiveTradingGate, RiskDecision, RiskRefusal,
     evaluate_live_limits, missing_gate_refusals,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 /// Live submit request.
@@ -40,7 +40,7 @@ pub struct LiveSubmitRequest {
 }
 
 /// Live submit result.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LiveSubmitResult {
     /// Lifecycle record.
     pub lifecycle: LiveOrderLifecycleRecord,
@@ -77,7 +77,7 @@ async fn submit_live_order_inner(
     request: LiveSubmitRequest,
     writer: &dyn LiveOrderWriter,
     policy_registry: &dyn LivePolicyRegistry,
-    idempotency_store: Option<&mut IdempotencyStore>,
+    mut idempotency_store: Option<&mut IdempotencyStore>,
 ) -> Result<LiveSubmitResult, GatewayError> {
     let now = OffsetDateTime::now_utc();
     let Some(policy_id) = request.live_config.risk_policy_id.as_deref() else {
@@ -165,8 +165,10 @@ async fn submit_live_order_inner(
         },
     )?;
     let idempotency_key = request.idempotency_key.clone();
-    if let Some(idempotency_store) = idempotency_store {
-        idempotency_store.record_or_replay(idempotency_key.clone(), request_hash)?;
+    if let Some(store) = idempotency_store.as_deref_mut()
+        && let Some(result) = store.begin_or_replay(idempotency_key.clone(), request_hash)?
+    {
+        return Ok(result);
     }
 
     let receipt = writer.submit_live(&request.order, &idempotency_key).await?;
@@ -175,7 +177,7 @@ async fn submit_live_order_inner(
     consumed_approval.status = ApprovalStatus::Consumed;
     let notional = live_order_notional(&request.order);
 
-    Ok(LiveSubmitResult {
+    let result = LiveSubmitResult {
         lifecycle: LiveOrderLifecycleRecord {
             account_id: request.order.account_id,
             broker_order_id: receipt.broker_order_id,
@@ -186,7 +188,11 @@ async fn submit_live_order_inner(
         },
         idempotency_key,
         consumed_approval,
-    })
+    };
+    if let Some(store) = idempotency_store {
+        store.complete(&result.idempotency_key, &result)?;
+    }
+    Ok(result)
 }
 
 fn live_order_notional(order: &ValidatedOrder) -> Option<crate::internal::domain::Money> {

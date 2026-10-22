@@ -14,7 +14,7 @@ use crate::internal::risk::{
     LiveLimitContext, LivePolicyRegistry, LiveTradingGate, RiskDecision, RiskRefusal,
     evaluate_live_limits, missing_gate_refusals,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 /// Live modify request.
@@ -47,7 +47,7 @@ pub struct LiveModifyRequest {
 }
 
 /// Live modify result.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LiveModifyResult {
     /// Lifecycle record.
     pub lifecycle: LiveOrderLifecycleRecord,
@@ -80,7 +80,7 @@ async fn modify_live_order_inner(
     request: LiveModifyRequest,
     writer: &dyn LiveOrderWriter,
     policy_registry: &dyn LivePolicyRegistry,
-    idempotency_store: Option<&mut IdempotencyStore>,
+    mut idempotency_store: Option<&mut IdempotencyStore>,
 ) -> Result<LiveModifyResult, GatewayError> {
     let now = OffsetDateTime::now_utc();
     let Some(policy_id) = request.live_config.risk_policy_id.as_deref() else {
@@ -178,8 +178,10 @@ async fn modify_live_order_inner(
         },
     )?;
     let idempotency_key = request.idempotency_key.clone();
-    if let Some(idempotency_store) = idempotency_store {
-        idempotency_store.record_or_replay(idempotency_key.clone(), request_hash)?;
+    if let Some(store) = idempotency_store.as_deref_mut()
+        && let Some(result) = store.begin_or_replay(idempotency_key.clone(), request_hash)?
+    {
+        return Ok(result);
     }
     let receipt = writer
         .modify_live(
@@ -210,7 +212,7 @@ async fn modify_live_order_inner(
     let mut consumed_approval = request.approval.clone();
     consumed_approval.status = ApprovalStatus::Consumed;
 
-    Ok(LiveModifyResult {
+    let result = LiveModifyResult {
         lifecycle: LiveOrderLifecycleRecord {
             account_id: request.account_id,
             broker_order_id: receipt.broker_order_id,
@@ -221,7 +223,11 @@ async fn modify_live_order_inner(
         },
         idempotency_key,
         consumed_approval,
-    })
+    };
+    if let Some(store) = idempotency_store {
+        store.complete(&result.idempotency_key, &result)?;
+    }
+    Ok(result)
 }
 
 #[derive(Serialize)]

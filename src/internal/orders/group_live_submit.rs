@@ -97,16 +97,22 @@ pub async fn submit_live_group_order(
     )?;
 
     let request_hash = stable_request_hash("live.group.submit", &request.group)?;
-    idempotency_store.record_or_replay(request.idempotency_key.clone(), request_hash)?;
+    if let Some(result) =
+        idempotency_store.begin_or_replay(request.idempotency_key.clone(), request_hash)?
+    {
+        return Ok(result);
+    }
     let receipt = writer
         .submit_live_group(&request.group, &request.idempotency_key)
         .await?;
-    Ok(OrderGroupLifecycle {
+    let result = OrderGroupLifecycle {
         group_id: request.group.group_id,
         account_id: request.group.account_id,
         broker_order_ids: receipt.broker_order_ids,
         status: OrderGroupStatus::Submitted,
-    })
+    };
+    idempotency_store.complete(&request.idempotency_key, &result)?;
+    Ok(result)
 }
 
 fn evaluate_group_limits(

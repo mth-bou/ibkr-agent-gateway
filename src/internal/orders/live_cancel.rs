@@ -8,7 +8,7 @@ use super::{
 };
 use crate::internal::config::LiveTradingConfig;
 use crate::internal::domain::{AccountId, BrokerOrderId, ErrorCode, GatewayError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 /// Live cancel request.
@@ -33,7 +33,7 @@ pub struct LiveCancelRequest {
 }
 
 /// Live cancel result.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LiveCancelResult {
     /// Lifecycle record.
     pub lifecycle: LiveOrderLifecycleRecord,
@@ -61,7 +61,7 @@ pub(crate) async fn cancel_live_order_without_local_idempotency(
 async fn cancel_live_order_inner(
     request: LiveCancelRequest,
     writer: &dyn LiveOrderWriter,
-    idempotency_store: Option<&mut IdempotencyStore>,
+    mut idempotency_store: Option<&mut IdempotencyStore>,
 ) -> Result<LiveCancelResult, GatewayError> {
     if !request.live_config.enabled {
         return Err(live_error(
@@ -117,8 +117,10 @@ async fn cancel_live_order_inner(
         },
     )?;
     let idempotency_key = request.idempotency_key.clone();
-    if let Some(idempotency_store) = idempotency_store {
-        idempotency_store.record_or_replay(idempotency_key.clone(), request_hash)?;
+    if let Some(store) = idempotency_store.as_deref_mut()
+        && let Some(result) = store.begin_or_replay(idempotency_key.clone(), request_hash)?
+    {
+        return Ok(result);
     }
 
     let receipt = writer
@@ -142,7 +144,7 @@ async fn cancel_live_order_inner(
         ));
     }
 
-    Ok(LiveCancelResult {
+    let result = LiveCancelResult {
         lifecycle: LiveOrderLifecycleRecord {
             account_id: request.account_id,
             broker_order_id: receipt.broker_order_id,
@@ -152,7 +154,11 @@ async fn cancel_live_order_inner(
             updated_at: OffsetDateTime::now_utc(),
         },
         idempotency_key,
-    })
+    };
+    if let Some(store) = idempotency_store {
+        store.complete(&result.idempotency_key, &result)?;
+    }
+    Ok(result)
 }
 
 #[derive(Serialize)]

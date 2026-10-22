@@ -66,6 +66,7 @@ pub struct IdempotencyStore {
     records: BTreeMap<String, IdempotencyRecord>,
     max_records: usize,
     ttl: Duration,
+    results: BTreeMap<String, serde_json::Value>,
 }
 
 impl IdempotencyStore {
@@ -74,6 +75,7 @@ impl IdempotencyStore {
     pub const fn bounded(max_records: usize, ttl: Duration) -> Self {
         Self {
             records: BTreeMap::new(),
+            results: BTreeMap::new(),
             max_records,
             ttl,
         }
@@ -137,10 +139,67 @@ impl IdempotencyStore {
         Ok(IdempotencyDecision::New)
     }
 
+    /// Reserves a new request or returns the original completed result.
+    /// An unresolved writer attempt is never executed again automatically.
+    pub(crate) fn begin_or_replay<T: serde::de::DeserializeOwned>(
+        &mut self,
+        key: IdempotencyKey,
+        request_hash: String,
+    ) -> Result<Option<T>, GatewayError> {
+        match self.record_or_replay(key.clone(), request_hash)? {
+            IdempotencyDecision::New => Ok(None),
+            IdempotencyDecision::Replayed => {
+                let payload = self.results.get(key.as_str()).ok_or_else(|| {
+                    GatewayError::new(
+                        ErrorCode::PaperIdempotencyConflict,
+                        "Previous writer attempt is unresolved; refusing another broker call",
+                        false,
+                        Some(
+                            "Reconcile broker state before retrying an unresolved operation"
+                                .to_string(),
+                        ),
+                    )
+                })?;
+                serde_json::from_value(payload.clone())
+                    .map(Some)
+                    .map_err(|_| {
+                        GatewayError::new(
+                            ErrorCode::PaperIdempotencyConflict,
+                            "Stored idempotency result has an incompatible type",
+                            false,
+                            None,
+                        )
+                    })
+            }
+        }
+    }
+
+    /// Saves a successful receipt for subsequent calls with the same key.
+    pub(crate) fn complete<T: Serialize>(
+        &mut self,
+        key: &IdempotencyKey,
+        result: &T,
+    ) -> Result<(), GatewayError> {
+        let payload = serde_json::to_value(result).map_err(|_| {
+            GatewayError::new(
+                ErrorCode::PaperIdempotencyConflict,
+                "Unable to store idempotency receipt",
+                false,
+                None,
+            )
+        })?;
+        if let Some(record) = self.records.get_mut(key.as_str()) {
+            record.result_hash = Some(stable_request_hash("receipt", result)?);
+            self.results.insert(key.as_str().to_string(), payload);
+        }
+        Ok(())
+    }
+
     fn purge_expired(&mut self, now: OffsetDateTime) {
         let ttl = self.ttl;
         self.records
             .retain(|_, record| now - record.created_at <= ttl);
+        self.results.retain(|key, _| self.records.contains_key(key));
     }
 
     fn evict_oldest(&mut self) {
@@ -153,6 +212,7 @@ impl IdempotencyStore {
             return;
         };
         self.records.remove(&oldest_key);
+        self.results.remove(&oldest_key);
     }
 }
 
@@ -180,4 +240,49 @@ pub fn stable_request_hash<T: Serialize>(
     hasher.update(b":");
     hasher.update(&request_json);
     Ok(bytes_to_lower_hex(&hasher.finalize()))
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    #[test]
+    fn unresolved_writer_attempt_cannot_be_retried() -> Result<(), GatewayError> {
+        let mut store = IdempotencyStore::default();
+        let key = IdempotencyKey::new("unresolved")?;
+        assert!(
+            store
+                .begin_or_replay::<String>(key.clone(), "request".to_string())?
+                .is_none()
+        );
+        assert!(
+            store
+                .begin_or_replay::<String>(key, "request".to_string())
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn completed_receipt_is_replayed_and_conflicting_request_is_refused() -> Result<(), GatewayError>
+    {
+        let mut store = IdempotencyStore::default();
+        let key = IdempotencyKey::new("completed")?;
+        assert!(
+            store
+                .begin_or_replay::<String>(key.clone(), "request".to_string())?
+                .is_none()
+        );
+        store.complete(&key, &"original-broker-receipt")?;
+        assert_eq!(
+            store.begin_or_replay::<String>(key.clone(), "request".to_string())?,
+            Some("original-broker-receipt".to_string())
+        );
+        assert!(
+            store
+                .begin_or_replay::<String>(key, "different".to_string())
+                .is_err()
+        );
+        Ok(())
+    }
 }
