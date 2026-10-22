@@ -5,7 +5,6 @@ use ibkr_agent_gateway::testing::{
     approval::ApprovalService,
     audit::{AuditHmacKey, SqliteAuditWriter},
     auth::{ORDERS_LIVE_SUBMIT, ORDERS_PREVIEW, ScopeSet},
-    backend::{FakeBackend, FakeFixtureStore},
     config::LiveTradingConfig,
     domain::{
         AccountId, BrokerOrderId, ErrorCode, GatewayError, LocalUserId, OrderGroupId,
@@ -73,14 +72,14 @@ async fn live_bracket_submit_refuses_closed_kill_switch() -> Result<(), Box<dyn 
 #[tokio::test]
 async fn mcp_live_bracket_submit_consumes_approvals_and_replays()
 -> Result<(), Box<dyn std::error::Error>> {
-    let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi"));
+    let fixtures = live::fresh_live_fixtures()?;
     let writer =
         SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
     let live_writer = LocalCandidateLiveWriter;
     let live_group_writer = SequentialLiveOrderGroupWriter::new(&live_writer);
     let account = AccountId::from_static("DU1234567");
-    let context = McpOrderGroupContext {
-        backend: &backend,
+    let mut context = McpOrderGroupContext {
+        backend: &fixtures.backend,
         audit_writer: &writer,
         live_config: live::live_config(account.clone()),
         live_limit_policy: live::live_limit_policy()?,
@@ -116,6 +115,25 @@ async fn mcp_live_bracket_submit_consumes_approvals_and_replays()
         "idempotency_key": "live-bracket-mcp"
     });
 
+    // The stop-loss leg has no executable price bound and must not bypass a
+    // configured notional cap, even with a fresh quote and valid approvals.
+    let error = handle_live_bracket_submit(
+        &context,
+        &ScopeSet::local_with_live([ORDERS_LIVE_SUBMIT])?,
+        &args,
+    )
+    .await
+    .err()
+    .ok_or("unbounded stop leg must refuse configured notional caps")?;
+    assert_eq!(error.code, ErrorCode::LiveLimitRefused);
+    assert!(error.message.contains("LIVE_NOTIONAL_UNAVAILABLE"));
+
+    // This test exercises simulated approval/idempotency workflow only. An
+    // explicitly uncapped simulation policy permits its unbounded stop leg.
+    context.live_limit_policy.max_notional = None;
+    if let Some(limit) = &mut context.live_limit_policy.session_limit {
+        limit.max_session_notional = None;
+    }
     let first = handle_live_bracket_submit(
         &context,
         &ScopeSet::local_with_live([ORDERS_LIVE_SUBMIT])?,

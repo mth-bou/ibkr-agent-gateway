@@ -8,7 +8,7 @@ use crate::internal::domain::{
 use rust_decimal::Decimal;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
 /// Frequency limit for live submissions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -49,7 +49,8 @@ pub struct LiveLimitPolicy {
     pub session_limit: Option<LiveSessionLimit>,
     /// Maximum allowed limit-price deviation from the market reference in bps.
     pub max_price_deviation_bps: Option<u32>,
-    /// Maximum allowed quote age in seconds.
+    /// Maximum allowed quote age in seconds. With a price collar and no explicit
+    /// age limit, the default 30-second bound still applies.
     pub max_quote_age_seconds: Option<u32>,
 }
 
@@ -353,6 +354,16 @@ fn evaluate_market_snapshot_limits(
     context: &LiveLimitContext,
     refusals: &mut Vec<RiskRefusal>,
 ) {
+    if let Some(snapshot) = &context.market_snapshot
+        && snapshot.contract_id != order.contract_id
+    {
+        refusals.push(refusal(
+            "LIVE_MARKET_CONTRACT_MISMATCH",
+            "Market snapshot does not match the order contract",
+            "Fetch market data for the order contract",
+        ));
+        return;
+    }
     let snapshot_required =
         policy.max_price_deviation_bps.is_some() || policy.max_quote_age_seconds.is_some();
     if !snapshot_required {
@@ -376,15 +387,58 @@ fn evaluate_market_snapshot_limits(
         ));
         return;
     }
-
-    if let Some(max_age) = policy.max_quote_age_seconds
-        && snapshot.staleness_seconds > u64::from(max_age)
+    if snapshot.data_status != MarketDataStatus::Live {
+        refusals.push(refusal(
+            "LIVE_MARKET_DATA_NOT_LIVE",
+            "Live execution requires live market data",
+            "Refresh live market data before live submit",
+        ));
+    }
+    let now = OffsetDateTime::now_utc();
+    if snapshot.source_timestamp > now
+        || snapshot.received_at > now
+        || snapshot.source_timestamp > snapshot.received_at
+    {
+        refusals.push(refusal(
+            "LIVE_QUOTE_TIMESTAMP_INVALID",
+            "Market snapshot timestamps are in the future or inconsistent",
+            "Refresh market data and verify source clocks",
+        ));
+    }
+    // A price collar must never compare against a timeless quote. Preserve the
+    // default 30-second freshness bound when only the collar is configured.
+    let max_age = policy.max_quote_age_seconds.unwrap_or(30);
+    if now - snapshot.source_timestamp > Duration::seconds(i64::from(max_age))
+        || now - snapshot.received_at > Duration::seconds(i64::from(max_age))
+        || snapshot.staleness_seconds > u64::from(max_age)
     {
         refusals.push(refusal(
             "LIVE_STALE_QUOTE",
             "Market snapshot is too old for live submit",
             "Refresh market data before live submit",
         ));
+    }
+    let invalid_price = [&snapshot.bid, &snapshot.ask, &snapshot.last]
+        .into_iter()
+        .flatten()
+        .any(|price| price.currency != snapshot.currency || price.amount <= Decimal::ZERO);
+    let crossed_market =
+        matches!((&snapshot.bid, &snapshot.ask), (Some(bid), Some(ask)) if bid.amount > ask.amount);
+    let mismatched_order_currency = [
+        &order.limit_price,
+        &order.stop_price,
+        &order.trailing_amount,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|price| price.currency != snapshot.currency);
+    if invalid_price || crossed_market || mismatched_order_currency {
+        refusals.push(refusal(
+            "LIVE_MARKET_SNAPSHOT_INVALID",
+            "Market snapshot prices or currencies are inconsistent",
+            "Refresh coherent positive market prices in the trading currency",
+        ));
+        return;
     }
 
     let Some(max_deviation_bps) = policy.max_price_deviation_bps else {
