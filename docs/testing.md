@@ -46,8 +46,8 @@ cargo llvm-cov report --html --output-dir target/coverage/html
 cargo llvm-cov report --json --output-path target/coverage/coverage.json
 ```
 
-The latest 2026-10-22 local refresh measured 18,824 of 20,598 source lines covered
-(**91.39%**), with 489 instrumented tests and none ignored. The commands,
+The 2026-10-23 (Europe/Paris) local refresh measured 18,824 of 20,595 source lines
+covered (**91.40%**), with 491 instrumented tests and none ignored. The commands,
 toolchain and evidence limits are recorded in
 the source checkout's `specs/012-provider-qualification/validation.md`.
 A local measured threshold is separate from a remotely executed CI job and

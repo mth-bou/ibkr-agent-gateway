@@ -84,6 +84,12 @@ safety:
   remote_mcp_enabled: true
 ```
 
+The authorization scheme is case-insensitive; one or more ASCII spaces may
+separate `Bearer` from the token. Token contents remain case-sensitive and
+still require signature, issuer, audience, expiry and scope verification.
+See [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#section-11.1) and
+[RFC 6750](https://www.rfc-editor.org/rfc/rfc6750.html#section-2.1).
+
 Request behavior:
 
 - missing, malformed, expired, wrong issuer, wrong audience, or bad signature:

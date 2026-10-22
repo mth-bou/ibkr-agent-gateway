@@ -23,7 +23,8 @@ credentials are also separate from MCP OAuth.
 
 | Client/transport | Automated evidence | Remaining validation |
 |------------------|--------------------|----------------------|
-| Cursor / Continue stdio | Launch profiles exercised with mock CPAPI; stdio protocol tested with the official MCP SDK | Actual application sessions |
+| Cursor CLI stdio | Tool discovery exercised with the shipped profile and a fake backend | Health calls and scope-denial session evidence |
+| Cursor IDE / Continue stdio | Launch profiles exercised with mock CPAPI; stdio protocol tested with the official MCP SDK | Actual application sessions |
 | Generic MCP HTTP/OAuth | Production TCP listener exercised with synthetic RS256 credentials and the official MCP SDK | External issuer and TLS deployment |
 | OpenAI / Anthropic remote connectors | Local protocol/schema contracts | Actual connector sessions against HTTPS/OAuth test infrastructure |
 
@@ -45,9 +46,14 @@ Profiles are under `examples/mcp-clients/`:
 | `cursor-remote-oauth.json` | Remote HTTPS/public OAuth client template |
 
 Set the executable and absolute gateway config path. `--config` selects the
-configuration; the CLI does not read `IBKR_CONFIG`. Supply the configured audit
-HMAC environment variable to the launching process. Keep credentials outside
-profiles. The Continue YAML and JSON profiles are alternative configurations.
+configuration; the CLI does not read `IBKR_CONFIG`. Profiles explicitly pass
+`IBKR_AUDIT_HMAC_SECRET` to the MCP child process: Cursor uses
+`${env:IBKR_AUDIT_HMAC_SECRET}`; Continue uses
+`${{ secrets.IBKR_AUDIT_HMAC_SECRET }}` through its local secret resolution.
+Match this name to `audit.hmac_secret_env` in the gateway configuration. For the
+inspector, configure the child-process environment through the client settings.
+Keep credential values outside profiles. The Continue YAML and JSON profiles
+are alternative configurations.
 
 ```bash
 ibkr-agent --config /absolute/path/gateway.yaml mcp serve --transport stdio --describe --json

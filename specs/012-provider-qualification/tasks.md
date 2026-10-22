@@ -13,11 +13,15 @@
 - [X] P009 Pass formatting, strict Clippy, default tests, full instrumented suite >=90% global coverage, docs/book, audit and package gates.
 - [X] P010 Reconcile final documentation and record measured evidence in [validation.md](validation.md).
 
+- [X] P016 Accept standard Bearer scheme casing and SP separation; verify RS256 authorization and invalid-token denials.
+- [X] P017 Pass audit credentials through explicit client secret references; exercise profiles with a filtered child environment.
+- [X] P018 Record actual Cursor CLI discovery of the five health tools; full tool-call qualification remains P013.
+
 ## Pending actual client sessions
 
 - [ ] P011 Actual OpenAI MCP connector session against configured HTTPS/OAuth test infrastructure.
 - [ ] P012 Actual Anthropic MCP connector session against configured HTTPS/OAuth test infrastructure.
-- [ ] P013 Actual Cursor application session over local stdio; record any remote mode separately.
+- [ ] P013 Actual Cursor health call and scope-denial session over stdio; CLI discovery is recorded in [evidence](evidence/cursor-cli-discovery.json). Qualify IDE and remote modes separately.
 - [ ] P014 Actual Continue application session over local stdio; verify client support before claiming a remote interactive OAuth mode.
 - [ ] P015 Record exact versions/transport/time/correlated results and denial evidence; only then close R054.
 

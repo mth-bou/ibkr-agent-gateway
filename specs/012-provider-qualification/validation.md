@@ -80,3 +80,45 @@ fixtures. The extracted archive compiled successfully. The isolated installed
 binary ran health and `compat-probe --help` from `/tmp` and refused an HTTP
 endpoint with structured `CONFIG_INVALID` before any credential/network access.
 Archive/install smoke checks do not establish a successful deployed probe.
+
+## 2026-10-23 follow-up (Europe/Paris)
+
+Code baseline: `1d91523`. Two additional interoperability regressions were
+reproduced and corrected in separate commits:
+
+- `9ef36e5`: valid uppercase/mixed-case Bearer schemes and multiple SP
+  separators were refused. RS256 tests now cover accepted syntax and continued
+  refusal of invalid signatures, tokens, schemes and separators.
+- `1d91523`: the shipped Cursor profile failed to start the gateway when the
+  client filtered inherited environment variables. Explicit secret references
+  now pass the audit variable. Three profile regressions failed before the fix
+  and pass with a cleared child environment afterward.
+
+Cursor CLI `2026.10.22-27dcf5f` executed `mcp list-tools` against the shipped
+profile with executable/config paths adapted to a temporary test directory.
+The gateway used a fake backend, a synthetic audit key and only
+`ibkr:health:read`. Discovery returned the five expected health tools. No model
+or broker call was performed. This establishes CLI discovery only; P013 remains
+open for tool-call and scope-denial session evidence. Cursor IDE, Continue and
+remote provider sessions were not exercised in this follow-up.
+
+[Discovery record](evidence/cursor-cli-discovery.json) and
+[client output](evidence/cursor-cli-discovery.txt) retain version, UTC time,
+source commit, distribution/output hashes and the tool list without credentials.
+Observed UTC time: 2026-10-22T22:29:40Z.
+
+| Check | Local result |
+|-------|--------------|
+| Full instrumented suite | 491 passed, 0 failed, 0 ignored |
+| Global workspace line coverage, no exclusions | 18,824 / 20,595 = **91.4008254431%** |
+| Default workspace suite | 184 passed, 0 failed, 0 ignored |
+| Strict Clippy, workspace/all targets/internal feature | Passed |
+| Rustdoc | Passed |
+| Dependency audit | 0 vulnerabilities, 0 warnings; 354 dependencies |
+| Format, active-document links and mdBook | Passed |
+| Package archive compilation | Passed; 370 entries |
+| Isolated debug install | Health and diagnostic help passed outside checkout |
+
+Coverage commands and local report paths are unchanged. External provider
+qualification remains incomplete; a client-discovery record does not replace
+successful calls and authorization-denial evidence.

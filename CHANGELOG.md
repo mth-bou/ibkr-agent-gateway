@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Accept case-insensitive Bearer schemes and multiple SP separators without
+  changing token signature or claim checks.
+- Forward audit secrets explicitly in Cursor/Continue stdio profiles instead
+  of relying on inherited environment variables.
+
 - OAuth metadata advertises issuer identifiers, omits mistaken issuer-key
   resource metadata, and publishes canonical absolute path-aware challenges.
   Missing/malformed bearer credentials are refused before JWKS network access.

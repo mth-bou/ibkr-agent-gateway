@@ -1,0 +1,38 @@
+{
+  "evidence_kind": "actual_client_discovery",
+  "status": "partial",
+  "provider_qualification": false,
+  "client": "Cursor CLI",
+  "client_version": "2026.10.22-27dcf5f",
+  "transport": "stdio",
+  "observed_at_utc": "2026-10-22T22:29:40.283222Z",
+  "gateway_commit": "1d91523752c937b3ea007c45b1c2e945bbb69f68",
+  "gateway_version": "0.5.2",
+  "backend": "fake",
+  "granted_scopes": [
+    "ibkr:health:read"
+  ],
+  "profile": "examples/mcp-clients/cursor.json",
+  "profile_substitutions": [
+    "executable_path",
+    "config_path"
+  ],
+  "discovery": "passed",
+  "tools": [
+    "ibkr_backend_status",
+    "ibkr_health",
+    "ibkr_kill_switch_status",
+    "ibkr_session_renew",
+    "ibkr_session_requirements"
+  ],
+  "health_call": "not_run",
+  "insufficient_scope_denial": "not_run",
+  "oauth": "not_applicable",
+  "model_invocation": "not_run",
+  "elapsed_ms": 1612,
+  "discovery_output_sha256": "1d003d7458f68c496aaef4a50f609a2391022a89ebb3656517be3fad74dce80f",
+  "client_distribution_sha256": "85296944e4600a83c4b764f578d1502bf9c416db200d33a593e8f3ecabfdc294",
+  "safe_evidence_references": [
+    "cursor-cli-discovery.txt"
+  ]
+}
