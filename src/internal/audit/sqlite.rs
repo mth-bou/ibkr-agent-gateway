@@ -915,40 +915,54 @@ impl SqliteAuditWriter {
         Ok(())
     }
 
-    /// Lists pending writer calls that need broker-side recovery.
+    /// Lists pending calls and ambiguously failed submits for broker recovery.
+    /// Failed cancel/modify operations cannot be proven from current order state.
     pub async fn pending_order_idempotency_records(
         &self,
     ) -> Result<Vec<PendingOrderIdempotencyRecord>, GatewayError> {
         let rows = query(
-            "SELECT idempotency_key, request_hash, payload_json, created_at, updated_at FROM order_idempotency_records WHERE status = ?1 ORDER BY created_at ASC",
+            "SELECT idempotency_key, request_hash, payload_json, created_at, updated_at, status FROM order_idempotency_records WHERE status IN (?1, ?2) ORDER BY created_at ASC",
         )
         .bind("pending_writer")
+        .bind("failed_after_writer")
         .fetch_all(&self.pool)
         .await
         .map_err(|err| map_audit_error(err, "list pending order idempotency records"))?;
 
-        rows.into_iter()
-            .map(|row| {
-                Ok(PendingOrderIdempotencyRecord {
-                    idempotency_key: row
-                        .try_get::<String, _>("idempotency_key")
-                        .map_err(|err| map_audit_error(err, "decode pending idempotency key"))?,
-                    request_hash: row
-                        .try_get::<String, _>("request_hash")
-                        .map_err(|err| map_audit_error(err, "decode pending request hash"))?,
-                    created_at: row
-                        .try_get::<i64, _>("created_at")
-                        .map_err(|err| map_audit_error(err, "decode pending created_at"))?,
-                    updated_at: row
-                        .try_get::<i64, _>("updated_at")
-                        .map_err(|err| map_audit_error(err, "decode pending updated_at"))?,
-                    recovery_context: decode_recovery_context(
-                        &row.try_get::<String, _>("payload_json")
-                            .map_err(|err| map_audit_error(err, "decode pending payload_json"))?,
-                    )?,
-                })
-            })
-            .collect()
+        let mut records = Vec::new();
+        for row in rows {
+            let recovery_context = decode_recovery_context(
+                &row.try_get::<String, _>("payload_json")
+                    .map_err(|err| map_audit_error(err, "decode pending payload_json"))?,
+            )?;
+            let status = row
+                .try_get::<String, _>("status")
+                .map_err(|err| map_audit_error(err, "decode pending status"))?;
+            if status == "failed_after_writer"
+                && !matches!(
+                    recovery_context.as_ref().map(|context| context.operation),
+                    Some(OrderIdempotencyOperation::Submit)
+                )
+            {
+                continue;
+            }
+            records.push(PendingOrderIdempotencyRecord {
+                idempotency_key: row
+                    .try_get::<String, _>("idempotency_key")
+                    .map_err(|err| map_audit_error(err, "decode pending idempotency key"))?,
+                request_hash: row
+                    .try_get::<String, _>("request_hash")
+                    .map_err(|err| map_audit_error(err, "decode pending request hash"))?,
+                created_at: row
+                    .try_get::<i64, _>("created_at")
+                    .map_err(|err| map_audit_error(err, "decode pending created_at"))?,
+                updated_at: row
+                    .try_get::<i64, _>("updated_at")
+                    .map_err(|err| map_audit_error(err, "decode pending updated_at"))?,
+                recovery_context,
+            });
+        }
+        Ok(records)
     }
 
     /// Stores a completed order workflow result for idempotent replay.
