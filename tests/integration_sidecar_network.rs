@@ -576,3 +576,52 @@ fn settings_as_json(s: &RelaySettings) -> Value {
     json!({"enabled":s.enabled,"sidecar_id":s.sidecar_id,"remote_instance_id":s.remote_instance_id,"database_url":s.database_url,"audit_key_env":s.audit_key_env,"sidecar_token_env":s.sidecar_token_env,"gateway_token_env":s.gateway_token_env,"bind_address":s.bind_address.to_string(),"heartbeat_timeout_seconds":s.heartbeat_timeout_seconds,"session_ttl_seconds":s.session_ttl_seconds,"max_pending_requests":s.max_pending_requests})
 }
 
+#[tokio::test]
+async fn relay_client_refuses_redirects_non_success_ok_and_oversized_or_malformed_responses()
+-> TestResult {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    for (status, body) in [
+        (302, json!({"Ok":{}})),
+        (500, json!({"Ok":{}})),
+        (200, json!({"Ok":"x".repeat(1024*1024+1)})),
+        (200, json!({"unexpected":true})),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/session"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+        let wire = WireClient::new(url::Url::parse(&format!("{}/", server.uri()))?, LOCAL)?;
+        assert!(
+            wire.post::<_, Value>("v1/session", &json!({}))
+                .await
+                .is_err(),
+            "HTTP status {status} accepted a false success"
+        );
+    }
+    let server = MockServer::start().await;
+    let error = ibkr_agent_gateway::testing::domain::GatewayError::new(
+        ibkr_agent_gateway::testing::domain::ErrorCode::BrokerSessionRequired,
+        "Bearer synthetic-credential",
+        false,
+        Some("/home/synthetic/private".into()),
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/session"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"Err":error})))
+        .mount(&server)
+        .await;
+    let wire = WireClient::new(url::Url::parse(&format!("{}/", server.uri()))?, LOCAL)?;
+    let error = wire
+        .post::<_, Value>("v1/session", &json!({}))
+        .await
+        .err()
+        .ok_or("broker error ignored")?;
+    assert_eq!(error.message, "[REDACTED]");
+    assert_eq!(error.user_action.as_deref(), Some("[REDACTED]"));
+    Ok(())
+}
