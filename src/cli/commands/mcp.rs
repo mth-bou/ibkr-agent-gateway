@@ -782,7 +782,8 @@ async fn call_tool(runtime: &StdioToolRuntime<'_>, request: &Value) -> Result<Va
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or("<missing-tool-name>");
-    let args = params.get("arguments").unwrap_or(&Value::Null);
+    let empty_arguments = json!({});
+    let args = params.get("arguments").unwrap_or(&empty_arguments);
     let tool = crate::internal::mcp::registry::find_local_tool_schema(name);
     let scope = tool.as_ref().map_or("", |tool| tool.scope.as_str());
     let context = mcp_audit_context(runtime, args)?;
@@ -790,7 +791,10 @@ async fn call_tool(runtime: &StdioToolRuntime<'_>, request: &Value) -> Result<Va
     record_mcp_tool_audit(runtime.audit_writer, &context, name, scope, None).await?;
     let result = match tool {
         Some(_) => match crate::internal::mcp::enforce_scope(runtime.scopes, scope) {
-            Ok(()) => execute_tool(runtime, name, args).await,
+            Ok(()) => match crate::internal::mcp::registry::validate_tool_arguments(name, args) {
+                Ok(()) => execute_tool(runtime, name, args).await,
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error),
         },
         None => Err(unavailable_mcp_tool(name)),
@@ -1524,7 +1528,7 @@ mod tests {
         let backend = fake_backend();
         let scopes = ScopeSet::read_only([crate::internal::auth::PORTFOLIO_READ])?;
         let request = json!({"jsonrpc":"2.0", "id":42, "method":"tools/call",
-            "params":{"name":"ibkr_account_summary", "arguments":{"account_id":"DU1234567", "access_token":"synthetic-input-secret"}}});
+            "params":{"name":"ibkr_account_summary", "arguments":{"account_id":"DU1234567"}}});
         let response = stdio_request(&backend, &writer, &scopes, &request)
             .await
             .ok_or("response")?;
@@ -1746,6 +1750,50 @@ mod tests {
         for token in bearer_tokens {
             assert!(!rendered.contains(&token));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tools_call_validates_schema_before_preview_side_effects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let writer = test_writer().await?;
+        let backend = fake_backend();
+        let scopes = ScopeSet::local_with_preview([ORDERS_PREVIEW])?;
+        let base = json!({"account_id":"DU1234567", "symbol":"AAPL", "side":"buy", "quantity":"1",
+            "order_type":"limit", "time_in_force":"day", "limit_price":"100"});
+        for (field, value) in [
+            ("unknown_flag", json!(true)),
+            ("quantity", json!(1)),
+            ("limit_price", json!(100)),
+            ("time_in_force", json!("gtc")),
+            ("quantity", json!("abc")),
+        ] {
+            let mut args = base.clone();
+            args[field] = value;
+            let response = stdio_request(
+                &backend,
+                &writer,
+                &scopes,
+                &json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"ibkr_order_preview", "arguments":args}}),
+            )
+            .await
+            .ok_or("response")?;
+            assert!(
+                response.get("error").is_some(),
+                "accepted malformed {field}"
+            );
+        }
+        let tail = writer.tail_verified(AuditTailRequest::new(100)).await?;
+        assert_eq!(
+            tail.events
+                .iter()
+                .filter(|record| record.event.result_status == AuditResultStatus::Completed)
+                .count(),
+            0
+        );
+        // The request still has a received and terminal audit event for every refusal.
+        assert_eq!(tail.events.len(), 10);
         Ok(())
     }
 
