@@ -14,8 +14,13 @@
 //! See [`crate::internal::cpapi::ClientPortalLiveWriter`] for the bundled
 //! Client Portal Gateway implementation.
 
+use super::group_writer::{
+    GroupSubmitReceipt, LiveOrderGroupWriter, LocalCandidateLiveGroupWriter,
+};
 use super::idempotency::IdempotencyKey;
-use crate::internal::domain::{AccountId, BrokerOrderId, ErrorCode, GatewayError, ValidatedOrder};
+use crate::internal::domain::{
+    AccountId, BrokerOrderId, ErrorCode, GatewayError, ValidatedOrder, ValidatedOrderGroup,
+};
 use crate::internal::orders::OrderModifyFields;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -54,6 +59,27 @@ pub struct LiveModifyReceipt {
 /// Broker live-order writer boundary.
 #[async_trait]
 pub trait LiveOrderWriter: Send + Sync {
+    /// Submits a broker-linked bracket as one explicit adapter capability.
+    ///
+    /// Single-order support does not imply parent/child or OCA semantics.
+    /// Adapters must override this only when they implement those guarantees;
+    /// the default refuses before submitting any leg.
+    async fn submit_live_group(
+        &self,
+        _group: &ValidatedOrderGroup,
+        _idempotency_key: &IdempotencyKey,
+    ) -> Result<GroupSubmitReceipt, GatewayError> {
+        Err(GatewayError::new(
+            ErrorCode::BrokerCapabilityUnavailable,
+            "Configured live writer does not support broker-linked bracket orders",
+            false,
+            Some(
+                "Use an adapter with explicit bracket support before submitting a group"
+                    .to_string(),
+            ),
+        ))
+    }
+
     /// Submits a validated live order to the broker.
     async fn submit_live(
         &self,
@@ -90,6 +116,16 @@ pub struct LocalCandidateLiveWriter;
 
 #[async_trait]
 impl LiveOrderWriter for LocalCandidateLiveWriter {
+    async fn submit_live_group(
+        &self,
+        group: &ValidatedOrderGroup,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<GroupSubmitReceipt, GatewayError> {
+        LocalCandidateLiveGroupWriter
+            .submit_live_group(group, idempotency_key)
+            .await
+    }
+
     async fn submit_live(
         &self,
         _order: &ValidatedOrder,

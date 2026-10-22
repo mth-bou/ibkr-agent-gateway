@@ -3,7 +3,6 @@
 use super::{IdempotencyKey, LiveOrderWriter};
 use crate::internal::domain::{BrokerOrderId, ErrorCode, GatewayError, ValidatedOrderGroup};
 use async_trait::async_trait;
-use tracing::warn;
 
 /// Receipt returned by a grouped order writer.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -85,17 +84,17 @@ impl LiveOrderGroupWriter for LocalCandidateLiveGroupWriter {
     }
 }
 
-/// Group writer that delegates each bracket leg to the configured live writer.
+/// Compatibility wrapper delegating to the configured writer's explicit group capability.
 ///
-/// This is a broker writer boundary, but it does not claim broker-native OCA
-/// atomicity. Deployments that need native bracket/OCA semantics should wire a
-/// dedicated broker adapter when one is available.
+/// The historical type name is retained for callers. This wrapper never submits
+/// independent legs: a writer without broker-linked bracket support refuses
+/// before the parent is sent. The local candidate writer supports simulation only.
 pub struct SequentialLiveOrderGroupWriter<'a> {
     writer: &'a dyn LiveOrderWriter,
 }
 
 impl<'a> SequentialLiveOrderGroupWriter<'a> {
-    /// Creates a sequential group writer around a single-order live writer.
+    /// Wraps a live writer without inferring group support from single-order support.
     #[must_use]
     pub const fn new(writer: &'a dyn LiveOrderWriter) -> Self {
         Self { writer }
@@ -109,76 +108,8 @@ impl LiveOrderGroupWriter for SequentialLiveOrderGroupWriter<'_> {
         group: &ValidatedOrderGroup,
         idempotency_key: &IdempotencyKey,
     ) -> Result<GroupSubmitReceipt, GatewayError> {
-        let parent_key = leg_key(idempotency_key, "parent")?;
-        let take_profit_key = leg_key(idempotency_key, "take-profit")?;
-        let stop_loss_key = leg_key(idempotency_key, "stop-loss")?;
-        let parent = self.writer.submit_live(&group.parent, &parent_key).await?;
-        let take_profit = match self
-            .writer
-            .submit_live(&group.take_profit, &take_profit_key)
-            .await
-        {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                return Err(orphaned_group_error(
-                    error,
-                    std::slice::from_ref(&parent.broker_order_id),
-                ));
-            }
-        };
-        let stop_loss = match self
-            .writer
-            .submit_live(&group.stop_loss, &stop_loss_key)
-            .await
-        {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                return Err(orphaned_group_error(
-                    error,
-                    &[
-                        parent.broker_order_id.clone(),
-                        take_profit.broker_order_id.clone(),
-                    ],
-                ));
-            }
-        };
-
-        Ok(GroupSubmitReceipt {
-            broker_order_ids: vec![
-                parent.broker_order_id,
-                take_profit.broker_order_id,
-                stop_loss.broker_order_id,
-            ],
-        })
+        self.writer.submit_live_group(group, idempotency_key).await
     }
-}
-
-fn leg_key(idempotency_key: &IdempotencyKey, suffix: &str) -> Result<IdempotencyKey, GatewayError> {
-    IdempotencyKey::new(format!("{}-{suffix}", idempotency_key.as_str()))
-}
-
-fn orphaned_group_error(error: GatewayError, submitted_ids: &[BrokerOrderId]) -> GatewayError {
-    let submitted_ids = submitted_ids
-        .iter()
-        .map(BrokerOrderId::as_str)
-        .collect::<Vec<_>>()
-        .join(",");
-    warn!(
-        target: "orders",
-        broker_order_ids = %submitted_ids,
-        error_code = ?error.code,
-        "sequential live bracket writer failed after submitting prior legs"
-    );
-    GatewayError::new(
-        error.code,
-        format!(
-            "Sequential live bracket submit failed after submitting broker order ids: {submitted_ids}"
-        ),
-        error.retryable,
-        Some(format!(
-            "Inspect and clean up broker order ids before retrying: {submitted_ids}"
-        )),
-    )
 }
 
 fn local_candidate_error() -> GatewayError {

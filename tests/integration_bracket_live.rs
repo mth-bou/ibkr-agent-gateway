@@ -1,14 +1,16 @@
 #![cfg(feature = "unstable-internal-test-support")]
 
 use async_trait::async_trait;
+// Use the stable exports for implementers of the new group capability.
+use ibkr_agent_gateway::orders::{GroupSubmitReceipt, OrderGroupId, ValidatedOrderGroup};
 use ibkr_agent_gateway::testing::{
     approval::ApprovalService,
     audit::{AuditHmacKey, SqliteAuditWriter},
     auth::{ORDERS_LIVE_SUBMIT, ORDERS_PREVIEW, ScopeSet},
     config::LiveTradingConfig,
     domain::{
-        AccountId, BrokerOrderId, ErrorCode, GatewayError, LocalUserId, OrderGroupId,
-        OrderPreviewId, ValidatedOrder, ValidatedOrderGroup,
+        AccountId, BrokerOrderId, ErrorCode, GatewayError, LocalUserId, OrderPreviewId,
+        ValidatedOrder,
     },
     mcp::order_groups::{McpOrderGroupContext, handle_bracket_preview, handle_live_bracket_submit},
     orders::{
@@ -19,7 +21,10 @@ use ibkr_agent_gateway::testing::{
     },
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 #[path = "common/live.rs"]
 mod live;
@@ -234,7 +239,7 @@ async fn live_bracket_submit_returns_three_broker_ids() -> Result<(), Box<dyn st
 }
 
 #[tokio::test]
-async fn sequential_live_group_writer_reports_orphaned_parent()
+async fn live_group_without_explicit_capability_refuses_before_parent_submit()
 -> Result<(), Box<dyn std::error::Error>> {
     let account = AccountId::from_static("U1234567");
     let group = ValidatedOrderGroup {
@@ -244,26 +249,24 @@ async fn sequential_live_group_writer_reports_orphaned_parent()
         take_profit: live::validated_order(account.clone())?,
         stop_loss: live::validated_order(account)?,
     };
-    let writer = SequentialLiveOrderGroupWriter::new(&FailingAfterParentWriter);
+    let broker = FailingAfterParentWriter {
+        submit_calls: AtomicUsize::new(0),
+    };
+    let writer = SequentialLiveOrderGroupWriter::new(&broker);
     let error = writer
         .submit_live_group(&group, &IdempotencyKey::new("live-bracket-partial")?)
         .await
         .err()
-        .ok_or("take-profit failure should surface partial submit cleanup context")?;
+        .ok_or("missing group capability must refuse before submitting any leg")?;
 
-    assert_eq!(error.code, ErrorCode::BrokerBackendUnavailable);
-    assert!(error.message.contains("live-parent-submitted"));
-    assert!(
-        error
-            .user_action
-            .as_deref()
-            .unwrap_or_default()
-            .contains("live-parent-submitted")
-    );
+    assert_eq!(error.code, ErrorCode::BrokerCapabilityUnavailable);
+    assert_eq!(broker.submit_calls.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
-struct FailingAfterParentWriter;
+struct FailingAfterParentWriter {
+    submit_calls: AtomicUsize,
+}
 
 #[async_trait]
 impl LiveOrderWriter for FailingAfterParentWriter {
@@ -272,6 +275,7 @@ impl LiveOrderWriter for FailingAfterParentWriter {
         _order: &ValidatedOrder,
         idempotency_key: &IdempotencyKey,
     ) -> Result<LiveSubmitReceipt, GatewayError> {
+        self.submit_calls.fetch_add(1, Ordering::SeqCst);
         if idempotency_key.as_str().ends_with("-parent") {
             return Ok(LiveSubmitReceipt {
                 broker_order_id: BrokerOrderId::from_static("live-parent-submitted"),
@@ -312,4 +316,55 @@ impl LiveOrderWriter for FailingAfterParentWriter {
             broker_status: Some("Modified".to_string()),
         })
     }
+}
+
+#[tokio::test]
+async fn bundled_client_portal_writer_refuses_group_before_any_network_call()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::cpapi::{ClientPortalClient, ClientPortalLiveWriter};
+    let client = ClientPortalClient::new(url::Url::parse("http://127.0.0.1:9/v1/api/")?, false)?;
+    let broker = ClientPortalLiveWriter::new(client);
+    let writer = SequentialLiveOrderGroupWriter::new(&broker);
+    let account = AccountId::from_static("U1234567");
+    let group = ValidatedOrderGroup {
+        group_id: OrderGroupId::new(),
+        account_id: account.clone(),
+        parent: live::validated_order(account.clone())?,
+        take_profit: live::validated_order(account.clone())?,
+        stop_loss: live::validated_order(account)?,
+    };
+    let error = writer
+        .submit_live_group(&group, &IdempotencyKey::new("unsupported-cpapi-bracket")?)
+        .await
+        .err()
+        .ok_or("CPAPI group must refuse")?;
+    assert_eq!(error.code, ErrorCode::BrokerCapabilityUnavailable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_candidate_writer_explicitly_supports_simulated_groups()
+-> Result<(), Box<dyn std::error::Error>> {
+    let account = AccountId::from_static("U1234567");
+    let group = ValidatedOrderGroup {
+        group_id: OrderGroupId::new(),
+        account_id: account.clone(),
+        parent: live::validated_order(account.clone())?,
+        take_profit: live::validated_order(account.clone())?,
+        stop_loss: live::validated_order(account)?,
+    };
+    let receipt: GroupSubmitReceipt = LiveOrderWriter::submit_live_group(
+        &LocalCandidateLiveWriter,
+        &group,
+        &IdempotencyKey::new("simulated-bracket")?,
+    )
+    .await?;
+    assert_eq!(receipt.broker_order_ids.len(), 3);
+    assert!(
+        receipt
+            .broker_order_ids
+            .iter()
+            .all(|id| id.as_str().starts_with("live-bracket-simulated-bracket-"))
+    );
+    Ok(())
 }

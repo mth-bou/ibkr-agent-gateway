@@ -1,12 +1,12 @@
 pub use crate::internal::domain::{
-    ForbiddenWriteAction, OrderContractInput, OrderIntent, OrderIntentId, OrderPreview,
-    OrderPreviewId, OrderSide, PreviewOrderType, ReadOnlyOrderRecord, ReadOnlyOrderStatus,
-    TimeInForce, ValidatedOrder, ValidatedOrderId,
+    ForbiddenWriteAction, OrderContractInput, OrderGroupId, OrderIntent, OrderIntentId,
+    OrderPreview, OrderPreviewId, OrderSide, PreviewOrderType, ReadOnlyOrderRecord,
+    ReadOnlyOrderStatus, TimeInForce, ValidatedOrder, ValidatedOrderGroup, ValidatedOrderId,
 };
 pub use crate::internal::orders::{
-    IdempotencyDecision, IdempotencyKey, IdempotencyRecord, IdempotencyStore, KillSwitch,
-    KillSwitchState, KillSwitchStore, LiveCancelReceipt, LiveCancelRequest, LiveCancelResult,
-    LiveExecutionCorrelation, LiveOrderLifecycleRecord, LiveOrderLifecycleStatus,
+    GroupSubmitReceipt, IdempotencyDecision, IdempotencyKey, IdempotencyRecord, IdempotencyStore,
+    KillSwitch, KillSwitchState, KillSwitchStore, LiveCancelReceipt, LiveCancelRequest,
+    LiveCancelResult, LiveExecutionCorrelation, LiveOrderLifecycleRecord, LiveOrderLifecycleStatus,
     LiveOrderReconciliationReport, LiveOrderWriter, LiveSubmitReceipt, LiveSubmitRequest,
     LiveSubmitResult, LocalCandidateLiveWriter, LocalCandidatePaperWriter, PaperCancelReceipt,
     PaperCancelRequest, PaperCancelResult, PaperOrderLifecycleRecord, PaperOrderLifecycleStatus,
