@@ -249,28 +249,28 @@ pub enum ContractsCommand {
     Search {
         /// Query text.
         query: String,
-        /// Asset class, accepted for contract compatibility.
-        #[arg(long)]
-        asset_class: Option<String>,
-        /// Currency, accepted for contract compatibility.
-        #[arg(long)]
-        currency: Option<String>,
-        /// Exchange, accepted for contract compatibility.
-        #[arg(long)]
+        /// Filter stock or ETF candidates.
+        #[arg(long, value_parser = commands::contracts::parse_asset_class)]
+        asset_class: Option<crate::internal::domain::AssetClass>,
+        /// Filter the trading currency (case insensitive).
+        #[arg(long, value_parser = commands::contracts::parse_currency)]
+        currency: Option<crate::internal::domain::CurrencyCode>,
+        /// Filter the exchange or route (case insensitive).
+        #[arg(long, value_parser = commands::contracts::parse_exchange)]
         exchange: Option<String>,
     },
     /// Resolve a contract.
     Resolve {
         /// Symbol or query.
         query: String,
-        /// Asset class, accepted for contract compatibility.
-        #[arg(long)]
-        asset_class: Option<String>,
-        /// Currency, accepted for contract compatibility.
-        #[arg(long)]
-        currency: Option<String>,
-        /// Exchange, accepted for contract compatibility.
-        #[arg(long)]
+        /// Filter stock or ETF candidates.
+        #[arg(long, value_parser = commands::contracts::parse_asset_class)]
+        asset_class: Option<crate::internal::domain::AssetClass>,
+        /// Filter the trading currency (case insensitive).
+        #[arg(long, value_parser = commands::contracts::parse_currency)]
+        currency: Option<crate::internal::domain::CurrencyCode>,
+        /// Filter the exchange or route (case insensitive).
+        #[arg(long, value_parser = commands::contracts::parse_exchange)]
         exchange: Option<String>,
     },
 }
@@ -699,20 +699,44 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
             command:
                 ContractsCommand::Search {
                     query,
-                    asset_class: _,
-                    currency: _,
-                    exchange: _,
+                    asset_class,
+                    currency,
+                    exchange,
                 },
-        } => commands::contracts::search(runtime.backend.as_ref(), query, cli.json).await,
+        } => {
+            commands::contracts::search(
+                runtime.backend.as_ref(),
+                query,
+                commands::contracts::ContractFilters {
+                    asset_class: *asset_class,
+                    currency: currency.as_ref(),
+                    exchange: exchange.as_deref(),
+                },
+                cli.json,
+            )
+            .await
+        }
         Command::Contracts {
             command:
                 ContractsCommand::Resolve {
                     query,
-                    asset_class: _,
-                    currency: _,
-                    exchange: _,
+                    asset_class,
+                    currency,
+                    exchange,
                 },
-        } => commands::contracts::resolve(runtime.backend.as_ref(), query, cli.json).await,
+        } => {
+            commands::contracts::resolve(
+                runtime.backend.as_ref(),
+                query,
+                commands::contracts::ContractFilters {
+                    asset_class: *asset_class,
+                    currency: currency.as_ref(),
+                    exchange: exchange.as_deref(),
+                },
+                cli.json,
+            )
+            .await
+        }
         Command::Market {
             command: MarketCommand::Snapshot { contract_id },
         } => commands::market::snapshot(runtime.backend.as_ref(), contract_id, cli.json).await,
