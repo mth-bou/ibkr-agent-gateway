@@ -11,6 +11,7 @@ cargo fmt --check
 cargo clippy --workspace --all-targets --features unstable-internal-test-support -- -D warnings
 cargo test --workspace
 cargo test --workspace --features unstable-internal-test-support
+cargo llvm-cov --locked --workspace --features unstable-internal-test-support --lcov --output-path target/coverage/lcov.info --fail-under-lines 90
 cargo doc --workspace --no-deps
 mdbook build
 cargo audit --deny warnings
@@ -21,6 +22,35 @@ integration tests require `unstable-internal-test-support`; running only
 `cargo test` omits them. The feature exposes unstable implementation modules for
 testing and is not a stable downstream API. CI configuration lives in
 `.github/workflows/`; a local pass does not prove the remote workflow ran.
+
+## Global Line Coverage
+
+Install `cargo-llvm-cov` 0.9.1 and the pinned toolchain's `llvm-tools-preview`
+component before running the coverage command above. CI has a dedicated coverage
+job that enforces at least 90% line coverage and uploads LCOV and HTML reports.
+Install the tools with:
+
+```bash
+rustup component add llvm-tools-preview --toolchain 1.94.1
+cargo install cargo-llvm-cov --version 0.9.1 --locked
+```
+
+The command measures workspace source with `unstable-internal-test-support`; do
+not improve the percentage by excluding source paths or shrinking the measured
+surface. Run networking tests in an environment that permits loopback listeners.
+
+To inspect the same completed instrumentation run without rerunning tests:
+
+```bash
+cargo llvm-cov report --html --output-dir target/coverage/html
+cargo llvm-cov report --json --output-path target/coverage/coverage.json
+```
+
+The 2026-10-22 local refresh measured 17,960 of 19,721 source lines covered
+(**91.07%**), with 463 instrumented tests and none ignored. The dated commands,
+toolchain and evidence limits are recorded in spec 011's validation artifact.
+A local measured threshold is separate from a remotely executed CI job and
+from broker or deployment qualification.
 
 ## Contracts and Regressions
 
@@ -45,6 +75,16 @@ testing and is not a stable downstream API. CI configuration lives in
 - CLI/MCP output and audit tests check structured secret redaction and scope
   denials. Audit provenance and transport runtime behavior have dedicated
   tests at their responsible boundaries.
+- Sidecar server unit tests cover role binding, monotonic expiry/renewal, stale
+  replies, replacement/revocation, HTTP admission and bounded queues.
+  `tests/integration_sidecar_network.rs` exercises all 28 typed reads over real
+  local HTTP, served MCP stdio, missing manual login, renewal/reconnect and
+  persisted revocation. It launches real `sidecar serve` / `sidecar run`
+  processes against mock CPAPI, restarts the relay and checks SIGTERM shutdown.
+- Audit failure tests inject SQLite corruption and write faults to verify
+  fail-closed decoding and transactional rollback. Order tests cover CLI/MCP
+  refusals, paper replay and independent live modify/cancel gates. Account
+  binding and foreign broker-status regressions protect submit/reconciliation.
 - `tests/contract_active_documentation.rs` checks local links in active guides
   and roadmap artifacts.
 
@@ -54,6 +94,8 @@ Run targeted security regressions with:
 cargo test --workspace --features unstable-internal-test-support secret
 cargo test --features unstable-internal-test-support --test integration_financial_validation
 cargo test --features unstable-internal-test-support --test integration_live_quote_integrity
+cargo test --features unstable-internal-test-support --test integration_sidecar_network
+cargo test --features unstable-internal-test-support --test coverage_audit --test coverage_orders
 ```
 
 ## Fixtures and Timing
@@ -72,8 +114,8 @@ disable or weaken freshness guards to keep an old fixture passing.
 ## Evidence Limits
 
 Provider snapshots test generated local contracts, not live provider clients.
-Sidecar tests exercise pairing/heartbeat/relay safety primitives, not a running
-remote tunnel. Performance tests bound local fake backend/audit/auth/risk
+Sidecar network tests run real local relay/daemon processes with mock or fake
+broker data; they do not qualify a deployed tunnel or authenticated IBKR. Performance tests bound local fake backend/audit/auth/risk
 operations; they exclude real broker latency and production traffic.
 
 Authenticated IBKR paper qualification, external OAuth/provider sessions,

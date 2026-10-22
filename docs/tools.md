@@ -211,12 +211,21 @@ and [sidecar-relay.md](sidecar-relay.md).
 ## Sidecar Relay
 
 ```bash
-ibkr-agent sidecar identity create --public-key <public-key> --display-name laptop --json
-ibkr-agent sidecar pairing create --remote-instance-id remote-1 --sidecar-id sidecar-example --user-id local-user --ttl-seconds 300 --json
-ibkr-agent sidecar session create --remote-instance-id remote-1 --sidecar-id sidecar-example --ttl-seconds 300 --json
-ibkr-agent sidecar relay accept --remote-instance-id remote-1 --sidecar-id sidecar-example --tool-name ibkr_accounts_list --scope ibkr:accounts:read --payload-json '{}' --json
+ibkr-agent sidecar serve --settings /private/relay-server.yaml
+ibkr-agent sidecar run --settings /private/sidecar-daemon.yaml
+ibkr-agent sidecar revoke --settings /private/relay-server.yaml
 ```
 
-The sidecar commands expose the relay primitives: identity, pairing, session
-creation, and sensitive-payload rejection for forwarded requests. They are not a
-long-running daemon and do not automate Client Portal Gateway login.
+`serve` runs the private loopback relay behind HTTPS termination; `run` keeps an
+outbound authenticated daemon connected to it. Both require explicit enabled
+standalone settings and separate environment role credentials. The gateway
+selects `broker.backend: sidecar_relay` and supplies
+`IBKR_RELAY_GATEWAY_TOKEN`. The protocol carries typed reads only; broker login
+stays manual and local. MCP OAuth remains an independent client boundary.
+
+`revoke --settings` durably revokes the configured binding in the relay's shared
+SQLite database, including for running sessions and after restart. The older
+identity/pairing/session/relay-accept commands remain state/protocol primitives;
+the legacy `pairing revoke` output does not revoke a running network binding.
+See [sidecar-relay.md](sidecar-relay.md) for settings examples, bounds and the
+local-network evidence versus target-host qualification.

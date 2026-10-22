@@ -14,7 +14,7 @@ layers independently before enabling broker writes.
 | Broker reads | Documented CPAPI request/response adapters and fake fixtures | Authenticated gateway reads using the exact deployed IBKR version |
 | Order writers | Local-candidate simulation, refusing writers and Client Portal adapters | Successful paper submit/status/modify/cancel and failure/restart scenarios |
 | Live gates | Explicit config, scopes, allowlist, approval, idempotency, limits and audit | Operator qualification, current broker state and emergency procedure |
-| Sidecar | Identity, pairing, heartbeat and relay request-safety primitives | Persistent authenticated network daemon, tunnel and reconnect flow |
+| Sidecar | Authenticated read-only relay/daemon, renewal/reconnect, durable revocation; local network and CLI process tests with mock CPAPI | Target-host TLS/proxy, deployment/restart/restore/load and authenticated IBKR qualification |
 | Providers | Local schemas/scenarios/snapshots and sample client configs | Actual OpenAI/Anthropic/Cursor/Continue sessions |
 | Operations | Audit HMAC verification/export, SQLite state, local metrics and runbooks | Target-host storage, export/restore, deployment/load and incident drills |
 
@@ -145,6 +145,31 @@ run session keepalive (`POST /tickle`) every 60 seconds and live reconciliation
 at `live_trading.reconciler_interval_seconds`. A keepalive failure requires
 operator attention; it cannot reauthenticate the IBKR session. Local transport tests are
 not proof of internet-facing load capacity or multi-instance coordination.
+
+## Sidecar Qualification
+
+The read-only network topology is implemented and locally exercised: remote
+gateway backend -> private relay -> outbound local daemon -> local Client
+Portal Gateway. Follow [sidecar-relay.md](sidecar-relay.md) for standalone
+settings, stable IDs, distinct environment role credentials, persistent SQLite
+revocation and resource bounds. The relay listener binds loopback behind an
+operator-managed HTTPS proxy. Relay clients require TLS except literal-loopback
+HTTP tests; the backend factory refuses TLS bypass.
+
+Local tests include real `sidecar serve` / `sidecar run` subprocesses, mock
+CPAPI reads, reconnect, relay restart on the same port, SIGTERM and missing
+manual login. They do not authenticate to IBKR or validate the deployed TLS
+proxy. Before target-host acceptance, verify HTTPS exposure and role separation,
+server/daemon service supervision, manual IBKR login and expiry, reconnect after
+network outages, durable revocation during a read, and paired database/audit-key
+backup and restore. Test the intended concurrent workload and inspect redacted
+audit evidence from the installed services.
+
+Keep the relay private. Its bearer credentials authenticate infrastructure
+roles; the existing remote MCP OAuth/scopes still authorize clients. The closed
+relay protocol carries 28 typed read operations and no paper/live order writes.
+Unsupported CPAPI contextual reads remain refused. R053 records local network
+delivery; R054–R057 remain separate provider, broker and deployment gates.
 
 ## Live Qualification
 

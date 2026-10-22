@@ -17,6 +17,8 @@ include = [
   "/README.md",
   "/config/local.example.yaml",
   "/config/remote.example.yaml",
+  "/config/relay-server.example.yaml",
+  "/config/sidecar-daemon.example.yaml",
   "/docs/**",
   "/examples/**",
   "/rust-toolchain.toml",

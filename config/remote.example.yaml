@@ -99,8 +99,8 @@ live_trading:
 
 sidecar:
   enabled: false
-  # Sidecar state/protocol primitives only: no persistent network daemon yet.
-  # These endpoints describe the planned remote topology:
+  # Legacy state/protocol configuration. Network serve/run use separate
+  # relay-server.example.yaml and sidecar-daemon.example.yaml --settings files.
   # remote_relay_url: https://relay.example.com
   # local_client_portal_base_url: https://localhost:5000
   heartbeat_interval_seconds: 15

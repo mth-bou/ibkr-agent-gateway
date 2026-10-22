@@ -68,17 +68,21 @@ Implemented surfaces include:
   limits, server-side rate counters, lifecycle reconciliation, and
   paper-to-live checklist checks;
 - ✅ pluggable paper/live writers with bundled Client Portal adapters and
-  IBKR reply-chain handling, plus simulated and refusing writers.
+  IBKR reply-chain handling, plus simulated and refusing writers;
+- ✅ an authenticated read-only network sidecar with outbound long polling,
+  renewal/reconnect and durable revocation, exercised locally with running
+  services and mock CPAPI.
 
 The high-level SDK `Gateway` exposes session status, keepalive, accounts and
 contract search; CLI/MCP have a wider surface. Some contextual tools are
 fake-only: the real CPAPI backend explicitly refuses unsupported operations.
-Sidecar code provides protocol/state primitives without a persistent network
-daemon. Provider snapshots are local contract tests, not authenticated sessions
+The sidecar network daemon is locally exercised; target-host and real broker
+qualification remain open. Provider snapshots are local contract tests, not authenticated sessions
 with the external clients. Real linked broker brackets remain unavailable.
 See [production readiness](docs/production-readiness.md) for exact boundaries.
 
-The current phase is [010 correctness and readiness](specs/010-correctness-readiness/tasks.md).
+The current phase is [011 sidecar network daemon](specs/011-sidecar-network-daemon/tasks.md),
+building on [010 correctness and readiness](specs/010-correctness-readiness/tasks.md).
 [Roadmap status](specs/000-project-roadmap/tasks.md) distinguishes completed
 local implementations from remaining broker, provider and deployment work.
 
@@ -189,11 +193,18 @@ configure Client Portal explicitly.
 | Executions list | `ibkr-agent executions list --account DU1234567 --json` |
 | MCP stdio | `ibkr-agent mcp serve --transport stdio --json` |
 | MCP HTTP | `ibkr-agent --config config/remote.example.yaml mcp serve --transport http --enable-remote-mcp --bind 127.0.0.1:8080` |
-| Sidecar relay accept | `ibkr-agent sidecar relay accept --remote-instance-id remote-1 --sidecar-id sidecar-example --tool-name ibkr_accounts_list --scope ibkr:accounts:read --payload-json '{}' --json` |
+| Private sidecar relay | `ibkr-agent sidecar serve --settings /private/relay-server.yaml` |
+| Local outbound daemon | `ibkr-agent sidecar run --settings /private/sidecar-daemon.yaml` |
+| Revoke sidecar binding | `ibkr-agent sidecar revoke --settings /private/relay-server.yaml` |
 | Live gate status | `ibkr-agent --config <live-config.yaml> kill-switch status --json` |
 | Emergency close | `ibkr-agent --config <live-config.yaml> kill-switch close --reason "operator incident" --json` |
 | Audit tail | `ibkr-agent audit tail --limit 20 --json` |
 | Audit verification | `ibkr-agent audit verify --json` |
+
+Configure the standalone relay/daemon settings, separate environment role tokens
+and HTTPS proxy before running the sidecar commands. See
+[the sidecar guide](docs/sidecar-relay.md) for shipped examples and the gateway
+`broker.backend: sidecar_relay` configuration. MCP OAuth stays independent.
 
 ## Developer Checks ✅
 
@@ -204,6 +215,7 @@ cargo fmt --check
 cargo clippy --workspace --all-targets --features unstable-internal-test-support -- -D warnings
 cargo test --workspace
 cargo test --workspace --features unstable-internal-test-support
+cargo llvm-cov --locked --workspace --features unstable-internal-test-support --lcov --output-path target/coverage/lcov.info --fail-under-lines 90
 cargo doc --workspace --no-deps
 mdbook build
 cargo audit --deny warnings

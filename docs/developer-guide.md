@@ -15,9 +15,9 @@ The high-level `Gateway` SDK supports session status, keepalive, account listing
 and contract search. CLI/MCP have a wider surface. Tool discovery declares an
 interface; fake fixture availability does not guarantee a real CPAPI adapter.
 See [production readiness](production-readiness.md) for supported broker reads
-and remaining qualification work. Sidecar commands expose state/protocol
-primitives, and provider tests are local snapshots; neither proves the target
-remote integration.
+and remaining qualification work. The network sidecar is locally tested with
+running relay/daemon processes and mock CPAPI; target-host and actual broker
+qualification remain open. Provider tests are local snapshots.
 
 ## Install and Run
 
@@ -79,6 +79,16 @@ an explicit YAML config, such as `config/local.example.yaml`, and supply the
 configured audit HMAC secret through the environment. Offline fixture timestamps
 are historical; do not disable live freshness guards to make a fake quote look
 current.
+
+Use `GatewayConfig::sidecar_relay(url)` to read through the authenticated remote
+relay, with `IBKR_RELAY_GATEWAY_TOKEN` in the gateway environment. In CLI YAML,
+select `broker.backend: sidecar_relay`, set `broker.base_url` to the relay URL and
+keep `allow_insecure_tls_for_localhost: false`. Relay clients verify TLS; HTTP
+is allowed only with a literal loopback IP for local tests. The local daemon
+uses separate standalone settings and a separate role token. Follow
+[sidecar-relay.md](sidecar-relay.md) for `sidecar serve`, `run`, durable `revoke`
+and the shipped configuration examples. This transport carries only typed reads;
+it does not provide a remote order writer or replace MCP OAuth.
 
 ## CLI Surface
 
@@ -208,10 +218,15 @@ cargo fmt --check
 cargo clippy --workspace --all-targets --features unstable-internal-test-support -- -D warnings
 cargo test --workspace
 cargo test --workspace --features unstable-internal-test-support
+cargo llvm-cov --locked --workspace --features unstable-internal-test-support --lcov --output-path target/coverage/lcov.info --fail-under-lines 90
 cargo doc --workspace --no-deps
 mdbook build
 cargo audit --deny warnings
 ```
+
+Global line coverage is enforced at 90% over workspace source, including the
+internal-feature runtime paths. See [testing.md](testing.md) for reports,
+toolchain requirements and the distinction between local and CI evidence.
 
 Run packaging checks before release work:
 

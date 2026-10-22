@@ -1,0 +1,20 @@
+# Standalone RelaySettings for `ibkr-agent sidecar serve --settings ...`.
+# This file is separate from the gateway's --config / legacy sidecar block.
+# Copy, review, provision environment credentials, then explicitly enable.
+enabled: false
+sidecar_id: laptop-1
+remote_instance_id: gateway-1
+database_url: sqlite://data/relay.sqlite3?mode=rwc
+# Existing parent directory required; retain this DB across restarts/revocation.
+audit_key_env: IBKR_RELAY_AUDIT_KEY
+sidecar_token_env: IBKR_RELAY_SIDECAR_TOKEN
+gateway_token_env: IBKR_RELAY_GATEWAY_TOKEN
+# Mandatory loopback listener. Expose through an operator-managed HTTPS proxy.
+bind_address: 127.0.0.1:8090
+heartbeat_timeout_seconds: 45
+session_ttl_seconds: 300
+# Range 1..128. The independent HTTP admission cap is 128 before body reads.
+max_pending_requests: 32
+# Environment values: 32..256 printable non-space ASCII characters.
+# Use distinct random sidecar/gateway tokens; provision them only to their role.
+# Do not put token values or the audit key in YAML, command arguments or Git.

@@ -1,7 +1,8 @@
 # Tasks: IBKR Agent Gateway Roadmap
 
 **Updated**: 2026-10-22
-**Latest local implementation**: [010 correctness and readiness](../010-correctness-readiness/tasks.md)
+**Latest local implementation**: [011 sidecar network daemon](../011-sidecar-network-daemon/tasks.md),
+building on [010 correctness and readiness](../010-correctness-readiness/tasks.md)
 
 A checked historical task means its repository implementation exists. It does
 not certify production readiness or a real broker/provider integration. Earlier
@@ -44,7 +45,7 @@ feature task lists retain their original paths and acceptance history; the
 - [X] R026 [004] Exercise denials in `tests/contract_remote_oauth_denials.rs`.
 - [X] R027 [004] Document OAuth metadata in `docs/remote-mcp-oauth.md`.
 - [X] R028 [005] Create `specs/005-sidecar-relay/spec.md`.
-- [X] R029 [005] Implement sidecar state/protocol primitives in `src/internal/sidecar/`; persistent daemon remains open below.
+- [X] R029 [005] Implement sidecar state/protocol primitives in `src/internal/sidecar/`; network daemon follows in spec 011 below.
 - [X] R030 [005] Exercise disconnect/heartbeat in `tests/integration_sidecar_heartbeat.rs`.
 - [X] R031 [005] Exercise secret isolation in `tests/replay_sidecar_secret_scan.rs`.
 - [X] R032 [005] Document primitives in `docs/sidecar-relay.md`.
@@ -72,9 +73,12 @@ feature task lists retain their original paths and acceptance history; the
 - [X] R051 [009] Exercise modify/bracket and contextual fake workflows under `tests/`.
 - [X] R052 [010] Create `specs/010-correctness-readiness/` to track current fixes and acceptance evidence.
 
+## Current Network Delivery
+
+- [X] R053 [005/011] Deliver and locally exercise the persistent authenticated read-only sidecar relay/daemon in `src/internal/sidecar/network/`, including renewal/reconnect, durable revocation, actual CLI processes with mock CPAPI, relay restart and SIGTERM. See [spec 011 evidence](../011-sidecar-network-daemon/validation.md); target-host/broker qualification remains below.
+
 ## Remaining Operational Work
 
-- [ ] R053 [005] Deliver and exercise a persistent authenticated sidecar network daemon beyond `src/internal/sidecar/` primitives, including reconnect and session renewal.
 - [ ] R054 [006] Record actual provider/client sessions against deployed OAuth MCP using `examples/mcp-clients/` and `docs/provider-compatibility.md`.
 - [ ] R055 [001/003/007] Exercise authenticated IBKR reads, paper submit/status/modify/cancel, restart recovery and failure cases described in `docs/production-readiness.md`.
 - [ ] R056 [008] Verify target-host deployment, external OAuth/JWKS, audit export/restore, kill-switch incident procedure and concurrency/load behavior in `docs/production-readiness.md`.
@@ -82,8 +86,10 @@ feature task lists retain their original paths and acceptance history; the
 
 ## Execution Rules
 
-Use [spec 010](../010-correctness-readiness/tasks.md) as the latest corrected
-baseline and its validation record before taking an open operational task. One conventional
+Use [spec 011](../011-sidecar-network-daemon/tasks.md) and its validation record
+as the latest local delivery, with [spec 010](../010-correctness-readiness/tasks.md)
+as the corrected baseline. Require >=90% global workspace line coverage without
+source exclusions. Before taking an open operational task, preserve one conventional
 commit per corrected problem, with an automated regression test that reproduced
 the failure. Do not enable broker writes, publish, deploy or mark the operational
 tasks complete based only on offline tests.

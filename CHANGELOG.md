@@ -7,8 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Authenticated read-only sidecar network relay and outbound daemon with pooled
+  reverse HTTP, heartbeat/session renewal, reconnect, bounded queues and
+  graceful shutdown. `sidecar serve|run|revoke --settings ...` use standalone
+  enabled settings, stable IDs, distinct environment role tokens and SQLite
+  revocation that persists across restart.
+- Gateway `broker.backend: sidecar_relay` and SDK
+  `GatewayConfig::sidecar_relay(url)`, using `IBKR_RELAY_GATEWAY_TOKEN`. The
+  transport carries 28 typed reads, requires TLS except literal-loopback HTTP
+  tests, and keeps broker login local and manual. It forwards no order writes.
+- Local network/process regressions cover mock CPAPI, MCP stdio, renewal,
+  reconnect, durable revocation, relay restart and SIGTERM. Global workspace
+  coverage is enforced at 90% without source exclusions.
+
 ### Fixed
 
+- Bind CLI live submission to both the requested account and approved preview;
+  refuse broker status for another account/order before reconciliation changes.
 - Reserve one-use approvals before broker calls; replay completed SDK receipts
   without repeating writes; preserve ambiguous pending outcomes for recovery.
 - Serialize live account execution, refresh durable limits after reservation,
@@ -51,9 +68,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
-- Reconcile the single-package architecture, historical phases 001–009 and
-  correctness phase 010; track broker, provider, sidecar and deployment
-  qualification separately from local implementation.
+- Reconcile the single-package architecture, historical phases 001–009,
+  correctness phase 010 and network sidecar phase 011; keep broker, provider and
+  target-host qualification separate from local implementation evidence.
+- Add standalone relay/daemon settings examples and the network operator guide;
+  the old gateway `sidecar:` block is not the new daemon configuration.
 - Update SDK scope, writer selection, policy/kill-switch migration, MCP result
   shape, testing and production guides; add automated current-document links.
 
