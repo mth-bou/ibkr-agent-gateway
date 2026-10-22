@@ -104,10 +104,11 @@ impl IbkrBackend for ClientPortalBackend {
     ) -> BackendResult<Vec<HistoricalBar>> {
         let value = self
             .client
-            .historical_bars(
+            .historical_bars_with_rth(
                 request.contract_id.as_str(),
                 &request.duration,
                 &request.bar_size,
+                request.outside_regular_trading_hours,
             )
             .await?;
         serde_json::from_value(value).map_err(map_json_mapping_error)

@@ -140,3 +140,207 @@ pub fn map_contract_candidate(
         is_unique_match: candidate.is_unique_match,
     })
 }
+
+/// Maps IBKR's numbered snapshot fields; broker time is never replaced by receive time.
+pub(crate) fn map_market_snapshot(
+    value: &serde_json::Value,
+    contract_id: &str,
+    currency: CurrencyCode,
+) -> Result<crate::internal::domain::MarketSnapshot, GatewayError> {
+    use crate::internal::domain::{MarketDataStatus, MarketSnapshot};
+    let rows = value.as_array().ok_or_else(invalid_wire_response)?;
+    let row = rows
+        .iter()
+        .find(|row| wire_id(&row["conid"]).as_deref() == Some(contract_id))
+        .ok_or_else(invalid_wire_response)?;
+    let timestamp = row["_updated"].as_i64().ok_or_else(|| {
+        GatewayError::new(
+            ErrorCode::MarketDataIncomplete,
+            "Broker market snapshot has no source timestamp",
+            true,
+            Some("Retry after the broker snapshot pre-flight completes".to_string()),
+        )
+    })?;
+    let source_timestamp = wire_timestamp(timestamp)?;
+    let received_at = OffsetDateTime::now_utc();
+    let age = (received_at - source_timestamp).whole_seconds();
+    // A materially future source time is not a fresh quote.
+    if age < -60 {
+        return Err(invalid_wire_response());
+    }
+    let data_status = match row["6509"].as_str().and_then(|s| s.chars().next()) {
+        Some('R') => MarketDataStatus::Live,
+        Some('D' | 'Y') => MarketDataStatus::Delayed,
+        Some('Z') => MarketDataStatus::Stale,
+        _ => {
+            return Err(GatewayError::new(
+                ErrorCode::MarketDataIncomplete,
+                "Broker market data availability is unknown or unavailable",
+                true,
+                Some("Check market data subscriptions and retry".to_string()),
+            ));
+        }
+    };
+    let money = |key: &str| -> Result<_, GatewayError> {
+        let Some(value) = row.get(key).filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        Ok(Some(crate::internal::domain::Money {
+            amount: wire_decimal(value)?,
+            currency: currency.clone(),
+        }))
+    };
+    let bid = money("84")?;
+    let ask = money("86")?;
+    // C/H prefixed last prices are historical/ halted, not an executable quote.
+    let (last, prefixed_last) = match row["31"].as_str() {
+        Some(text) if text.starts_with(['C', 'H']) => (None, true),
+        _ => (money("31")?, false),
+    };
+    if bid.is_none() && ask.is_none() && last.is_none() {
+        return Err(invalid_wire_response());
+    }
+    Ok(MarketSnapshot {
+        contract_id: ContractId::new(contract_id).ok_or_else(invalid_wire_response)?,
+        bid,
+        ask,
+        last,
+        currency,
+        source_timestamp,
+        received_at,
+        data_status,
+        staleness_seconds: u64::try_from(age.max(0)).map_err(|_| invalid_wire_response())?,
+        warnings: if prefixed_last {
+            vec![
+                "Broker last price is a previous close or halted price and was omitted".to_string(),
+            ]
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+/// Converts IBKR OHLCV bars, applying only the documented volume multiplier.
+pub(crate) fn map_historical_bars(
+    value: &serde_json::Value,
+    currency: CurrencyCode,
+) -> Result<Vec<crate::internal::domain::HistoricalBar>, GatewayError> {
+    use crate::internal::domain::{HistoricalBar, Money, Quantity};
+    let rows = value["data"].as_array().ok_or_else(invalid_wire_response)?;
+    let volume_factor = wire_decimal(
+        value
+            .get("volumeFactor")
+            .ok_or_else(invalid_wire_response)?,
+    )?;
+    if volume_factor <= rust_decimal::Decimal::ZERO {
+        return Err(invalid_wire_response());
+    }
+    rows.iter()
+        .map(|row| {
+            let money = |key: &str| -> Result<Money, GatewayError> {
+                Ok(Money {
+                    amount: wire_decimal(&row[key])?,
+                    currency: currency.clone(),
+                })
+            };
+            let volume = wire_decimal(&row["v"])?
+                .checked_mul(volume_factor)
+                .ok_or_else(invalid_wire_response)?;
+            Ok(HistoricalBar {
+                timestamp: wire_timestamp(row["t"].as_i64().ok_or_else(invalid_wire_response)?)?,
+                open: money("o")?,
+                high: money("h")?,
+                low: money("l")?,
+                close: money("c")?,
+                volume: Quantity::new(volume),
+                currency: currency.clone(),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn wire_id(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(value) if !value.is_empty() => Some(value.clone()),
+        serde_json::Value::Number(value) if value.is_u64() => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+pub(crate) fn wire_decimal(
+    value: &serde_json::Value,
+) -> Result<rust_decimal::Decimal, GatewayError> {
+    let text = match value {
+        serde_json::Value::String(value) => value.clone(),
+        serde_json::Value::Number(value) => value.to_string(),
+        _ => return Err(invalid_wire_response()),
+    };
+    text.parse().map_err(|_| invalid_wire_response())
+}
+
+pub(crate) fn wire_timestamp(milliseconds: i64) -> Result<OffsetDateTime, GatewayError> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(milliseconds) * 1_000_000)
+        .map_err(|_| invalid_wire_response())
+}
+
+pub(crate) fn invalid_wire_response() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::BrokerResponseInvalid,
+        "Client Portal Gateway response is incomplete or invalid",
+        true,
+        Some("Retry or inspect broker response safely".to_string()),
+    )
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn quote_requires_source_timestamp_and_known_availability()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let currency = CurrencyCode::new("USD").ok_or("currency")?;
+        let mut row = json!({"conid":265598,"31":"100","6509":"RpB"});
+        assert_eq!(
+            map_market_snapshot(&json!([row.clone()]), "265598", currency.clone())
+                .err()
+                .ok_or("missing timestamp accepted")?
+                .code,
+            ErrorCode::MarketDataIncomplete
+        );
+        row["_updated"] = json!(1712596911593i64);
+        row["6509"] = json!("NB");
+        assert_eq!(
+            map_market_snapshot(&json!([row.clone()]), "265598", currency.clone())
+                .err()
+                .ok_or("unknown availability accepted")?
+                .code,
+            ErrorCode::MarketDataIncomplete
+        );
+        row["6509"] = json!("DpB");
+        let snapshot = map_market_snapshot(&json!([row.clone()]), "265598", currency.clone())?;
+        assert_eq!(
+            snapshot.data_status,
+            crate::internal::domain::MarketDataStatus::Delayed
+        );
+        assert!(snapshot.staleness_seconds > 0);
+        row["_updated"] = json!((OffsetDateTime::now_utc().unix_timestamp() + 3600) * 1000);
+        assert!(map_market_snapshot(&json!([row]), "265598", currency).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn session_competition_or_disconnect_cannot_be_usable() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for (competing, connected) in [(true, true), (false, false)] {
+            let response: CpapiSessionResponse = serde_json::from_value(
+                json!({"authenticated":true,"competing":competing,"connected":connected,"message":"private broker text"}),
+            )?;
+            let mapped = map_session_response(response);
+            assert_eq!(mapped.status, BrokerSessionVisibility::ManualActionRequired);
+            assert!(!serde_json::to_string(&mapped)?.contains("private broker text"));
+        }
+        Ok(())
+    }
+}

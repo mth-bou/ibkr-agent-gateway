@@ -145,38 +145,130 @@ impl ClientPortalClient {
         &self,
         query: &str,
     ) -> Result<CpapiContractsResponse, GatewayError> {
-        self.get_json(&["iserver", "secdef", "search"], &[("symbol", query)])
-            .await
+        use super::mapper::{invalid_wire_response, wire_id};
+        let hits: Vec<serde_json::Value> = self
+            .get_json(&["iserver", "secdef", "search"], &[("symbol", query)])
+            .await?;
+        if hits.len() > 50 {
+            return Err(invalid_wire_response());
+        }
+        let mut candidates = Vec::new();
+        for hit in hits {
+            let stock = hit["secType"].as_str() == Some("STK")
+                || hit["sections"].as_array().is_some_and(|sections| {
+                    sections
+                        .iter()
+                        .any(|section| section["secType"].as_str() == Some("STK"))
+                });
+            if !stock {
+                continue;
+            }
+            let contract_id = wire_id(&hit["conid"]).ok_or_else(invalid_wire_response)?;
+            let details = self.contract_info(&contract_id).await?;
+            let currency = self.contract_currency_from(&details)?;
+            candidates.push(super::models::CpapiContractCandidate {
+                contract_id,
+                symbol: hit["symbol"]
+                    .as_str()
+                    .ok_or_else(invalid_wire_response)?
+                    .to_string(),
+                description: hit["companyName"].as_str().map(str::to_string),
+                // IBKR classifies both stocks and ETFs as STK here.
+                asset_class: "stock".to_string(),
+                exchange: details["exchange"].as_str().map(str::to_string),
+                currency: currency.as_str().to_string(),
+                is_unique_match: false,
+            });
+        }
+        if candidates.len() == 1 {
+            candidates[0].is_unique_match = true;
+        }
+        Ok(candidates)
     }
 
-    /// Calls the market snapshot endpoint family.
+    async fn contract_info(&self, contract_id: &str) -> Result<serde_json::Value, GatewayError> {
+        let value: serde_json::Value = self
+            .get_json(&["iserver", "contract", contract_id, "info"], &[])
+            .await?;
+        let id = value
+            .get("con_id")
+            .or_else(|| value.get("conid"))
+            .and_then(super::mapper::wire_id);
+        if id.as_deref() != Some(contract_id) {
+            return Err(invalid_broker_response());
+        }
+        Ok(value)
+    }
+
+    fn contract_currency_from(
+        &self,
+        value: &serde_json::Value,
+    ) -> Result<crate::internal::domain::CurrencyCode, GatewayError> {
+        value["currency"]
+            .as_str()
+            .and_then(crate::internal::domain::CurrencyCode::new)
+            .ok_or_else(invalid_broker_response)
+    }
+
+    async fn initialize_trading(&self) -> Result<serde_json::Value, GatewayError> {
+        self.get_json(&["iserver", "accounts"], &[]).await
+    }
+
+    /// Requests explicit numbered quote fields and preserves broker source time.
     pub async fn market_snapshot(
         &self,
         contract_id: &str,
     ) -> Result<CpapiMarketSnapshotResponse, GatewayError> {
-        self.get_json(
-            &["iserver", "marketdata", "snapshot"],
-            &[("conids", contract_id)],
-        )
-        .await
+        self.initialize_trading().await?;
+        let details = self.contract_info(contract_id).await?;
+        let currency = self.contract_currency_from(&details)?;
+        let value: serde_json::Value = self
+            .get_json(
+                &["iserver", "marketdata", "snapshot"],
+                &[("conids", contract_id), ("fields", "31,84,86,6509")],
+            )
+            .await?;
+        let snapshot = super::mapper::map_market_snapshot(&value, contract_id, currency)?;
+        serde_json::to_value(snapshot).map_err(map_json_error)
     }
 
-    /// Calls the historical bars endpoint family.
+    /// Requests historical bars during regular trading hours.
     pub async fn historical_bars(
         &self,
         contract_id: &str,
         duration: &str,
         bar_size: &str,
     ) -> Result<CpapiHistoricalBarsResponse, GatewayError> {
-        self.get_json(
-            &["iserver", "marketdata", "history"],
-            &[
-                ("conid", contract_id),
-                ("period", duration),
-                ("bar", bar_size),
-            ],
-        )
-        .await
+        self.historical_bars_with_rth(contract_id, duration, bar_size, false)
+            .await
+    }
+
+    /// Requests historical bars while honoring the outside regular-hours option.
+    pub async fn historical_bars_with_rth(
+        &self,
+        contract_id: &str,
+        duration: &str,
+        bar_size: &str,
+        outside_rth: bool,
+    ) -> Result<CpapiHistoricalBarsResponse, GatewayError> {
+        self.initialize_trading().await?;
+        let details = self.contract_info(contract_id).await?;
+        let currency = self.contract_currency_from(&details)?;
+        let duration = normalize_history_size(duration)?;
+        let bar_size = normalize_history_size(bar_size)?;
+        let value: serde_json::Value = self
+            .get_json(
+                &["iserver", "marketdata", "history"],
+                &[
+                    ("conid", contract_id),
+                    ("period", &duration),
+                    ("bar", &bar_size),
+                    ("outsideRth", if outside_rth { "true" } else { "false" }),
+                ],
+            )
+            .await?;
+        let bars = super::mapper::map_historical_bars(&value, currency)?;
+        serde_json::to_value(bars).map_err(map_json_error)
     }
 
     /// Calls the orders endpoint family.
@@ -438,6 +530,22 @@ impl ClientPortalClient {
     }
 }
 
+fn normalize_history_size(value: &str) -> Result<String, GatewayError> {
+    let compact: String = value
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let compact = compact.replace("mins", "min");
+    if compact.is_empty()
+        || !compact.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        || !compact.chars().all(|ch| ch.is_ascii_alphanumeric())
+    {
+        return Err(invalid_endpoint());
+    }
+    Ok(compact)
+}
+
 fn validate_path_segment(value: &str) -> Result<&str, GatewayError> {
     if value.is_empty()
         || value.trim() != value
@@ -694,6 +802,59 @@ mod tests {
             101
         );
         assert_eq!(portfolio["summary"]["netliquidation"]["amount"], 123);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn official_contract_snapshot_and_history_are_normalized()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, cpapi) = mock_client().await?;
+        Mock::given(method("GET"))
+            .and(path("/v1/api/iserver/accounts"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"accounts":["DU123"],"selectedAccount":"DU123"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET")).and(path("/v1/api/iserver/secdef/search")).and(query_param("symbol","AAPL"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"conid":"265598","symbol":"AAPL","companyName":"APPLE INC","sections":[{"secType":"STK","exchange":"NASDAQ"},{"secType":"OPT"}]}])))
+            .expect(1).mount(&server).await;
+        Mock::given(method("GET")).and(path("/v1/api/iserver/contract/265598/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"con_id":265598,"symbol":"AAPL","instrument_type":"STK","currency":"USD","exchange":"SMART"})))
+            .mount(&server).await;
+        Mock::given(method("GET")).and(path("/v1/api/iserver/marketdata/snapshot"))
+            .and(query_param("conids","265598")).and(query_param("fields","31,84,86,6509"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"conid":265598,"84":"168.41","86":"168.42","31":"168.42","6509":"RpB","_updated":1712596911593i64}])))
+            .expect(1).mount(&server).await;
+        Mock::given(method("GET")).and(path("/v1/api/iserver/marketdata/history"))
+            .and(query_param("period","1d")).and(query_param("bar","5min")).and(query_param("outsideRth","true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"volumeFactor":100,"data":[{"t":1712596800000i64,"o":168.4,"h":169,"l":168,"c":168.42,"v":12.5}]})))
+            .expect(1).mount(&server).await;
+        let contracts = cpapi.contracts_search("AAPL").await?;
+        assert_eq!(contracts[0].currency, "USD");
+        assert_eq!(contracts[0].asset_class, "stock");
+        assert!(contracts[0].is_unique_match);
+        let snapshot: crate::internal::domain::MarketSnapshot =
+            serde_json::from_value(cpapi.market_snapshot("265598").await?)?;
+        assert_eq!(
+            snapshot.source_timestamp.unix_timestamp_nanos() / 1_000_000,
+            1712596911593
+        );
+        assert_eq!(snapshot.last.ok_or("last")?.amount.to_string(), "168.42");
+        assert_eq!(
+            snapshot.data_status,
+            crate::internal::domain::MarketDataStatus::Live
+        );
+        let bars: Vec<crate::internal::domain::HistoricalBar> = serde_json::from_value(
+            cpapi
+                .historical_bars_with_rth("265598", "1 D", "5 mins", true)
+                .await?,
+        )?;
+        assert_eq!(bars[0].volume.value.to_string(), "1250.0");
+        assert_eq!(bars[0].timestamp.unix_timestamp(), 1712596800);
         Ok(())
     }
 }
