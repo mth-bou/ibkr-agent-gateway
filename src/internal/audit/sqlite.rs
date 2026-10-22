@@ -1771,3 +1771,22 @@ fn approval_reservation_error() -> GatewayError {
         Some("Use a fresh approval or reconcile its existing workflow".to_string()),
     )
 }
+
+#[cfg(test)]
+mod serialization_failure_tests {
+    use super::serialize_audit_payload;
+    use crate::internal::domain::ErrorCode;
+    struct BrokenSerializer;
+    impl serde::Serialize for BrokenSerializer {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("intentional serialization fault"))
+        }
+    }
+    #[test]
+    fn failed_serialization_returns_an_audit_error_without_a_partial_payload() {
+        let result = serialize_audit_payload(&BrokenSerializer, "test failed receipt");
+        assert!(
+            matches!(result, Err(error) if error.code == ErrorCode::AuditWriteFailed && error.retryable)
+        );
+    }
+}
