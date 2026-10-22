@@ -9,8 +9,7 @@ use crate::internal::audit::{
 use crate::internal::backend::IbkrBackend;
 use crate::internal::config::LiveTradingConfig;
 use crate::internal::domain::{
-    AssetClass, BrokerOrderId, CurrencyCode, ErrorCode, GatewayError, LocalUserId, MarketSnapshot,
-    Money, Quantity, ValidatedOrder,
+    BrokerOrderId, ErrorCode, GatewayError, LocalUserId, MarketSnapshot, ValidatedOrder,
 };
 use crate::internal::orders::{
     IdempotencyKey, IdempotencyStore, KillSwitch, LiveCancelRequest, LiveOrderWriter,
@@ -18,10 +17,10 @@ use crate::internal::orders::{
     handle_pending_order_error, stable_request_hash, submit_live_order,
 };
 use crate::internal::risk::{
-    LiveFrequencyLimit, LiveLimitContext, LiveLimitPolicy, LiveSessionLimit, StaticPolicyRegistry,
-    apply_live_rate_counters, live_limit_context_for_order,
+    LiveLimitContext, LiveLimitPolicy, StaticPolicyRegistry, apply_live_rate_counters,
+    live_limit_context_for_order,
 };
-use rust_decimal::Decimal;
+
 use serde::Serialize;
 
 const LIVE_SUBMIT_HUMAN_OUTPUT: &str = "live order candidate recorded";
@@ -68,7 +67,7 @@ pub async fn submit(
         .market_snapshot(&preview_record.validated_order.contract_id)
         .await?;
     let live_config = live_config_for_invocation(runtime.live_config, gates.enable_live);
-    let live_policy = live_limit_policy(&live_config)?;
+    let live_policy = configured_live_limit_policy(&live_config, runtime.live_policy)?;
     let mut live_limit_context =
         live_limit_context(&preview_record.validated_order, market_snapshot)?;
     apply_live_rate_counters(
@@ -233,6 +232,8 @@ pub struct LiveOrderCommandRuntime<'a> {
     pub writer: &'a dyn LiveOrderWriter,
     /// Validated live trading configuration.
     pub live_config: &'a LiveTradingConfig,
+    /// Operator-owned live limits selected from validated runtime config.
+    pub live_policy: Option<&'a LiveLimitPolicy>,
 }
 
 fn live_config_for_invocation(
@@ -268,46 +269,58 @@ pub(crate) fn migration_checklist(acknowledged: bool) -> PaperToLiveMigrationChe
     }
 }
 
-pub(crate) fn live_limit_policy(
+pub(crate) fn configured_live_limit_policy(
     config: &LiveTradingConfig,
+    policy: Option<&LiveLimitPolicy>,
 ) -> Result<LiveLimitPolicy, GatewayError> {
-    let Some(currency) = CurrencyCode::new("USD") else {
+    let policy = policy
+        .filter(|policy| {
+            policy.enabled && Some(policy.policy_id.as_str()) == config.risk_policy_id.as_deref()
+        })
+        .ok_or_else(|| {
+            GatewayError::new(
+                ErrorCode::ConfigInvalid,
+                "A matching enabled live_trading.limit_policy is required",
+                false,
+                Some(
+                    "Configure explicit symbol, quantity, notional, frequency and session limits"
+                        .to_string(),
+                ),
+            )
+        })?;
+    if policy.allowed_symbols.is_empty()
+        || policy.allowed_asset_classes.is_empty()
+        || policy
+            .max_quantity
+            .as_ref()
+            .is_none_or(|limit| limit.value <= rust_decimal::Decimal::ZERO)
+        || policy
+            .max_notional
+            .as_ref()
+            .is_some_and(|limit| limit.amount <= rust_decimal::Decimal::ZERO)
+        || policy
+            .frequency_limit
+            .is_none_or(|limit| limit.max_orders == 0 || limit.window_seconds == 0)
+        || policy.session_limit.as_ref().is_none_or(|limit| {
+            limit.max_orders_per_session == 0
+                || limit
+                    .max_session_notional
+                    .as_ref()
+                    .is_some_and(|money| money.amount <= rust_decimal::Decimal::ZERO)
+        })
+        || policy
+            .max_quote_age_seconds
+            .is_none_or(|seconds| seconds == 0)
+        || policy.max_price_deviation_bps.is_none()
+    {
         return Err(GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Static currency is invalid",
+            ErrorCode::ConfigInvalid,
+            "Live policy requires positive bounded quantity, frequency, session and quote guards",
             false,
             None,
         ));
-    };
-    let policy_id = config
-        .risk_policy_id
-        .as_deref()
-        .unwrap_or("cli-live-policy-unconfigured");
-
-    Ok(LiveLimitPolicy {
-        policy_id: policy_id.to_string(),
-        enabled: true,
-        max_notional: Some(Money {
-            amount: Decimal::new(1_000, 0),
-            currency: currency.clone(),
-        }),
-        max_quantity: Some(Quantity::new(Decimal::new(10, 0))),
-        allowed_symbols: vec!["AAPL".to_string()],
-        allowed_asset_classes: vec![AssetClass::Stock],
-        frequency_limit: Some(LiveFrequencyLimit {
-            max_orders: 5,
-            window_seconds: 300,
-        }),
-        session_limit: Some(LiveSessionLimit {
-            max_orders_per_session: 20,
-            max_session_notional: Some(Money {
-                amount: Decimal::new(5_000, 0),
-                currency,
-            }),
-        }),
-        max_price_deviation_bps: Some(500),
-        max_quote_age_seconds: Some(30),
-    })
+    }
+    Ok(policy.clone())
 }
 
 pub(crate) fn live_limit_context(
@@ -320,8 +333,8 @@ pub(crate) fn live_limit_context(
 #[cfg(test)]
 mod tests {
     use super::{
-        LIVE_CANCEL_HUMAN_OUTPUT, LIVE_SUBMIT_HUMAN_OUTPUT, live_config_for_invocation,
-        live_limit_policy,
+        LIVE_CANCEL_HUMAN_OUTPUT, LIVE_SUBMIT_HUMAN_OUTPUT, configured_live_limit_policy,
+        live_config_for_invocation,
     };
     use crate::internal::config::LiveTradingConfig;
     use crate::internal::domain::AccountId;
@@ -365,9 +378,7 @@ mod tests {
             reconciler_interval_seconds: 5,
         };
 
-        let policy = live_limit_policy(&config)?;
-
-        assert_eq!(policy.policy_id, "configured-policy");
+        assert!(configured_live_limit_policy(&config, None).is_err());
         Ok(())
     }
 }
@@ -411,4 +422,80 @@ fn output_payload_error() -> GatewayError {
         true,
         Some("Retry the live workflow".to_string()),
     )
+}
+
+#[cfg(test)]
+mod configured_policy_tests {
+    use crate::internal::{
+        domain::{CurrencyCode, Money, Quantity},
+        risk::{LiveFrequencyLimit, LiveLimitPolicy, LiveSessionLimit},
+    };
+    use rust_decimal::Decimal;
+
+    fn sample_policy() -> LiveLimitPolicy {
+        LiveLimitPolicy {
+            policy_id: "operator-policy".to_string(),
+            enabled: true,
+            max_notional: Some(Money {
+                amount: Decimal::new(500, 0),
+                currency: CurrencyCode::new("EUR").unwrap_or_else(|| unreachable!()),
+            }),
+            max_quantity: Some(Quantity::new(Decimal::new(3, 0))),
+            allowed_symbols: vec!["MSFT".to_string()],
+            allowed_asset_classes: vec![crate::internal::domain::AssetClass::Stock],
+            frequency_limit: Some(LiveFrequencyLimit {
+                max_orders: 2,
+                window_seconds: 60,
+            }),
+            session_limit: Some(LiveSessionLimit {
+                max_orders_per_session: 3,
+                max_session_notional: None,
+            }),
+            max_price_deviation_bps: Some(100),
+            max_quote_age_seconds: Some(5),
+        }
+    }
+
+    #[test]
+    fn explicit_live_limits_are_preserved_and_must_match_the_policy_id()
+    -> Result<(), crate::internal::domain::GatewayError> {
+        let config = crate::internal::config::LiveTradingConfig {
+            risk_policy_id: Some("operator-policy".to_string()),
+            ..Default::default()
+        };
+        let policy = sample_policy();
+        assert_eq!(
+            super::configured_live_limit_policy(&config, Some(&policy))?,
+            policy
+        );
+        let other = crate::internal::config::LiveTradingConfig {
+            risk_policy_id: Some("different".to_string()),
+            ..config
+        };
+        assert!(super::configured_live_limit_policy(&other, Some(&policy)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn zero_or_missing_live_bounds_are_configuration_errors() {
+        let config = crate::internal::config::LiveTradingConfig {
+            risk_policy_id: Some("operator-policy".to_string()),
+            ..Default::default()
+        };
+        let mut policy = sample_policy();
+        policy.max_quantity = None;
+        assert!(super::configured_live_limit_policy(&config, Some(&policy)).is_err());
+        let mut policy = sample_policy();
+        policy.max_quote_age_seconds = Some(0);
+        assert!(super::configured_live_limit_policy(&config, Some(&policy)).is_err());
+    }
+
+    #[test]
+    fn an_unknown_policy_id_never_synthesizes_a_trading_policy() {
+        let config = crate::internal::config::LiveTradingConfig {
+            risk_policy_id: Some("not-registered".to_string()),
+            ..Default::default()
+        };
+        assert!(super::configured_live_limit_policy(&config, None).is_err());
+    }
 }

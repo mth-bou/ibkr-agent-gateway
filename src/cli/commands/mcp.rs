@@ -53,6 +53,8 @@ pub struct McpServeOptions<'a> {
     pub live_reconciler_interval_seconds: u64,
     /// Whether the server-owned live kill switch starts open.
     pub open_live_kill_switch: bool,
+    /// Explicit live policy loaded from operator configuration.
+    pub live_limit_policy: Option<&'a crate::internal::risk::LiveLimitPolicy>,
 }
 
 /// Runs `ibkr-agent mcp serve`.
@@ -75,8 +77,7 @@ pub async fn serve(
                     scopes,
                     live_config,
                     live_writer,
-                    options.live_reconciler_interval_seconds,
-                    options.open_live_kill_switch,
+                    &options,
                 )
                 .await;
             }
@@ -109,6 +110,7 @@ pub async fn serve(
                     live_config,
                     live_writer,
                     options.open_live_kill_switch,
+                    options.live_limit_policy,
                     &config,
                 )
                 .await;
@@ -136,6 +138,7 @@ async fn serve_http(
     live_config: &LiveTradingConfig,
     live_writer: &dyn LiveOrderWriter,
     open_live_kill_switch: bool,
+    live_limit_policy: Option<&crate::internal::risk::LiveLimitPolicy>,
     config: &RemoteMcpConfig,
 ) -> Result<(), GatewayError> {
     crate::internal::config::validate_remote_mcp_config(config, config.enabled)?;
@@ -167,6 +170,7 @@ async fn serve_http(
         live_config,
         live_writer,
         open_live_kill_switch,
+        live_limit_policy,
         config,
         jwks_url,
         jwks_client,
@@ -197,6 +201,7 @@ struct HttpServeRuntime<'a> {
     live_config: &'a LiveTradingConfig,
     live_writer: &'a dyn LiveOrderWriter,
     open_live_kill_switch: bool,
+    live_limit_policy: Option<&'a crate::internal::risk::LiveLimitPolicy>,
     config: &'a RemoteMcpConfig,
     jwks_url: url::Url,
     jwks_client: crate::internal::oauth::JwksHttpClient,
@@ -297,6 +302,7 @@ async fn handle_http_request(
         live_config: runtime.live_config,
         live_writer: runtime.live_writer,
         open_live_kill_switch: runtime.open_live_kill_switch,
+        live_limit_policy: runtime.live_limit_policy,
     };
     match handle_stdio_request(&tool_runtime, &body).await {
         Some(response) => http_json_response(200, response),
@@ -642,8 +648,7 @@ async fn serve_stdio(
     scopes: &ScopeSet,
     live_config: &LiveTradingConfig,
     live_writer: &dyn LiveOrderWriter,
-    live_reconciler_interval_seconds: u64,
-    open_live_kill_switch: bool,
+    options: &McpServeOptions<'_>,
 ) -> Result<(), GatewayError> {
     let stdin = tokio::io::stdin();
     let mut lines = tokio::io::BufReader::new(stdin).lines();
@@ -657,10 +662,12 @@ async fn serve_stdio(
         session_id: SessionId::new(),
         live_config,
         live_writer,
-        open_live_kill_switch,
+        open_live_kill_switch: options.open_live_kill_switch,
+        live_limit_policy: options.live_limit_policy,
     };
-    let mut reconciliation_interval =
-        tokio::time::interval(Duration::from_secs(live_reconciler_interval_seconds.max(1)));
+    let mut reconciliation_interval = tokio::time::interval(Duration::from_secs(
+        options.live_reconciler_interval_seconds.max(1),
+    ));
     reconciliation_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     reconciliation_interval.reset();
 
@@ -719,6 +726,7 @@ struct StdioToolRuntime<'a> {
     live_config: &'a LiveTradingConfig,
     live_writer: &'a dyn LiveOrderWriter,
     open_live_kill_switch: bool,
+    live_limit_policy: Option<&'a crate::internal::risk::LiveLimitPolicy>,
 }
 
 async fn handle_stdio_request(runtime: &StdioToolRuntime<'_>, request: &Value) -> Option<Value> {
@@ -1024,7 +1032,10 @@ async fn execute_tool(
         }
         "ibkr_limits_status" => {
             let account = parse_account_id(arg_string(args, "account_id")?)?;
-            let policy = crate::cli::commands::orders_live::live_limit_policy(runtime.live_config)?;
+            let policy = crate::cli::commands::orders_live::configured_live_limit_policy(
+                runtime.live_config,
+                runtime.live_limit_policy,
+            )?;
             let counts = runtime
                 .audit_writer
                 .live_rate_counts_with_session_currency(
@@ -1160,8 +1171,10 @@ async fn execute_tool(
         | "ibkr_live_order_modify"
         | "ibkr_live_bracket_order_submit" => {
             if name == "ibkr_live_bracket_order_submit" {
-                let live_policy =
-                    crate::cli::commands::orders_live::live_limit_policy(runtime.live_config)?;
+                let live_policy = crate::cli::commands::orders_live::configured_live_limit_policy(
+                    runtime.live_config,
+                    runtime.live_limit_policy,
+                )?;
                 let live_group_writer =
                     crate::internal::orders::SequentialLiveOrderGroupWriter::new(
                         runtime.live_writer,
@@ -1187,8 +1200,10 @@ async fn execute_tool(
                 )
                 .await;
             }
-            let live_policy =
-                crate::cli::commands::orders_live::live_limit_policy(runtime.live_config)?;
+            let live_policy = crate::cli::commands::orders_live::configured_live_limit_policy(
+                runtime.live_config,
+                runtime.live_limit_policy,
+            )?;
             let policy_registry = crate::internal::risk::StaticPolicyRegistry::single(live_policy);
             let context = crate::internal::mcp::live_orders::McpLiveOrderContext {
                 backend: runtime.backend,
@@ -1498,6 +1513,7 @@ mod tests {
             live_config: &live_config,
             live_writer: &live_writer,
             open_live_kill_switch: false,
+            live_limit_policy: None,
         };
         handle_stdio_request(&runtime, request).await
     }
@@ -1640,6 +1656,7 @@ mod tests {
             live_config: &live_config,
             live_writer: &live_writer,
             open_live_kill_switch: false,
+            live_limit_policy: None,
             config: &config,
             jwks_url,
             jwks_client: crate::internal::oauth::JwksHttpClient::default(),
@@ -2138,6 +2155,7 @@ mod tests {
             live_config: &live_config,
             live_writer: &live_writer,
             open_live_kill_switch: false,
+            live_limit_policy: None,
             config: &config,
             jwks_url,
             jwks_client: crate::internal::oauth::JwksHttpClient::default(),
@@ -2208,6 +2226,7 @@ mod tests {
             live_config: &live_config,
             live_writer: &live_writer,
             open_live_kill_switch: false,
+            live_limit_policy: None,
             config: &config,
             jwks_url,
             jwks_client: crate::internal::oauth::JwksHttpClient::default(),

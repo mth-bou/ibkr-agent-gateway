@@ -14,6 +14,7 @@ use crate::internal::orders::{
     LiveOrderWriter, LocalCandidateLiveWriter, RefusingLiveWriter,
     recover_pending_order_idempotency,
 };
+use crate::internal::risk::LiveLimitPolicy;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,6 +38,8 @@ pub struct CliRuntime {
     pub live_reconciler_interval_seconds: u64,
     /// Validated live trading configuration.
     pub live_trading_config: LiveTradingConfig,
+    /// Explicit operator-owned limits; no policy is synthesized from its id.
+    pub live_limit_policy: Option<LiveLimitPolicy>,
     /// Remote MCP configuration loaded from the CLI config file.
     pub remote_mcp_config: RemoteMcpConfig,
     /// Sidecar relay configuration loaded from the CLI config file.
@@ -76,6 +79,7 @@ impl CliRuntime {
             scopes: config.scopes,
             live_reconciler_interval_seconds: config.live_reconciler_interval_seconds,
             live_trading_config: config.live_trading_config,
+            live_limit_policy: config.live_limit_policy,
             remote_mcp_config: config.remote_mcp_config,
             sidecar_config: config.sidecar_config,
             backend_kind: config.backend,
@@ -127,6 +131,7 @@ struct CliRuntimeConfig {
     scopes: ScopeSet,
     live_reconciler_interval_seconds: u64,
     live_trading_config: LiveTradingConfig,
+    live_limit_policy: Option<LiveLimitPolicy>,
     remote_mcp_config: RemoteMcpConfig,
     sidecar_config: SidecarConfig,
 }
@@ -144,6 +149,7 @@ impl CliRuntimeConfig {
             scopes: ScopeSet::local_with_live(LOCAL_SCOPES.iter().copied())?,
             live_reconciler_interval_seconds: default_live_reconciler_interval_seconds(),
             live_trading_config: LiveTradingConfig::default(),
+            live_limit_policy: None,
             remote_mcp_config: RemoteMcpConfig::default(),
             sidecar_config: SidecarConfig::default(),
         })
@@ -193,7 +199,14 @@ impl CliRuntimeConfig {
         let safety_live_enabled = file_config.safety.live_trading_enabled;
         let remote_mcp_safety_enabled = file_config.safety.remote_mcp_enabled;
         let sidecar_safety_enabled = file_config.safety.sidecar_enabled;
+        let live_limit_policy = file_config.live_trading.limit_policy.clone();
         let live_trading_config = file_config.live_trading.into_live_config()?;
+        if live_trading_config.enabled {
+            crate::cli::commands::orders_live::configured_live_limit_policy(
+                &live_trading_config,
+                live_limit_policy.as_ref(),
+            )?;
+        }
         validate_live_trading_config(&live_trading_config, safety_live_enabled)?;
         let audit_retention = file_config.audit.audit_retention_config();
         validate_audit_retention_config(
@@ -225,6 +238,7 @@ impl CliRuntimeConfig {
             scopes,
             live_reconciler_interval_seconds,
             live_trading_config,
+            live_limit_policy,
             remote_mcp_config,
             sidecar_config,
         })
@@ -329,6 +343,8 @@ struct SafetyConfigFile {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LiveTradingConfigFile {
+    #[serde(default)]
+    limit_policy: Option<LiveLimitPolicy>,
     #[serde(default)]
     enabled: bool,
     #[serde(default)]
@@ -624,6 +640,7 @@ mod tests {
     #[test]
     fn live_config_file_preserves_operator_allowlist() -> Result<(), Box<dyn std::error::Error>> {
         let config = LiveTradingConfigFile {
+            limit_policy: None,
             enabled: true,
             allowed_accounts: vec!["U1111111".to_string()],
             risk_policy_id: Some("configured-policy".to_string()),

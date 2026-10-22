@@ -800,6 +800,7 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
                     backend: runtime.backend.as_ref(),
                     writer: writer.as_ref(),
                     live_config: &runtime.live_trading_config,
+                    live_policy: runtime.live_limit_policy.as_ref(),
                 },
                 account,
                 approval_id,
@@ -834,6 +835,7 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
                     backend: runtime.backend.as_ref(),
                     writer: writer.as_ref(),
                     live_config: &runtime.live_trading_config,
+                    live_policy: runtime.live_limit_policy.as_ref(),
                 },
                 account,
                 broker_order_id,
@@ -913,6 +915,7 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
                     json: cli.json,
                     live_reconciler_interval_seconds: runtime.live_reconciler_interval_seconds,
                     open_live_kill_switch: *open_live_kill_switch,
+                    live_limit_policy: runtime.live_limit_policy.as_ref(),
                 },
             )
             .await
