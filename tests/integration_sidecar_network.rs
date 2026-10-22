@@ -540,6 +540,22 @@ async fn real_sidecar_cli_processes_bridge_cpapi_and_exit_cleanly_on_sigterm() -
         backend.list_accounts().await?[0].account_id.as_str(),
         "DU1234567"
     );
+    terminate(&mut relay).await?;
+    relay = Guard(
+        base()
+            .args([
+                "sidecar",
+                "serve",
+                "--settings",
+                config.to_str().unwrap_or_default(),
+            ])
+            .spawn()?,
+    );
+    ready(&backend).await?;
+    assert_eq!(
+        backend.list_accounts().await?[0].account_id.as_str(),
+        "DU1234567"
+    );
     terminate(&mut daemon).await?;
     assert!(backend.list_accounts().await.is_err());
     terminate(&mut relay).await?;
@@ -559,3 +575,4 @@ async fn real_sidecar_cli_processes_bridge_cpapi_and_exit_cleanly_on_sigterm() -
 fn settings_as_json(s: &RelaySettings) -> Value {
     json!({"enabled":s.enabled,"sidecar_id":s.sidecar_id,"remote_instance_id":s.remote_instance_id,"database_url":s.database_url,"audit_key_env":s.audit_key_env,"sidecar_token_env":s.sidecar_token_env,"gateway_token_env":s.gateway_token_env,"bind_address":s.bind_address.to_string(),"heartbeat_timeout_seconds":s.heartbeat_timeout_seconds,"session_ttl_seconds":s.session_ttl_seconds,"max_pending_requests":s.max_pending_requests})
 }
+

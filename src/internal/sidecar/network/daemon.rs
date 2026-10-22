@@ -66,13 +66,14 @@ pub async fn run(
                     result=&mut polling,if reads.len()<settings.max_concurrent_reads=>{
                         match result {
                             Ok(Some(job))=>{
+                                attempts=0;
                                 let backend=backend.clone();let client=client.clone();let session_id=proof.session_id.clone();
                                 reads.spawn(async move {
                                     let outcome=tokio::time::timeout(Duration::from_secs(8),job.request.execute(backend.as_ref())).await.unwrap_or_else(|_|Err(super::unavailable()));
                                     client.post::<_,()>("v1/result",&JobReply{session_id,request_id:job.request_id,outcome}).await
                                 });
                             },
-                            Ok(None)=>{},
+                            Ok(None)=>{attempts=0;},
                             Err(error)=>{if matches!(error.code,ErrorCode::AuthTokenInvalid|ErrorCode::SidecarPairingRequired){fatal=Some(error);}break 'session;}
                         }
                         break;

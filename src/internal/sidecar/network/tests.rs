@@ -237,3 +237,50 @@ async fn http_admission_precedes_decoding_and_authentication_denials_are_bounded
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn backpressure_and_cancelled_callers_cannot_grow_the_queue()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = hub().await?;
+    let proof = h.hello(hello()).await?;
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let caller = h.clone();
+        tasks.push(tokio::spawn(async move {
+            caller.dispatch(ReadRequest::ListAccounts {}).await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if h.state.lock().await.pending.len() == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(
+        h.dispatch(ReadRequest::ListAccounts {}).await.is_err(),
+        "capacity was not enforced"
+    );
+    for task in tasks {
+        task.abort();
+        let _ = task.await;
+    }
+    let caller = h.clone();
+    let task = tokio::spawn(async move { caller.dispatch(ReadRequest::ListAccounts {}).await });
+    let job = h
+        .poll(proof.clone())
+        .await?
+        .ok_or("cancelled jobs were not removed")?;
+    assert!(h.state.lock().await.pending.len() <= 2);
+    h.reply(JobReply {
+        session_id: proof.session_id,
+        request_id: job.request_id,
+        outcome: Ok(json!([])),
+    })
+    .await?;
+    assert!(task.await?.is_ok());
+    assert!(h.state.lock().await.pending.is_empty());
+    Ok(())
+}

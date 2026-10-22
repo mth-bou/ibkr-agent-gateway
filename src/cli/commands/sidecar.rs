@@ -117,40 +117,6 @@ fn parse_sidecar_id(sidecar_id: &str) -> Result<SidecarId, GatewayError> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{identity_create, relay_accept};
-    use crate::internal::domain::ErrorCode;
-
-    #[test]
-    fn sidecar_identity_requires_explicit_public_key() -> Result<(), Box<dyn std::error::Error>> {
-        let result = identity_create(None, "", true);
-        let Err(error) = result else {
-            return Err("missing sidecar public key must fail".into());
-        };
-        assert_eq!(error.code, ErrorCode::ConfigInvalid);
-        Ok(())
-    }
-
-    #[test]
-    fn sidecar_relay_accept_rejects_sensitive_payload() -> Result<(), Box<dyn std::error::Error>> {
-        let result = relay_accept(
-            "remote-1",
-            "sidecar-1",
-            60,
-            "ibkr_accounts_list",
-            "ibkr:accounts:read",
-            r#"{"authorization":"Bearer secret"}"#,
-            true,
-        );
-        let Err(error) = result else {
-            return Err("sensitive sidecar payload must fail".into());
-        };
-        assert_eq!(error.code, ErrorCode::OutputUnsafe);
-        Ok(())
-    }
-}
-
 /// Runs standalone network roles without inheriting a local MCP user's scopes.
 pub async fn network_command(
     command: &crate::cli::SidecarCommand,
@@ -212,4 +178,38 @@ async fn shutdown_signal() {
         return;
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{identity_create, relay_accept};
+    use crate::internal::domain::ErrorCode;
+
+    #[test]
+    fn sidecar_identity_requires_explicit_public_key() -> Result<(), Box<dyn std::error::Error>> {
+        let result = identity_create(None, "", true);
+        let Err(error) = result else {
+            return Err("missing sidecar public key must fail".into());
+        };
+        assert_eq!(error.code, ErrorCode::ConfigInvalid);
+        Ok(())
+    }
+
+    #[test]
+    fn sidecar_relay_accept_rejects_sensitive_payload() -> Result<(), Box<dyn std::error::Error>> {
+        let result = relay_accept(
+            "remote-1",
+            "sidecar-1",
+            60,
+            "ibkr_accounts_list",
+            "ibkr:accounts:read",
+            r#"{"authorization":"Bearer secret"}"#,
+            true,
+        );
+        let Err(error) = result else {
+            return Err("sensitive sidecar payload must fail".into());
+        };
+        assert_eq!(error.code, ErrorCode::OutputUnsafe);
+        Ok(())
+    }
 }
