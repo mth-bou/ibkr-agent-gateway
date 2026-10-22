@@ -4,6 +4,7 @@ pub mod audit;
 pub mod client_portal_forwarder;
 pub mod heartbeat;
 pub mod identity;
+pub mod network;
 pub mod pairing;
 pub mod relay;
 pub mod session_state;

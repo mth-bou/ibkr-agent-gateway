@@ -35,6 +35,7 @@ path = "src/bin/ibkr-agent.rs"
 workspace = true
 
 [dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 async-trait.workspace = true
 base64.workspace = true
 clap.workspace = true
@@ -56,6 +57,7 @@ tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [workspace]
 members = ["."]
@@ -85,7 +87,7 @@ sqlx-core = { version = "=0.8.6", default-features = false, features = ["_rt-tok
 sqlx-sqlite = { version = "=0.8.6", default-features = false, features = ["bundled", "time", "uuid"] }
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "macros", "parsing", "serde", "serde-well-known"] }
-tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
@@ -105,7 +107,7 @@ todo = "deny"
 dbg_macro = "deny"
 
 [dev-dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 wiremock.workspace = true
 
 [profile.release]

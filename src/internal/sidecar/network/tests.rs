@@ -1,0 +1,239 @@
+use super::RelayHub;
+use crate::internal::sidecar::network::{config::*, protocol::*};
+use crate::internal::{
+    audit::{AuditHmacKey, SqliteAuditWriter},
+    domain::ErrorCode,
+};
+use serde_json::json;
+use std::{sync::Arc, time::Duration};
+const LOCAL: &str = "synthetic-sidecar-token-32-characters-abc";
+const REMOTE: &str = "synthetic-gateway-token-32-characters-abc";
+fn settings() -> Result<RelaySettings, Box<dyn std::error::Error>> {
+    Ok(serde_json::from_value(
+        json!({"enabled":true,"sidecar_id":"sidecar-test","remote_instance_id":"remote-test","database_url":"sqlite::memory:","audit_key_env":"unused","sidecar_token_env":"local","gateway_token_env":"remote","heartbeat_timeout_seconds":4,"session_ttl_seconds":6,"max_pending_requests":2}),
+    )?)
+}
+async fn hub() -> Result<Arc<RelayHub>, Box<dyn std::error::Error>> {
+    let audit =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    Ok(RelayHub::new(settings()?, LOCAL, REMOTE, audit).await?)
+}
+fn hello() -> Hello {
+    Hello {
+        sidecar_id: "sidecar-test".into(),
+        remote_instance_id: "remote-test".into(),
+    }
+}
+#[test]
+fn closed_protocol_and_configuration_refuse_unsafe_inputs() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert!(
+        serde_json::from_value::<ReadRequest>(
+            json!({"operation":"submit_live","url":"https://evil.test"})
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ReadRequest>(
+            json!({"operation":"list_accounts","cookie":"secret"})
+        )
+        .is_err()
+    );
+    for query in ["Bearer synthetic", &"x".repeat(1025)] {
+        assert!(
+            ReadRequest::SearchContracts {
+                query: query.into()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    ReadRequest::SearchContracts {
+        query: "AAPL".into(),
+    }
+    .validate()?;
+    for url in [
+        "http://evil.test/",
+        "https://u:p@relay.test/",
+        "https://relay.test/path",
+        "https://relay.test/?token=a",
+        "ftp://127.0.0.1/",
+    ] {
+        assert!(validate_url(&url::Url::parse(url)?).is_err(), "{url}");
+    }
+    for url in ["https://relay.test/", "http://127.0.0.1:1/"] {
+        validate_url(&url::Url::parse(url)?)?;
+    }
+    let mut s = settings()?;
+    s.validate()?;
+    s.enabled = false;
+    assert!(s.validate().is_err());
+    s.enabled = true;
+    s.max_pending_requests = 0;
+    assert!(s.validate().is_err());
+    assert!(validate_token("short").is_err());
+    assert!(validate_token(&" ".repeat(32)).is_err());
+    validate_token(LOCAL)?;
+    Ok(())
+}
+#[tokio::test]
+async fn relay_is_disconnected_until_bound_and_cannot_authenticate_with_same_role_key()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = hub().await?;
+    assert_eq!(
+        h.dispatch(ReadRequest::ListAccounts {})
+            .await
+            .err()
+            .ok_or("missing error")?
+            .code,
+        ErrorCode::SidecarUnavailable
+    );
+    let mut wrong = hello();
+    wrong.remote_instance_id = "different".into();
+    assert!(h.hello(wrong).await.is_err());
+    let proof = h.hello(hello()).await?;
+    assert!(
+        h.renew(SessionProof {
+            session_id: "wrong".into()
+        })
+        .await
+        .is_err()
+    );
+    h.disconnect(proof).await?;
+    assert!(h.dispatch(ReadRequest::ListAccounts {}).await.is_err());
+    let audit =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    assert!(
+        RelayHub::new(settings()?, LOCAL, LOCAL, audit)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+#[tokio::test]
+async fn request_response_is_bound_once_redacted_and_audited()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = hub().await?;
+    let proof = h.hello(hello()).await?;
+    let caller = h.clone();
+    let task = tokio::spawn(async move { caller.dispatch(ReadRequest::ListAccounts {}).await });
+    let job = h.poll(proof.clone()).await?.ok_or("job")?;
+    let reply = JobReply {
+        session_id: proof.session_id.clone(),
+        request_id: job.request_id,
+        outcome: Ok(json!({"accounts":["DU1"],"privateKey":"synthetic-secret"})),
+    };
+    let mut wrong = reply.clone();
+    wrong.session_id = "wrong".into();
+    assert!(h.reply(wrong).await.is_err());
+    h.reply(reply.clone()).await?;
+    assert!(h.reply(reply).await.is_err());
+    assert_eq!(task.await??["privateKey"], "[REDACTED]");
+    Ok(())
+}
+#[tokio::test]
+async fn expiry_and_renewal_use_server_time_and_cannot_resurrect_a_dead_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = hub().await?;
+    let proof = h.hello(hello()).await?;
+    h.renew(proof.clone()).await?;
+    {
+        let mut state = h.state.lock().await;
+        let session = state.session.as_mut().ok_or("session")?;
+        assert!(session.expires > tokio::time::Instant::now() + Duration::from_secs(5));
+        session.heartbeat = tokio::time::Instant::now() - Duration::from_secs(4);
+    }
+    assert!(h.renew(proof).await.is_err());
+    let next = h.hello(hello()).await?;
+    assert!(h.renew(next).await.is_ok());
+    Ok(())
+}
+#[tokio::test]
+async fn replacement_and_revocation_fail_closed_for_pending_reads()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = hub().await?;
+    let old = h.hello(hello()).await?;
+    let c = h.clone();
+    let task = tokio::spawn(async move { c.dispatch(ReadRequest::ListAccounts {}).await });
+    let job = h.poll(old.clone()).await?.ok_or("job")?;
+    let next = h.hello(hello()).await?;
+    assert_ne!(old.session_id, next.session_id);
+    assert!(
+        h.reply(JobReply {
+            session_id: old.session_id,
+            request_id: job.request_id,
+            outcome: Ok(json!([]))
+        })
+        .await
+        .is_err()
+    );
+    assert!(task.await?.is_err());
+    h.store.revoke().await?;
+    assert!(h.renew(next).await.is_err());
+    assert!(h.hello(hello()).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_success_cannot_escape_after_its_session_is_replaced()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = hub().await?;
+    let proof = h.hello(hello()).await?;
+    let caller = h.clone();
+    let task = tokio::spawn(async move { caller.dispatch(ReadRequest::ListAccounts {}).await });
+    let job = h.poll(proof.clone()).await?.ok_or("job")?;
+    h.reply(JobReply {
+        session_id: proof.session_id,
+        request_id: job.request_id,
+        outcome: Ok(json!(["DU123"])),
+    })
+    .await?;
+    // Do not yield between publishing the reply and replacing the binding: this
+    // exercises a response already queued for a controller that has not resumed.
+    {
+        let mut state = h.state.lock().await;
+        state.session.as_mut().ok_or("session")?.id = "replacement-session".into();
+    }
+    assert!(
+        task.await?.is_err(),
+        "old session success escaped after replacement"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_admission_precedes_decoding_and_authentication_denials_are_bounded()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::Body,
+        extract::State,
+        http::{Request, StatusCode},
+    };
+    let h = hub().await?;
+    let permit = h.requests.acquire_many(128).await?;
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/session")
+        .body(Body::empty())?;
+    assert_eq!(
+        super::endpoint(State(h.clone()), request).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(permit);
+    for attempt in 0..61 {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/session")
+            .body(Body::empty())?;
+        let status = super::endpoint(State(h.clone()), request).await.status();
+        assert_eq!(
+            status,
+            if attempt < 60 {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            }
+        );
+    }
+    Ok(())
+}
