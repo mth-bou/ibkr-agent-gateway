@@ -24,6 +24,10 @@ use tokio::time::{Duration, MissedTickBehavior};
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+const MAX_STDIO_FRAME_BYTES: usize = 1024 * 1024;
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
 /// Both transports refresh the existing broker session every minute; authentication remains manual.
 const BROKER_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -277,6 +281,17 @@ async fn handle_http_request(
             crate::internal::mcp::http_server::protected_resource_metadata_response(runtime.config),
         );
     }
+    if request.path == crate::internal::mcp::http_server::MCP_HTTP_PATH && request.method != "POST"
+    {
+        let mut response = http_json_response(
+            405,
+            json!({"error":"method_not_allowed", "message":"This endpoint supports JSON POST requests; an SSE event stream is not provided"}),
+        );
+        response
+            .headers
+            .insert("allow".to_string(), "POST".to_string());
+        return response;
+    }
     if request.method != "POST" || request.path != crate::internal::mcp::http_server::MCP_HTTP_PATH
     {
         return http_json_response(
@@ -285,6 +300,16 @@ async fn handle_http_request(
                 "error": "not_found",
                 "message": "Use POST /mcp or GET /.well-known/oauth-protected-resource"
             }),
+        );
+    }
+    if request
+        .headers
+        .get("mcp-protocol-version")
+        .is_some_and(|version| !SUPPORTED_PROTOCOL_VERSIONS.contains(&version.as_str()))
+    {
+        return http_json_response(
+            400,
+            json!({"error":"unsupported_protocol_version", "supported":SUPPORTED_PROTOCOL_VERSIONS}),
         );
     }
     if !runtime.rate_limiter.allows(&request.headers) {
@@ -365,7 +390,11 @@ async fn handle_http_request(
     };
     match handle_stdio_request(&tool_runtime, &body).await {
         Some(response) => http_json_response(200, response),
-        None => http_json_response(202, json!({ "status": "accepted" })),
+        None => HttpResponse {
+            status: 202,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        },
     }
 }
 
@@ -809,6 +838,7 @@ const fn http_reason(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         408 => "Request Timeout",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
@@ -884,6 +914,31 @@ async fn run_keepalive_tick(
     result
 }
 
+async fn read_bounded_stdio_frame<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>, GatewayError> {
+    // read_until retains bytes already appended to buffer when select cancels this future.
+    // Limit each continuation using the retained length so missing newlines cannot grow memory.
+    let remaining = MAX_STDIO_FRAME_BYTES
+        .saturating_add(1)
+        .saturating_sub(buffer.len());
+    let read = (&mut *reader)
+        .take(remaining as u64)
+        .read_until(b'\n', buffer)
+        .await
+        .map_err(io_error)?;
+    if buffer.len() > MAX_STDIO_FRAME_BYTES {
+        return Err(invalid_mcp_request(
+            "MCP stdio frame exceeds the maximum size",
+        ));
+    }
+    if read == 0 && buffer.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(std::mem::take(buffer)))
+}
+
 async fn serve_stdio(
     backend: &dyn IbkrBackend,
     audit_writer: &SqliteAuditWriter,
@@ -893,7 +948,8 @@ async fn serve_stdio(
     options: &McpServeOptions<'_>,
 ) -> Result<(), GatewayError> {
     let stdin = tokio::io::stdin();
-    let mut lines = tokio::io::BufReader::new(stdin).lines();
+    let mut reader = tokio::io::BufReader::new(stdin);
+    let mut frame_buffer = Vec::new();
     let mut stdout = tokio::io::stdout();
     let runtime = StdioToolRuntime {
         backend,
@@ -915,14 +971,10 @@ async fn serve_stdio(
 
     loop {
         tokio::select! {
-            line = lines.next_line() => {
-                let Some(line) = line.map_err(io_error)? else {
-                    return Ok(());
-                };
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let response = match serde_json::from_str::<Value>(&line) {
+            frame = read_bounded_stdio_frame(&mut reader, &mut frame_buffer) => {
+                let Some(frame) = frame? else { return Ok(()); };
+                if frame.iter().all(u8::is_ascii_whitespace) { continue; }
+                let response = match serde_json::from_slice::<Value>(&frame) {
                     Ok(request) => handle_stdio_request(&runtime, &request).await,
                     Err(_) => Some(jsonrpc_error(Value::Null, -32700, "Parse error")),
                 };
@@ -964,24 +1016,37 @@ struct StdioToolRuntime<'a> {
 
 async fn handle_stdio_request(runtime: &StdioToolRuntime<'_>, request: &Value) -> Option<Value> {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
+    if !valid_jsonrpc_request(request) {
+        return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request"));
+    }
     let Some(method) = request.get("method").and_then(Value::as_str) else {
         return Some(jsonrpc_error(id, -32600, "Invalid Request"));
     };
 
     match method {
-        "initialize" => Some(jsonrpc_result(
-            id,
-            json!({
-                "protocolVersion": "2024-11-05",
-                "serverInfo": {
-                    "name": "ibkr-agent-gateway",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "capabilities": {
-                    "tools": {}
-                }
-            }),
-        )),
+        "initialize" => {
+            let Some(requested) = request["params"]["protocolVersion"].as_str() else {
+                return Some(jsonrpc_error(
+                    id,
+                    -32602,
+                    "initialize requires params.protocolVersion",
+                ));
+            };
+            let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+                requested
+            } else {
+                DEFAULT_PROTOCOL_VERSION
+            };
+            Some(jsonrpc_result(
+                id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "serverInfo":{"name":"ibkr-agent-gateway", "version":env!("CARGO_PKG_VERSION")},
+                    "capabilities":{"tools":{}}
+                }),
+            ))
+        }
+        "ping" => Some(jsonrpc_result(id, json!({}))),
         "notifications/initialized" => None,
         "tools/list" => Some(jsonrpc_result(
             id,
@@ -2148,6 +2213,8 @@ mod tests {
                 assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 408"));
             }
             for (request, status) in [
+                ("GET /mcp HTTP/1.1\r\nAccept: text/event-stream\r\n\r\n".to_string(),405),
+                ("POST /mcp HTTP/1.1\r\nMCP-Protocol-Version: 2099-01-01\r\nContent-Length: 0\r\n\r\n".to_string(),400),
                 ("POST /mcp HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}".to_string(), 400),
                 ("GET /.well-known/oauth-protected-resource HTTP/1.1\r\nOrigin: https://attacker.example\r\n\r\n".to_string(), 403),
                 ("POST /mcp HTTP/1.1\r\nContent-Length: 2\r\n\r\n[]".to_string(), 400),
@@ -2262,6 +2329,93 @@ mod tests {
             tail.events[1].event.request_id
         );
         assert_eq!(BROKER_KEEPALIVE_INTERVAL, Duration::from_secs(60));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_stdio_read_keeps_partial_bytes_and_enforces_frame_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut writer, reader) = tokio::io::duplex(128);
+        let mut reader = tokio::io::BufReader::new(reader);
+        let mut buffer = Vec::new();
+        writer.write_all(b"{\"jsonrpc\":").await?;
+        tokio::select! {
+            biased;
+            result = read_bounded_stdio_frame(&mut reader, &mut buffer) => { result?; return Err("partial frame unexpectedly completed".into()); }
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(buffer, b"{\"jsonrpc\":");
+        writer
+            .write_all(b"\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+            .await?;
+        let frame = read_bounded_stdio_frame(&mut reader, &mut buffer)
+            .await?
+            .ok_or("frame")?;
+        let request: Value = serde_json::from_slice(&frame)?;
+        assert!(valid_jsonrpc_request(&request));
+        assert!(buffer.is_empty());
+        let mut oversized = tokio::io::BufReader::new(std::io::Cursor::new(vec![
+            b'a';
+            MAX_STDIO_FRAME_BYTES
+                + 100
+        ]));
+        assert!(
+            read_bounded_stdio_frame(&mut oversized, &mut buffer)
+                .await
+                .is_err()
+        );
+        assert_eq!(buffer.len(), MAX_STDIO_FRAME_BYTES + 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn initialize_negotiates_supported_versions_and_falls_back_consistently()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let writer = test_writer().await?;
+        let backend = fake_backend();
+        let scopes = ScopeSet::read_only([HEALTH_READ])?;
+        for version in SUPPORTED_PROTOCOL_VERSIONS
+            .iter()
+            .copied()
+            .chain(["2099-01-01"])
+        {
+            let response = stdio_request(&backend, &writer, &scopes,
+                &json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":version}}))
+                .await.ok_or("initialize response")?;
+            let expected = if SUPPORTED_PROTOCOL_VERSIONS.contains(&version) {
+                version
+            } else {
+                DEFAULT_PROTOCOL_VERSION
+            };
+            assert_eq!(response["result"]["protocolVersion"], expected);
+        }
+        let invalid = stdio_request(
+            &backend,
+            &writer,
+            &scopes,
+            &json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{}}),
+        )
+        .await
+        .ok_or("invalid response")?;
+        assert_eq!(invalid["error"]["code"], -32602);
+        let malformed = stdio_request(
+            &backend,
+            &writer,
+            &scopes,
+            &json!({"jsonrpc":"1.0", "id":1, "method":"tools/list"}),
+        )
+        .await
+        .ok_or("malformed response")?;
+        assert_eq!(malformed["error"]["code"], -32600);
+        let ping = stdio_request(
+            &backend,
+            &writer,
+            &scopes,
+            &json!({"jsonrpc":"2.0", "id":1, "method":"ping"}),
+        )
+        .await
+        .ok_or("ping response")?;
+        assert_eq!(ping["result"], json!({}));
         Ok(())
     }
 
