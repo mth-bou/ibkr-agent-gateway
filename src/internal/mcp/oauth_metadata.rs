@@ -12,11 +12,10 @@ pub fn protected_resource_metadata(config: &RemoteMcpConfig) -> serde_json::Valu
     json!({
         "resource": config.resource.as_ref().map(ToString::to_string),
         "authorization_servers": config
-            .metadata_url
+            .issuer
             .as_ref()
             .map(|url| vec![url.to_string()])
             .unwrap_or_default(),
-        "jwks_uri": config.jwks_url.as_ref().map(ToString::to_string),
         "scopes_supported": config.allowed_scopes,
     })
 }
