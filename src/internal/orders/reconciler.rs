@@ -65,6 +65,18 @@ pub async fn reconcile_live_orders_once(
             }
         };
 
+        if broker_order.account_id != pending_order.account_id
+            || broker_order.broker_order_id != pending_order.broker_order_id
+        {
+            warn!(
+                target: "orders.reconciler",
+                broker_order_id = %pending_order.broker_order_id.as_str(),
+                "live order reconciliation received an unrelated broker order"
+            );
+            report.unresolved += 1;
+            continue;
+        }
+
         let lifecycle = lifecycle_from_broker_order(broker_order);
         if lifecycle.status != pending_order.last_status {
             audit_writer
@@ -209,13 +221,63 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn reconciler_refuses_a_status_for_a_different_account_or_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (account, broker_order) in [("DU-other", "broker-1"), ("DU1234567", "broker-other")] {
+            let writer =
+                SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                    .await?;
+            let pending = LiveOrderLifecycleRecord {
+                account_id: AccountId::from_static(account),
+                broker_order_id: BrokerOrderId::from_static(broker_order),
+                status: LiveOrderLifecycleStatus::Submitted,
+                notional: None,
+                execution_correlation: None,
+                updated_at: OffsetDateTime::now_utc(),
+            };
+            writer.upsert_live_order_pending(&pending).await?;
+            let report = reconcile_live_orders_once(
+                &writer,
+                &StaticOrderBackend {
+                    status: ReadOnlyOrderStatus::Filled,
+                    response_account: Some(AccountId::from_static("DU1234567")),
+                    response_order: Some(BrokerOrderId::from_static("broker-1")),
+                },
+            )
+            .await?;
+            assert_eq!(report.unresolved, 1);
+            assert_eq!(report.completed, 0);
+            assert_eq!(report.transitions, 0);
+            assert!(
+                writer
+                    .tail(AuditTailRequest::new(10))
+                    .await?
+                    .events
+                    .is_empty()
+            );
+            let remaining = writer.pending_live_orders().await?;
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].account_id, pending.account_id);
+            assert_eq!(remaining[0].broker_order_id, pending.broker_order_id);
+            assert_eq!(remaining[0].last_status, pending.status);
+        }
+        Ok(())
+    }
+
     struct StaticOrderBackend {
         status: ReadOnlyOrderStatus,
+        response_account: Option<AccountId>,
+        response_order: Option<BrokerOrderId>,
     }
 
     impl StaticOrderBackend {
         fn new(status: ReadOnlyOrderStatus) -> Self {
-            Self { status }
+            Self {
+                status,
+                response_account: None,
+                response_order: None,
+            }
         }
     }
 
@@ -286,15 +348,22 @@ mod tests {
             order_lookup_id: &str,
         ) -> BackendResult<ReadOnlyOrderRecord> {
             Ok(ReadOnlyOrderRecord {
-                account_id: account_id.clone(),
-                broker_order_id: BrokerOrderId::new(order_lookup_id).ok_or_else(|| {
-                    GatewayError::new(
-                        crate::internal::domain::ErrorCode::OrderValidationFailed,
-                        "Order lookup id is required",
-                        false,
-                        Some("Provide a broker or client order id".to_string()),
-                    )
-                })?,
+                account_id: self
+                    .response_account
+                    .clone()
+                    .unwrap_or_else(|| account_id.clone()),
+                broker_order_id: self
+                    .response_order
+                    .clone()
+                    .or_else(|| BrokerOrderId::new(order_lookup_id))
+                    .ok_or_else(|| {
+                        GatewayError::new(
+                            crate::internal::domain::ErrorCode::OrderValidationFailed,
+                            "Order lookup id is required",
+                            false,
+                            Some("Provide a broker or client order id".to_string()),
+                        )
+                    })?,
                 client_order_id: None,
                 status: self.status,
                 side: None,
