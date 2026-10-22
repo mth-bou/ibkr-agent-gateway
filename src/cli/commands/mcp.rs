@@ -4628,4 +4628,6 @@ mod runtime_regression_tests {
             result=clients=>result,
         }
     }
+
+    include!("mcp_sdk_http_tests.rs");
 }

@@ -1,0 +1,11 @@
+{
+  "keys": [
+    {
+      "kid": "sdk-test-only-rsa",
+      "kty": "RSA",
+      "alg": "RS256",
+      "n": "qVkMYTOJ1FdJ_pOR2Fn5yGWYt8ZjGEGrUJ66k_-l2wJYTmifiw6aW0sewjA1nxsv-NA2oFLKKrPA5SKofyOVm6ZtYvUkrsBBj6z9PfKyxOQxeWEEiKLgPii7xk0a7qt4N9sPcWFTwUh70xGW9lN69ERxYxidpYMW0p_icvsJdGJlHo9WsWNtOH2aXVkJ0TOAknXErRUJzIXXem2SSTzQkRZHrxsx2XsRcKXs1ahYyaR4aLrnPtIusnJnM-6yBNZdOKkQKNRCb_I3NoNQCwSkyA8wmEwJRlTxFyzs6L38PJjj9kBhY8KUxfnv4jZUoUIvcduBYb4nEkDytlZN1BM2OQ",
+      "e": "AQAB"
+    }
+  ]
+}
