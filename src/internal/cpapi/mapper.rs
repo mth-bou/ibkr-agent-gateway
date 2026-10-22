@@ -344,3 +344,65 @@ mod wire_tests {
         Ok(())
     }
 }
+
+pub(crate) fn map_order(
+    row: &serde_json::Value,
+    account_id: &str,
+) -> Result<crate::internal::domain::ReadOnlyOrderRecord, GatewayError> {
+    use crate::internal::domain::{
+        BrokerOrderId, OrderSide, Quantity, ReadOnlyOrderRecord, ReadOnlyOrderStatus,
+    };
+    let quantity = |key: &str| {
+        row.get(key)
+            .filter(|v| !v.is_null())
+            .map(wire_decimal)
+            .transpose()
+            .map(|amount| amount.map(Quantity::new))
+    };
+    let status = match row["status"].as_str().ok_or_else(invalid_wire_response)? {
+        "Submitted" | "PreSubmitted" | "PendingSubmit" | "PendingCancel" => {
+            ReadOnlyOrderStatus::Open
+        }
+        "Filled" => ReadOnlyOrderStatus::Filled,
+        "Cancelled" | "Canceled" | "ApiCancelled" => ReadOnlyOrderStatus::Cancelled,
+        _ => ReadOnlyOrderStatus::Unknown,
+    };
+    let side = match row["side"].as_str() {
+        Some("BUY" | "B") => Some(OrderSide::Buy),
+        Some("SELL" | "S") => Some(OrderSide::Sell),
+        _ => None,
+    };
+    let updated_at = row
+        .get("lastExecutionTime_r")
+        .filter(|value| !value.is_null())
+        .map(|value| wire_timestamp(value.as_i64().ok_or_else(invalid_wire_response)?))
+        .transpose()?;
+    Ok(ReadOnlyOrderRecord {
+        account_id: AccountId::new(account_id).ok_or_else(invalid_wire_response)?,
+        broker_order_id: BrokerOrderId::new(
+            wire_id(&row["orderId"]).ok_or_else(invalid_wire_response)?,
+        )
+        .ok_or_else(invalid_wire_response)?,
+        client_order_id: row["order_ref"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        status,
+        side,
+        quantity: quantity("totalSize")?,
+        filled_quantity: quantity("filledQuantity")?,
+        contract_id: row
+            .get("conid")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                ContractId::new(wire_id(value).ok_or_else(invalid_wire_response)?)
+                    .ok_or_else(invalid_wire_response)
+            })
+            .transpose()?,
+        // Do not infer a limit price from avgPrice or orderDesc.
+        limit_price: None,
+        currency: row["cashCcy"].as_str().and_then(CurrencyCode::new),
+        created_at: None,
+        updated_at,
+    })
+}

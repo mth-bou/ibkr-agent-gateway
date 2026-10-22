@@ -273,17 +273,89 @@ impl ClientPortalClient {
 
     /// Calls the orders endpoint family.
     pub async fn orders(&self, account_id: &str) -> Result<CpapiOrdersResponse, GatewayError> {
-        self.get_json(&["iserver", "account", account_id, "orders"], &[])
-            .await
+        self.require_selected_account(account_id).await?;
+        let value: serde_json::Value = self
+            .get_json(&["iserver", "account", "orders"], &[])
+            .await?;
+        if value["snapshot"] != true {
+            return Err(GatewayError::new(
+                ErrorCode::BrokerCapabilityUnavailable,
+                "Broker order snapshot is not ready",
+                true,
+                Some("Retry after the broker order pre-flight completes".to_string()),
+            ));
+        }
+        let rows = value["orders"]
+            .as_array()
+            .ok_or_else(invalid_broker_response)?;
+        if rows.len() >= 1000 {
+            return Err(invalid_broker_response());
+        }
+        let mut orders = Vec::new();
+        for row in rows {
+            let account = row["acct"].as_str().ok_or_else(invalid_broker_response)?;
+            if account == account_id {
+                orders.push(super::mapper::map_order(row, account_id)?);
+            }
+        }
+        serde_json::to_value(orders).map_err(map_json_error)
     }
 
-    /// Calls the executions endpoint family.
+    async fn require_selected_account(&self, account_id: &str) -> Result<(), GatewayError> {
+        let context = self.initialize_trading().await?;
+        if context["selectedAccount"].as_str() != Some(account_id) {
+            return Err(GatewayError::new(ErrorCode::BrokerCapabilityUnavailable,"Requested account is not the broker's selected account",false,Some("Select this account manually in the broker session before reading orders or executions".to_string())));
+        }
+        Ok(())
+    }
+
+    /// Reads recent trades for the broker's selected account (today and six previous days).
     pub async fn executions(
         &self,
         account_id: &str,
     ) -> Result<CpapiExecutionsResponse, GatewayError> {
-        self.get_json(&["iserver", "account", account_id, "executions"], &[])
-            .await
+        use super::mapper::{wire_decimal, wire_id, wire_timestamp};
+        self.require_selected_account(account_id).await?;
+        let rows: Vec<serde_json::Value> = self
+            .get_json(&["iserver", "account", "trades"], &[])
+            .await?;
+        let mut currencies: std::collections::HashMap<
+            String,
+            crate::internal::domain::CurrencyCode,
+        > = std::collections::HashMap::new();
+        let mut trades = Vec::new();
+        for row in rows {
+            let account = row["account"]
+                .as_str()
+                .ok_or_else(invalid_broker_response)?;
+            if account != account_id {
+                continue;
+            }
+            let conid = wire_id(&row["conid"]).ok_or_else(invalid_broker_response)?;
+            let currency = if let Some(currency) = currencies.get(&conid) {
+                currency.clone()
+            } else {
+                let currency = self.contract_currency_from(&self.contract_info(&conid).await?)?;
+                currencies.insert(conid.clone(), currency.clone());
+                currency
+            };
+            let timestamp = wire_timestamp(
+                row["trade_time_r"]
+                    .as_i64()
+                    .ok_or_else(invalid_broker_response)?,
+            )?;
+            trades.push(serde_json::json!({
+                "execution_id": row["execution_id"].as_str().ok_or_else(invalid_broker_response)?,
+                "account_id": account_id,
+                "contract_id": conid,
+                "client_order_id": row["order_ref"].as_str(),
+                "quantity": wire_decimal(&row["size"] )?.to_string(),
+                "price": wire_decimal(&row["price"] )?.to_string(),
+                "currency": currency.as_str(),
+                "executed_at": timestamp.format(&time::format_description::well_known::Rfc3339).map_err(|_| invalid_broker_response())?,
+            }));
+        }
+        Ok(serde_json::Value::Array(trades))
     }
 
     /// Calls the daily PnL endpoint family.
@@ -855,6 +927,72 @@ mod tests {
         )?;
         assert_eq!(bars[0].volume.value.to_string(), "1250.0");
         assert_eq!(bars[0].timestamp.unix_timestamp(), 1712596800);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn official_orders_and_trades_are_scoped_and_normalized()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, cpapi) = mock_client().await?;
+        Mock::given(method("GET"))
+            .and(path("/v1/api/iserver/accounts"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"accounts":["DU123","DU456"],"selectedAccount":"DU123"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET")).and(path("/v1/api/iserver/account/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"snapshot":true,"orders":[{"acct":"DU123","orderId":123,"conid":265598,"cashCcy":"USD","status":"Submitted","side":"BUY","totalSize":5,"filledQuantity":2,"order_ref":"correlation","lastExecutionTime_r":1702317649000i64},{"acct":"DU456","orderId":456,"status":"Filled"}]})))
+            .expect(1).mount(&server).await;
+        Mock::given(method("GET")).and(path("/v1/api/iserver/account/trades"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"account":"DU123","execution_id":"exec1","conid":265598,"size":2,"price":"192.26","trade_time_r":1702317649000i64,"submitter":"private-username"},{"account":"DU456","execution_id":"other"}])))
+            .expect(1).mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/api/iserver/contract/265598/info"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"con_id":265598,"currency":"USD"})),
+            )
+            .mount(&server)
+            .await;
+        let orders: Vec<crate::internal::domain::ReadOnlyOrderRecord> =
+            serde_json::from_value(cpapi.orders("DU123").await?)?;
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].broker_order_id.as_str(), "123");
+        assert_eq!(orders[0].client_order_id.as_deref(), Some("correlation"));
+        assert_eq!(
+            orders[0].status,
+            crate::internal::domain::ReadOnlyOrderStatus::Open
+        );
+        assert_eq!(
+            orders[0].updated_at.ok_or("updated")?.unix_timestamp(),
+            1702317649
+        );
+        let trades = cpapi.executions("DU123").await?;
+        assert_eq!(trades.as_array().ok_or("trades")?.len(), 1);
+        assert_eq!(trades[0]["execution_id"], "exec1");
+        assert!(!serde_json::to_string(&trades)?.contains("private-username"));
+        // No orders/trades call is allowed for a different currently selected account.
+        assert_eq!(
+            cpapi
+                .orders("DU456")
+                .await
+                .err()
+                .ok_or("wrong selected account accepted")?
+                .code,
+            crate::internal::domain::ErrorCode::BrokerCapabilityUnavailable
+        );
+        assert_eq!(
+            cpapi
+                .executions("DU456")
+                .await
+                .err()
+                .ok_or("wrong selected account accepted")?
+                .code,
+            crate::internal::domain::ErrorCode::BrokerCapabilityUnavailable
+        );
         Ok(())
     }
 }
