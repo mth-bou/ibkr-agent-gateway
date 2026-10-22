@@ -109,7 +109,8 @@ todo = "deny"
 dbg_macro = "deny"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+rmcp = { version = "3.7.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
+tokio = { workspace = true, features = ["process", "test-util"] }
 wiremock.workspace = true
 
 [profile.release]
