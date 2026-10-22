@@ -7,7 +7,7 @@ use crate::internal::backend::IbkrBackend;
 use crate::internal::config::{LiveTradingConfig, RemoteMcpConfig};
 use crate::internal::domain::{
     ContractId, ErrorCode, GatewayError, HistoricalBarsRequest, LocalUserId, OrdersHistoryRequest,
-    ReadOnlyOrderStatus,
+    ReadOnlyOrderStatus, RequestId, SessionId,
 };
 use crate::internal::orders::LiveOrderWriter;
 use serde::Serialize;
@@ -275,16 +275,25 @@ async fn handle_http_request(
                 );
             }
         };
-    let auth_context =
-        match authorize_http_jsonrpc(runtime.config, &auth_verifier, &request.headers, &body) {
-            Ok(context) => context,
-            Err(response) => return http_transport_response(response),
-        };
+    let auth_context = match authorize_http_jsonrpc(
+        runtime.config,
+        &auth_verifier,
+        &request.headers,
+        &body,
+        runtime.audit_writer,
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
     let tool_runtime = StdioToolRuntime {
         backend: runtime.backend,
         audit_writer: runtime.audit_writer,
         scopes: &auth_context.scopes,
         user_id: auth_context.user_id.clone(),
+        request_id: Some(auth_context.request_id.clone()),
+        session_id: auth_context.session_id.clone(),
         live_config: runtime.live_config,
         live_writer: runtime.live_writer,
         open_live_kill_switch: runtime.open_live_kill_switch,
@@ -347,43 +356,119 @@ async fn poll_one_http_connection(
     .await
 }
 
-fn authorize_http_jsonrpc(
+async fn authorize_http_jsonrpc(
     config: &RemoteMcpConfig,
     auth_verifier: &crate::internal::mcp::http_auth::RemoteMcpAuthVerifier,
     headers: &BTreeMap<String, String>,
     body: &Value,
-) -> Result<
-    crate::internal::auth::RemoteAuthContext,
-    crate::internal::mcp::http_server::HttpMcpResponse,
-> {
-    let method = body
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if method == "tools/call" {
-        let tool_name = body
-            .get("params")
-            .and_then(|params| params.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let Some(tool) = crate::internal::mcp::registry::find_local_tool_schema(tool_name) else {
-            return crate::internal::mcp::http_auth::authorize_remote_request_without_required_scope(
-                config,
-                auth_verifier,
-                headers,
-            );
-        };
-        return crate::internal::mcp::http_auth::authorize_remote_request_with_verifier(
-            config,
-            auth_verifier,
-            headers,
-            &tool.scope,
-        );
-    }
-    crate::internal::mcp::http_auth::authorize_remote_request_without_required_scope(
+    audit_writer: &SqliteAuditWriter,
+) -> Result<crate::internal::auth::RemoteAuthContext, HttpResponse> {
+    let auth = crate::internal::mcp::http_auth::authorize_remote_request_without_required_scope(
         config,
         auth_verifier,
         headers,
+    );
+    let status = if auth.is_ok() {
+        AuditResultStatus::Authenticated
+    } else {
+        AuditResultStatus::DeniedAuth
+    };
+    let ids = crate::internal::mcp::session::HttpMcpSessionIds::from_headers(headers);
+    let mut event = crate::internal::oauth::audit::build_remote_auth_audit_event(
+        auth.as_ref()
+            .map_or("unauthenticated", |context| context.subject.as_str()),
+        auth.as_ref().map_or("", |context| context.issuer.as_str()),
+        Vec::new(),
+        status,
+        None,
+        None,
+    );
+    event.request_id = ids.request_id;
+    event.session_id = ids.session_id;
+    let safe_body = crate::internal::audit::redaction::scrub_json(body.clone()).0;
+    event.input_hash = Some(crate::internal::audit::sha256_hex(
+        &serde_json::to_vec(&safe_body)
+            .map_err(output_error)
+            .map_err(audit_unavailable_http_response)?,
+    ));
+    if let Ok(context) = &auth {
+        event.user_id = context.user_id.clone();
+        event.request_id = context.request_id.clone();
+        event.session_id = context.session_id.clone();
+        event.scopes = context.scopes.as_set().iter().cloned().collect();
+    } else if let Err(response) = &auth {
+        event.error_code = serde_json::from_value(response.body["error"].clone()).ok();
+    }
+    event.output_hash = Some(crate::internal::audit::sha256_hex(
+        &serde_json::to_vec(
+            &json!({"status":status, "user_id":event.user_id, "error_code":event.error_code}),
+        )
+        .map_err(output_error)
+        .map_err(audit_unavailable_http_response)?,
+    ));
+    audit_writer
+        .append(&event)
+        .await
+        .map_err(audit_unavailable_http_response)?;
+    let context = auth.map_err(http_transport_response)?;
+    if body.get("method").and_then(Value::as_str) == Some("tools/call") {
+        let tool_name = body["params"]["name"]
+            .as_str()
+            .unwrap_or("<missing-tool-name>");
+        if let Some(tool) = crate::internal::mcp::registry::find_local_tool_schema(tool_name)
+            && !context.scopes.contains(&tool.scope)
+        {
+            let args = body["params"].get("arguments").unwrap_or(&Value::Null);
+            let audit_context = crate::internal::mcp::audit::McpAuditContext {
+                user_id: context.user_id.clone(),
+                request_id: context.request_id.clone(),
+                session_id: context.session_id.clone(),
+                account_id_hash: args
+                    .get("account_id")
+                    .and_then(Value::as_str)
+                    .map(|account| audit_writer.compute_account_id_hash(account))
+                    .transpose()
+                    .map_err(audit_unavailable_http_response)?,
+                input_hash: crate::internal::audit::sha256_hex(
+                    &serde_json::to_vec(
+                        &crate::internal::audit::redaction::scrub_json(args.clone()).0,
+                    )
+                    .map_err(output_error)
+                    .map_err(audit_unavailable_http_response)?,
+                ),
+            };
+            record_mcp_tool_audit(audit_writer, &audit_context, tool_name, &tool.scope, None)
+                .await
+                .map_err(audit_unavailable_http_response)?;
+            let error = GatewayError::new(
+                ErrorCode::AuthMissingScope,
+                "Missing required tool scope",
+                false,
+                None,
+            );
+            record_mcp_tool_audit(
+                audit_writer,
+                &audit_context,
+                tool_name,
+                &tool.scope,
+                Some(&Err(error)),
+            )
+            .await
+            .map_err(audit_unavailable_http_response)?;
+            return Err(http_json_response(
+                403,
+                json!({"error":ErrorCode::AuthMissingScope, "message":"Authorization failed",
+                    "oauth_protected_resource":crate::internal::mcp::oauth_metadata::protected_resource_metadata(config)}),
+            ));
+        }
+    }
+    Ok(context)
+}
+
+fn audit_unavailable_http_response(_error: GatewayError) -> HttpResponse {
+    http_json_response(
+        503,
+        json!({"error":ErrorCode::AuditWriteFailed, "message":"MCP audit is unavailable"}),
     )
 }
 
@@ -568,6 +653,8 @@ async fn serve_stdio(
         audit_writer,
         scopes,
         user_id: LocalUserId::from_static("local-user"),
+        request_id: None,
+        session_id: SessionId::new(),
         live_config,
         live_writer,
         open_live_kill_switch,
@@ -627,6 +714,8 @@ struct StdioToolRuntime<'a> {
     audit_writer: &'a SqliteAuditWriter,
     scopes: &'a ScopeSet,
     user_id: LocalUserId,
+    request_id: Option<RequestId>,
+    session_id: SessionId,
     live_config: &'a LiveTradingConfig,
     live_writer: &'a dyn LiveOrderWriter,
     open_live_kill_switch: bool,
@@ -692,19 +781,42 @@ async fn call_tool(runtime: &StdioToolRuntime<'_>, request: &Value) -> Result<Va
     let name = params
         .get("name")
         .and_then(Value::as_str)
-        .ok_or_else(|| invalid_mcp_request("Tool name is required"))?;
+        .unwrap_or("<missing-tool-name>");
     let args = params.get("arguments").unwrap_or(&Value::Null);
-
-    let tool = crate::internal::mcp::registry::find_local_tool_schema(name)
-        .ok_or_else(|| unavailable_mcp_tool(name))?;
-    if let Err(error) = crate::internal::mcp::enforce_scope(runtime.scopes, &tool.scope) {
-        record_mcp_tool_audit(runtime.audit_writer, name, &tool.scope, &Err(error.clone())).await?;
-        return Err(error);
-    }
-
-    let result = execute_tool(runtime, name, args).await;
-    record_mcp_tool_audit(runtime.audit_writer, name, &tool.scope, &result).await?;
+    let tool = crate::internal::mcp::registry::find_local_tool_schema(name);
+    let scope = tool.as_ref().map_or("", |tool| tool.scope.as_str());
+    let context = mcp_audit_context(runtime, args)?;
+    // Fail closed before reads, workflow persistence, or broker writes.
+    record_mcp_tool_audit(runtime.audit_writer, &context, name, scope, None).await?;
+    let result = match tool {
+        Some(_) => match crate::internal::mcp::enforce_scope(runtime.scopes, scope) {
+            Ok(()) => execute_tool(runtime, name, args).await,
+            Err(error) => Err(error),
+        },
+        None => Err(unavailable_mcp_tool(name)),
+    };
+    record_mcp_tool_audit(runtime.audit_writer, &context, name, scope, Some(&result)).await?;
     result
+}
+
+fn mcp_audit_context(
+    runtime: &StdioToolRuntime<'_>,
+    args: &Value,
+) -> Result<crate::internal::mcp::audit::McpAuditContext, GatewayError> {
+    let safe_input = crate::internal::audit::redaction::scrub_json(args.clone()).0;
+    Ok(crate::internal::mcp::audit::McpAuditContext {
+        user_id: runtime.user_id.clone(),
+        request_id: runtime.request_id.clone().unwrap_or_default(),
+        session_id: runtime.session_id.clone(),
+        account_id_hash: args
+            .get("account_id")
+            .and_then(Value::as_str)
+            .map(|account| runtime.audit_writer.compute_account_id_hash(account))
+            .transpose()?,
+        input_hash: crate::internal::audit::sha256_hex(
+            &serde_json::to_vec(&safe_input).map_err(output_error)?,
+        ),
+    })
 }
 
 async fn execute_tool(
@@ -1101,17 +1213,34 @@ async fn execute_tool(
 
 async fn record_mcp_tool_audit(
     audit_writer: &SqliteAuditWriter,
+    context: &crate::internal::mcp::audit::McpAuditContext,
     tool_name: &str,
     scope: &str,
-    result: &Result<Value, GatewayError>,
+    result: Option<&Result<Value, GatewayError>>,
 ) -> Result<(), GatewayError> {
     let status = match result {
-        Ok(_) => AuditResultStatus::Completed,
-        Err(error) => mcp_audit_status_for_error(error),
+        Some(Ok(_)) => AuditResultStatus::Completed,
+        Some(Err(error)) => mcp_audit_status_for_error(error),
+        None => AuditResultStatus::Called,
     };
-    let mut event = crate::internal::mcp::build_mcp_tool_event(tool_name, scope, status);
-    if let Err(error) = result {
-        event.error_code = Some(error.code);
+    let safe_tool_name = crate::internal::audit::redaction::scrub_text(tool_name);
+    let mut event = crate::internal::mcp::audit::build_contextual_mcp_tool_event(
+        &safe_tool_name,
+        scope,
+        status,
+        context,
+    );
+    if let Some(result) = result {
+        let safe = crate::internal::audit::redaction::scrub_json(
+            serde_json::to_value(result).map_err(output_error)?,
+        )
+        .0;
+        event.output_hash = Some(crate::internal::audit::sha256_hex(
+            &serde_json::to_vec(&safe).map_err(output_error)?,
+        ));
+        if let Err(error) = result {
+            event.error_code = Some(error.code);
+        }
     }
     audit_writer.append(&event).await
 }
@@ -1360,6 +1489,8 @@ mod tests {
             audit_writer: writer,
             scopes,
             user_id: LocalUserId::from_static("mcp-test"),
+            request_id: None,
+            session_id: SessionId::new(),
             live_config: &live_config,
             live_writer: &live_writer,
             open_live_kill_switch: false,
@@ -1384,6 +1515,238 @@ mod tests {
                 None,
             )
         })
+    }
+
+    #[tokio::test]
+    async fn transport_audit_records_call_and_result_with_identity_and_hashes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let writer = test_writer().await?;
+        let backend = fake_backend();
+        let scopes = ScopeSet::read_only([crate::internal::auth::PORTFOLIO_READ])?;
+        let request = json!({"jsonrpc":"2.0", "id":42, "method":"tools/call",
+            "params":{"name":"ibkr_account_summary", "arguments":{"account_id":"DU1234567", "access_token":"synthetic-input-secret"}}});
+        let response = stdio_request(&backend, &writer, &scopes, &request)
+            .await
+            .ok_or("response")?;
+        assert!(response.get("result").is_some());
+        let tail = writer.tail_verified(AuditTailRequest::new(10)).await?;
+        assert_eq!(tail.events.len(), 2);
+        let completed = &tail.events[0].event;
+        let called = &tail.events[1].event;
+        assert_eq!(
+            called.event_type,
+            crate::internal::audit::AuditEventType::ToolCalled
+        );
+        assert_eq!(
+            completed.event_type,
+            crate::internal::audit::AuditEventType::ToolCompleted
+        );
+        assert_eq!(called.user_id.as_str(), "mcp-test");
+        assert_eq!(called.user_id, completed.user_id);
+        assert_eq!(called.session_id, completed.session_id);
+        assert_eq!(called.request_id, completed.request_id);
+        assert_eq!(
+            called.account_id_hash,
+            Some(writer.compute_account_id_hash("DU1234567")?)
+        );
+        assert_eq!(called.account_id_hash, completed.account_id_hash);
+        assert!(called.input_hash.is_some());
+        assert_eq!(called.input_hash, completed.input_hash);
+        assert!(called.output_hash.is_none());
+        assert!(completed.output_hash.is_some());
+        assert!(!serde_json::to_string(&tail)?.contains("synthetic-input-secret"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unavailable_audit_refuses_before_preview_side_effect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!(
+            "ibkr-audit-unavailable-{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let writer = SqliteAuditWriter::connect(&url, Arc::new(AuditHmacKey::ephemeral()?)).await?;
+        let pool = sqlx_sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await?;
+        sqlx_core::query::query("DROP TABLE audit_events")
+            .execute(&pool)
+            .await?;
+        let backend = fake_backend();
+        let scopes = ScopeSet::local_with_preview([ORDERS_PREVIEW])?;
+        let response = stdio_request(&backend, &writer, &scopes, &json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"ibkr_order_preview", "arguments":{"account_id":"DU1234567", "symbol":"AAPL", "side":"buy", "quantity":"1", "order_type":"limit", "time_in_force":"day", "limit_price":"100"}}})).await.ok_or("response")?;
+        assert!(response.get("error").is_some());
+        let (count,): (i64,) =
+            sqlx_core::query_as::query_as("SELECT COUNT(*) FROM order_preview_records")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(
+            count, 0,
+            "preview was persisted before the audit precondition"
+        );
+        pool.close().await;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "unstable-internal-test-support")]
+    #[tokio::test]
+    async fn remote_audit_correlates_callers_and_records_auth_and_scope_denials()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use hmac::{Hmac, Mac};
+        let writer = test_writer().await?;
+        let backend = fake_backend();
+        let live_writer = LocalCandidateLiveWriter;
+        let live_config = LiveTradingConfig::default();
+        let config = RemoteMcpConfig {
+            enabled: true,
+            resource: Some(url::Url::parse("https://gateway.example/mcp")?),
+            issuer: Some(url::Url::parse("https://issuer.example/")?),
+            jwks_url: Some(url::Url::parse("https://issuer.example/jwks")?),
+            audiences: vec!["https://gateway.example/mcp".to_string()],
+            allowed_scopes: vec![
+                HEALTH_READ.to_string(),
+                ACCOUNTS_READ.to_string(),
+                crate::internal::auth::PORTFOLIO_READ.to_string(),
+            ],
+            token_id_hmac_secret: Some("synthetic-token-fingerprint-secret".to_string()),
+            ..RemoteMcpConfig::default()
+        };
+        let jwks_url = config.jwks_url.clone().ok_or("jwks")?;
+        let jwks = crate::internal::oauth::Jwks {
+            keys: vec![crate::internal::oauth::Jwk {
+                kid: Some("synthetic-test-key".to_string()),
+                kty: "oct".to_string(),
+                alg: Some("HS256".to_string()),
+                k: Some(URL_SAFE_NO_PAD.encode(b"synthetic-jwt-signing-key")),
+                n: None,
+                e: None,
+            }],
+        };
+        let mut cache = crate::internal::oauth::JwksCache::default();
+        cache.insert(&jwks_url, jwks, OffsetDateTime::now_utc());
+        let cache = tokio::sync::Mutex::new(cache);
+        let runtime = HttpServeRuntime {
+            backend: &backend,
+            audit_writer: &writer,
+            live_config: &live_config,
+            live_writer: &live_writer,
+            open_live_kill_switch: false,
+            config: &config,
+            jwks_url,
+            jwks_client: crate::internal::oauth::JwksHttpClient::default(),
+            rate_limiter: crate::internal::mcp::http_server::HttpMcpRateLimiter::from_config(
+                &config,
+            ),
+        };
+        let mut bearer_tokens = Vec::new();
+        for (subject, scope, tool, expected_status) in [
+            (
+                "alice",
+                crate::internal::auth::PORTFOLIO_READ,
+                "ibkr_account_summary",
+                200,
+            ),
+            (
+                "bob",
+                crate::internal::auth::PORTFOLIO_READ,
+                "ibkr_account_summary",
+                200,
+            ),
+            ("scope-denied", HEALTH_READ, "ibkr_accounts_list", 403),
+            ("unknown-tool", HEALTH_READ, "synthetic_unknown_tool", 200),
+        ] {
+            let header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(
+                &json!({"alg":"HS256", "kid":"synthetic-test-key"}),
+            )?);
+            let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"sub":subject, "iss":"https://issuer.example/",
+                "aud":"https://gateway.example/mcp", "exp":(OffsetDateTime::now_utc()+time::Duration::minutes(5)).unix_timestamp(), "scope":scope}))?);
+            let signing_input = format!("{header}.{claims}");
+            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"synthetic-jwt-signing-key")?;
+            mac.update(signing_input.as_bytes());
+            let token = format!(
+                "{signing_input}.{}",
+                URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+            );
+            bearer_tokens.push(token.clone());
+            let request_id = RequestId::new();
+            let session_id = SessionId::new();
+            let headers = BTreeMap::from([
+                ("authorization".to_string(), format!("Bearer {token}")),
+                ("x-request-id".to_string(), request_id.as_uuid().to_string()),
+                (
+                    "mcp-session-id".to_string(),
+                    session_id.as_uuid().to_string(),
+                ),
+            ]);
+            let response = handle_http_request(&runtime, &cache, ParsedHttpRequest {method:"POST".to_string(),path:"/mcp".to_string(), headers,
+                body:serde_json::to_vec(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":tool, "arguments":{"account_id":"DU1234567"}}}))?}).await;
+            assert_eq!(
+                response.status,
+                expected_status,
+                "{subject}: {}",
+                String::from_utf8_lossy(&response.body)
+            );
+            let tail = writer.tail_verified(AuditTailRequest::new(100)).await?;
+            let events = tail
+                .events
+                .iter()
+                .filter(|record| record.event.request_id == request_id)
+                .collect::<Vec<_>>();
+            assert_eq!(events.len(), 3, "{subject}");
+            for record in &events {
+                assert_eq!(
+                    record.event.user_id.as_str(),
+                    format!("https://issuer.example/:{subject}")
+                );
+                assert_eq!(record.event.session_id, session_id);
+                assert!(record.event.input_hash.is_some());
+            }
+            assert_eq!(
+                events[2].event.event_type,
+                crate::internal::audit::AuditEventType::RemoteAuthSucceeded
+            );
+            assert_eq!(
+                events[1].event.event_type,
+                crate::internal::audit::AuditEventType::ToolCalled
+            );
+            if subject == "scope-denied" {
+                assert_eq!(
+                    events[0].event.result_status,
+                    AuditResultStatus::DeniedScope
+                );
+            }
+        }
+        let response = handle_http_request(
+            &runtime,
+            &cache,
+            ParsedHttpRequest {
+                method: "POST".to_string(),
+                path: "/mcp".to_string(),
+                headers: BTreeMap::from([(
+                    "authorization".to_string(),
+                    "Bearer synthetic-invalid-bearer".to_string(),
+                )]),
+                body: serde_json::to_vec(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/list"}))?,
+            },
+        )
+        .await;
+        assert_eq!(response.status, 401);
+        let tail = writer.tail_verified(AuditTailRequest::new(100)).await?;
+        assert_eq!(
+            tail.events[0].event.event_type,
+            crate::internal::audit::AuditEventType::RemoteAuthDenied
+        );
+        let rendered = serde_json::to_string(&tail)?;
+        assert!(!rendered.contains("synthetic-invalid-bearer"));
+        for token in bearer_tokens {
+            assert!(!rendered.contains(&token));
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1630,7 +1993,7 @@ mod tests {
         let message = response["error"]["message"].as_str().unwrap_or_default();
         assert!(message.contains("PaperApprovalRequired"));
         let tail = writer.tail_verified(AuditTailRequest::new(10)).await?;
-        assert_eq!(tail.events.len(), 1);
+        assert_eq!(tail.events.len(), 2);
         assert_eq!(
             tail.events[0].event.error_code,
             Some(ErrorCode::PaperApprovalRequired)
@@ -1670,7 +2033,7 @@ mod tests {
 
         assert!(response.get("error").is_some());
         let tail = writer.tail_verified(AuditTailRequest::new(10)).await?;
-        assert_eq!(tail.events.len(), 1);
+        assert_eq!(tail.events.len(), 2);
         let event = &tail.events[0].event;
         assert_eq!(event.tool_name.as_deref(), Some("ibkr_accounts_list"));
         assert_eq!(event.scopes, vec![ACCOUNTS_READ.to_string()]);
