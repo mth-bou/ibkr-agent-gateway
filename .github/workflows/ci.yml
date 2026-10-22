@@ -40,6 +40,42 @@ jobs:
       - name: Docs
         run: cargo doc --workspace --no-deps
 
+  coverage:
+    name: Global line coverage (90% minimum)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install coverage toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.1
+          components: llvm-tools-preview
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: coverage
+
+      - name: Install coverage tool
+        run: cargo install cargo-llvm-cov --version 0.9.1 --locked
+
+      - name: Test and enforce global line coverage
+        run: cargo llvm-cov --locked --workspace --features unstable-internal-test-support --lcov --output-path target/coverage/lcov.info --fail-under-lines 90
+
+      - name: Export HTML report
+        if: always()
+        run: cargo llvm-cov report --html --output-dir target/coverage/html
+
+      - name: Upload coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: global-coverage
+          path: target/coverage
+          if-no-files-found: error
+
   package:
     name: Package dry run
     runs-on: ubuntu-latest

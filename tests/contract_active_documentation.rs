@@ -46,6 +46,10 @@ fn roadmap_links_resolve_in_the_checkout() -> Result<(), Box<dyn std::error::Err
         "specs/010-correctness-readiness/spec.md",
         "specs/010-correctness-readiness/plan.md",
         "specs/010-correctness-readiness/tasks.md",
+        "specs/011-sidecar-network-daemon/spec.md",
+        "specs/011-sidecar-network-daemon/plan.md",
+        "specs/011-sidecar-network-daemon/tasks.md",
+        "specs/011-sidecar-network-daemon/validation.md",
         "specs/010-correctness-readiness/validation.md",
     ] {
         check_links(document)?;
