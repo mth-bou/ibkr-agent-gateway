@@ -24,6 +24,21 @@ use tokio::time::{Duration, MissedTickBehavior};
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct HttpConnectionTimeouts {
+    read: Duration,
+    write: Duration,
+}
+
+impl Default for HttpConnectionTimeouts {
+    fn default() -> Self {
+        Self {
+            read: Duration::from_secs(10),
+            write: Duration::from_secs(10),
+        }
+    }
+}
 type HttpConnectionFuture<'a> = Pin<Box<dyn Future<Output = Result<(), GatewayError>> + 'a>>;
 
 /// MCP serve output.
@@ -186,20 +201,38 @@ async fn serve_http(
         jwks_client,
         rate_limiter,
     };
-    let mut connections: Vec<HttpConnectionFuture<'_>> = Vec::new();
+    serve_http_listener(
+        &runtime,
+        &jwks_cache,
+        listener,
+        HttpConnectionTimeouts::default(),
+    )
+    .await
+}
 
+async fn serve_http_listener(
+    runtime: &HttpServeRuntime<'_>,
+    jwks_cache: &tokio::sync::Mutex<crate::internal::oauth::JwksCache>,
+    listener: TcpListener,
+    timeouts: HttpConnectionTimeouts,
+) -> Result<(), GatewayError> {
+    let mut connections: Vec<HttpConnectionFuture<'_>> = Vec::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (mut stream, _) = accepted.map_err(io_error)?;
-                if http_connection_limit_reached(config, connections.len()) {
-                    write_http_response(&mut stream, http_connection_limit_response(config)).await?;
+                if http_connection_limit_reached(runtime.config, connections.len()) {
+                    // A saturated or disconnected client cannot block admission indefinitely.
+                    let _ = tokio::time::timeout(Duration::from_millis(100),
+                        write_http_response(&mut stream, http_connection_limit_response(runtime.config))).await;
                 } else {
-                    connections.push(Box::pin(handle_http_connection(&runtime, &jwks_cache, stream)));
+                    connections.push(Box::pin(handle_http_connection(runtime, jwks_cache, stream, timeouts)));
                 }
             }
             result = poll_one_http_connection(&mut connections), if !connections.is_empty() => {
-                result?;
+                if let Err(error) = result {
+                    tracing::warn!(error_code = ?error.code, "MCP HTTP connection ended with an error");
+                }
             }
         }
     }
@@ -222,6 +255,12 @@ async fn handle_http_request(
     jwks_cache: &tokio::sync::Mutex<crate::internal::oauth::JwksCache>,
     request: ParsedHttpRequest,
 ) -> HttpResponse {
+    if !http_origin_allowed(runtime.config, &request.headers) {
+        return http_json_response(
+            403,
+            json!({"error":"origin_forbidden", "message":"Origin is not allowed"}),
+        );
+    }
     if request.method == "GET"
         && request.path == crate::internal::mcp::oauth_metadata::PROTECTED_RESOURCE_METADATA_PATH
     {
@@ -255,6 +294,9 @@ async fn handle_http_request(
             return http_json_response(400, jsonrpc_error(Value::Null, -32700, "Parse error"));
         }
     };
+    if !valid_jsonrpc_request(&body) {
+        return http_json_response(400, jsonrpc_error(Value::Null, -32600, "Invalid Request"));
+    }
     let jwks = match jwks_cache
         .lock()
         .await
@@ -322,10 +364,15 @@ async fn handle_http_connection(
     runtime: &HttpServeRuntime<'_>,
     jwks_cache: &tokio::sync::Mutex<crate::internal::oauth::JwksCache>,
     mut stream: TcpStream,
+    timeouts: HttpConnectionTimeouts,
 ) -> Result<(), GatewayError> {
-    let response = match read_http_request(&mut stream).await {
-        Ok(request) => handle_http_request(runtime, jwks_cache, request).await,
-        Err(error) => http_json_response(
+    let response = match tokio::time::timeout(timeouts.read, read_http_request(&mut stream)).await {
+        Ok(Ok(request)) => handle_http_request(runtime, jwks_cache, request).await,
+        Err(_) => http_json_response(
+            408,
+            json!({"error":"request_timeout", "message":"HTTP request deadline expired"}),
+        ),
+        Ok(Err(error)) => http_json_response(
             400,
             json!({
                 "error": error.code,
@@ -333,7 +380,7 @@ async fn handle_http_connection(
             }),
         ),
     };
-    write_http_response(&mut stream, response).await
+    write_http_response_with_timeout(&mut stream, response, timeouts.write).await
 }
 
 fn http_connection_limit_reached(config: &RemoteMcpConfig, active_connections: usize) -> bool {
@@ -486,6 +533,69 @@ fn audit_unavailable_http_response(_error: GatewayError) -> HttpResponse {
     )
 }
 
+fn valid_jsonrpc_request(body: &Value) -> bool {
+    let Some(object) = body.as_object() else {
+        return false;
+    };
+    let Some(method) = object
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|method| !method.is_empty())
+    else {
+        return false;
+    };
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || object
+            .get("params")
+            .is_some_and(|params| !params.is_object())
+        || object.contains_key("result")
+        || object.contains_key("error")
+    {
+        return false;
+    }
+    match object.get("id") {
+        Some(id) => {
+            !method.starts_with("notifications/") && (id.is_string() || id.is_i64() || id.is_u64())
+        }
+        None => method.starts_with("notifications/"),
+    }
+}
+
+fn http_origin_allowed(config: &RemoteMcpConfig, headers: &BTreeMap<String, String>) -> bool {
+    let Some(origin) = headers.get("origin") else {
+        return true;
+    };
+    let Ok(origin) = url::Url::parse(origin) else {
+        return false;
+    };
+    if !matches!(origin.scheme(), "http" | "https")
+        || !origin.username().is_empty()
+        || origin.password().is_some()
+        || origin.path() != "/"
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+    {
+        return false;
+    }
+    if config
+        .resource
+        .as_ref()
+        .is_some_and(|resource| origin.origin() == resource.origin())
+    {
+        return true;
+    }
+    let Ok(bind) = config.bind_address.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    let local_host = origin.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    local_host && origin.port_or_known_default() == Some(bind.port())
+}
+
 #[derive(Debug)]
 struct ParsedHttpRequest {
     method: String,
@@ -514,6 +624,9 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, 
             return Err(invalid_http_request("HTTP request is too large"));
         }
         if let Some(index) = find_header_end(&buffer) {
+            if index + 4 > MAX_HTTP_HEADER_BYTES {
+                return Err(invalid_http_request("HTTP request headers are too large"));
+            }
             break index;
         }
         if buffer.len() > MAX_HTTP_HEADER_BYTES {
@@ -540,6 +653,12 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, 
         .next()
         .unwrap_or_default()
         .to_string();
+    if !path.starts_with('/')
+        || !matches!(request_parts.next(), Some("HTTP/1.1" | "HTTP/1.0"))
+        || request_parts.next().is_some()
+    {
+        return Err(invalid_http_request("HTTP request line is invalid"));
+    }
     let mut headers = BTreeMap::new();
     for line in lines {
         if line.trim().is_empty() {
@@ -548,7 +667,35 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, 
         let Some((name, value)) = line.split_once(':') else {
             return Err(invalid_http_request("HTTP header is malformed"));
         };
-        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            || value
+                .bytes()
+                .any(|byte| byte.is_ascii_control() && byte != b'\t')
+        {
+            return Err(invalid_http_request("HTTP header is invalid"));
+        }
+        if headers
+            .insert(name.to_ascii_lowercase(), value.trim().to_string())
+            .is_some()
+        {
+            return Err(invalid_http_request(
+                "Duplicate HTTP headers are not supported",
+            ));
+        }
+    }
+    if headers.contains_key("transfer-encoding") {
+        return Err(invalid_http_request(
+            "HTTP transfer-encoding is not supported",
+        ));
+    }
+    if headers
+        .get("content-length")
+        .is_some_and(|value| value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Err(invalid_http_request("HTTP content-length is invalid"));
     }
     let content_length = headers
         .get("content-length")
@@ -607,6 +754,16 @@ fn http_json_response(status: u16, body: Value) -> HttpResponse {
     }
 }
 
+async fn write_http_response_with_timeout(
+    stream: &mut TcpStream,
+    response: HttpResponse,
+    duration: Duration,
+) -> Result<(), GatewayError> {
+    tokio::time::timeout(duration, write_http_response(stream, response))
+        .await
+        .map_err(|_| io_error(std::io::Error::from(std::io::ErrorKind::TimedOut)))?
+}
+
 async fn write_http_response(
     stream: &mut TcpStream,
     mut response: HttpResponse,
@@ -643,6 +800,7 @@ const fn http_reason(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        408 => "Request Timeout",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
@@ -1843,6 +2001,157 @@ mod tests {
         // The request still has a received and terminal audit event for every refusal.
         assert_eq!(tail.events.len(), 10);
         Ok(())
+    }
+
+    async fn parse_wire_request(raw: Vec<u8>) -> Result<ParsedHttpRequest, GatewayError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(io_error)?;
+        let address = listener.local_addr().map_err(io_error)?;
+        let client = async {
+            let mut stream = TcpStream::connect(address).await.map_err(io_error)?;
+            stream.write_all(&raw).await.map_err(io_error)?;
+            stream.shutdown().await.map_err(io_error)
+        };
+        let server = async {
+            let (mut stream, _) = listener.accept().await.map_err(io_error)?;
+            read_http_request(&mut stream).await
+        };
+        let (sent, parsed) = tokio::join!(client, server);
+        sent?;
+        parsed
+    }
+
+    #[tokio::test]
+    async fn http_framing_rejects_ambiguous_lengths_and_oversized_terminated_headers()
+    -> Result<(), GatewayError> {
+        for request in [
+            "POST /mcp HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}".to_string(),
+            "POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_string(),
+            format!(
+                "POST /mcp HTTP/1.1\r\nX-Padding: {}\r\n\r\n",
+                "a".repeat(MAX_HTTP_HEADER_BYTES)
+            ),
+            "POST /mcp HTTP/1.1 EXTRA\r\n\r\n".to_string(),
+        ] {
+            assert!(parse_wire_request(request.into_bytes()).await.is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn listener_survives_slow_malformed_and_disconnected_clients()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let writer = test_writer().await?;
+        let backend = fake_backend();
+        let live_writer = LocalCandidateLiveWriter;
+        let live_config = LiveTradingConfig::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let config = RemoteMcpConfig {
+            bind_address: address.to_string(),
+            ..RemoteMcpConfig::default()
+        };
+        let runtime = HttpServeRuntime {
+            backend: &backend,
+            audit_writer: &writer,
+            live_config: &live_config,
+            live_writer: &live_writer,
+            live_limit_policy: None,
+            config: &config,
+            jwks_url: url::Url::parse("https://issuer.example/jwks")?,
+            jwks_client: crate::internal::oauth::JwksHttpClient::default(),
+            rate_limiter: crate::internal::mcp::http_server::HttpMcpRateLimiter::from_config(
+                &config,
+            ),
+        };
+        let cache = tokio::sync::Mutex::new(crate::internal::oauth::JwksCache::default());
+        let clients = async {
+            // A closed peer must not terminate the listener's accept loop.
+            drop(TcpStream::connect(address).await?);
+            for incomplete in [
+                b"POST /mcp HTTP/1.1\r\n".as_slice(),
+                b"POST /mcp HTTP/1.1\r\nContent-Length: 100\r\n\r\n{}".as_slice(),
+            ] {
+                let mut slow = TcpStream::connect(address).await?;
+                slow.write_all(incomplete).await?;
+                let mut response = Vec::new();
+                tokio::time::timeout(Duration::from_millis(500), slow.read_to_end(&mut response))
+                    .await??;
+                assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 408"));
+            }
+            for (request, status) in [
+                ("POST /mcp HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}".to_string(), 400),
+                ("GET /.well-known/oauth-protected-resource HTTP/1.1\r\nOrigin: https://attacker.example\r\n\r\n".to_string(), 403),
+                ("POST /mcp HTTP/1.1\r\nContent-Length: 2\r\n\r\n[]".to_string(), 400),
+                ("GET /.well-known/oauth-protected-resource HTTP/1.1\r\n\r\n".to_string(), 200),
+                (format!("GET /.well-known/oauth-protected-resource HTTP/1.1\r\nOrigin: http://localhost:{}\r\n\r\n", address.port()), 200),
+            ] {
+                let mut stream = TcpStream::connect(address).await?;
+                stream.write_all(request.as_bytes()).await?;
+                let mut response = Vec::new();
+                tokio::time::timeout(Duration::from_millis(500), stream.read_to_end(&mut response)).await??;
+                assert!(String::from_utf8_lossy(&response).starts_with(&format!("HTTP/1.1 {status}")), "{}", String::from_utf8_lossy(&response));
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        };
+        tokio::select! {
+            result = serve_http_listener(&runtime, &cache, listener,
+                HttpConnectionTimeouts {read:Duration::from_millis(30), write:Duration::from_millis(30)}) => {
+                result?;
+                Err("listener exited after client failure".into())
+            }
+            result = clients => result,
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_http_reader_cannot_hold_a_response_write_forever()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let client = TcpStream::connect(listener.local_addr()?).await?;
+        let (mut stream, _) = listener.accept().await?;
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            write_http_response_with_timeout(
+                &mut stream,
+                HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: vec![b'x'; 16 * 1024 * 1024],
+                },
+                Duration::from_millis(25),
+            ),
+        )
+        .await?;
+        assert!(result.is_err());
+        drop(client);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_jsonrpc_envelopes_and_foreign_origins_are_rejected() {
+        for body in [
+            json!([]),
+            json!({}),
+            json!({"jsonrpc":"1.0","id":1,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":null,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":true,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":[]}),
+        ] {
+            assert!(!valid_jsonrpc_request(&body));
+        }
+        let config = RemoteMcpConfig::default();
+        for origin in [
+            "null",
+            "https://attacker.example",
+            "http://localhost.attacker.example",
+            "http://localhost:9999",
+            "http://localhost:8080/path",
+        ] {
+            assert!(!http_origin_allowed(
+                &config,
+                &BTreeMap::from([("origin".to_string(), origin.to_string())])
+            ));
+        }
     }
 
     #[tokio::test]

@@ -90,16 +90,34 @@ impl JwksHttpClient {
             .error_for_status()
             .map_err(|_| jwks_error("JWKS endpoint returned an unsuccessful status"))?;
 
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|_| jwks_error("Unable to read JWKS response body"))?;
-        if bytes.len() > self.max_body_bytes {
-            return Err(jwks_error("JWKS response body is too large"));
-        }
+        let bytes = read_bounded_jwks_body(response, self.max_body_bytes).await?;
 
         serde_json::from_slice::<Jwks>(&bytes).map_err(|_| jwks_error("Unable to parse JWKS"))
     }
+}
+
+async fn read_bounded_jwks_body(
+    mut response: reqwest::Response,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, GatewayError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_body_bytes as u64)
+    {
+        return Err(jwks_error("JWKS response body is too large"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| jwks_error("Unable to read JWKS response body"))?
+    {
+        if chunk.len() > max_body_bytes.saturating_sub(bytes.len()) {
+            return Err(jwks_error("JWKS response body is too large"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 impl Default for JwksHttpClient {
@@ -199,6 +217,35 @@ mod tests {
     use crate::internal::domain::ErrorCode;
     use std::time::Duration as StdDuration;
     use url::Url;
+
+    #[tokio::test]
+    async fn oversized_chunked_jwks_is_rejected_without_waiting_for_body_end()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await?;
+            stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n01234567890123456789012345678901\r\n").await?;
+            std::future::pending::<()>().await;
+            Ok::<(), std::io::Error>(())
+        });
+        let response = reqwest::get(format!("http://{address}/jwks")).await?;
+        let result = tokio::time::timeout(
+            StdDuration::from_millis(500),
+            super::read_bounded_jwks_body(response, 16),
+        )
+        .await;
+        server.abort();
+        let error = result?.err().ok_or("oversized stream accepted")?;
+        assert!(error.message.contains("too large"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn rejects_non_https_jwks_url() {
