@@ -416,7 +416,8 @@ fn decimal_strings_enums_and_bounded_integers_are_validated()
 }
 
 #[test]
-fn collection_outputs_accept_arrays_and_reject_objects() -> Result<(), Box<dyn std::error::Error>> {
+fn collection_outputs_require_structured_objects_with_array_data()
+-> Result<(), Box<dyn std::error::Error>> {
     use serde_json::json;
     for name in [
         "ibkr_accounts_list",
@@ -432,12 +433,12 @@ fn collection_outputs_accept_arrays_and_reject_objects() -> Result<(), Box<dyn s
             .ok_or("tool")?;
         let validator = jsonschema::validator_for(&tool.output_schema)?;
         assert!(
-            validator.is_valid(&json!([])),
-            "{name} rejects its array result"
+            validator.is_valid(&json!({"data":[]})),
+            "{name} rejects its structured array result"
         );
         assert!(
-            !validator.is_valid(&json!({})),
-            "{name} advertises an object result"
+            !validator.is_valid(&json!({"data":{}})),
+            "{name} accepts object data for a collection"
         );
     }
     Ok(())
@@ -518,5 +519,130 @@ fn modifications_require_a_change_and_refuse_conflicting_fields()
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn stdio_structured_results_match_the_advertised_output_schemas()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::{Value, json};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let root = std::env::temp_dir().join(format!("ibkr-output-schema-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root)?;
+    for file in [
+        "accounts_success.json",
+        "positions_list.json",
+        "contracts_search_stock_etf.json",
+        "historical_bars.json",
+        "orders_list.json",
+        "executions_list.json",
+    ] {
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/cpapi")
+                .join(file),
+            root.join(file),
+        )?;
+    }
+    std::fs::write(root.join("portfolio_snapshot.json"), json!({"account_id":"DU1234567", "nested":[{"access_token":"synthetic-structured-output-secret"}]}).to_string())?;
+    let config = root.join("config.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "broker:\n  backend: fake\n  fixture_root: {}\nauth:\n  enabled_scopes: [ibkr:health:read, ibkr:accounts:read, ibkr:positions:read, ibkr:portfolio:read, ibkr:marketdata:read, ibkr:orders:read]\naudit:\n  sqlite_path: {}\n  hmac_secret_env: TEST_OUTPUT_SCHEMA_AUDIT_KEY\nsafety: {{}}\n",
+            root.display(),
+            root.join("audit.sqlite3").display()
+        ),
+    )?;
+    let cases = [
+        ("ibkr_health", json!({})),
+        ("ibkr_accounts_list", json!({})),
+        ("ibkr_account_summary", json!({"account_id":"DU1234567"})),
+        ("ibkr_portfolio_snapshot", json!({"account_id":"DU1234567"})),
+        ("ibkr_positions_list", json!({"account_id":"DU1234567"})),
+        ("ibkr_contracts_search", json!({"query":"AAPL"})),
+        (
+            "ibkr_historical_bars",
+            json!({"contract_id":"265598", "duration":"1d", "bar_size":"1min"}),
+        ),
+        ("ibkr_orders_list", json!({"account_id":"DU1234567"})),
+        ("ibkr_executions_list", json!({"account_id":"DU1234567"})),
+    ];
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+        .args([
+            "--config",
+            config.to_str().ok_or("config")?,
+            "mcp",
+            "serve",
+            "--transport",
+            "stdio",
+        ])
+        .env(
+            "TEST_OUTPUT_SCHEMA_AUDIT_KEY",
+            "synthetic-output-schema-key-at-least-32-bytes",
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or("stdin")?;
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0", "id":0, "method":"tools/list"})
+    )?;
+    for (index, (name, arguments)) in cases.iter().enumerate() {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0", "id":index+1, "method":"tools/call", "params":{"name":name, "arguments":arguments}})
+        )?;
+    }
+    drop(input);
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rendered = String::from_utf8(output.stdout)?;
+    assert!(!rendered.contains("synthetic-structured-output-secret"));
+    let responses = rendered
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(responses.len(), cases.len() + 1);
+    let advertised = responses[0]["result"]["tools"].as_array().ok_or("tools")?;
+    for (response, (name, _)) in responses[1..].iter().zip(&cases) {
+        let tool = advertised
+            .iter()
+            .find(|tool| tool["name"] == *name)
+            .ok_or("advertised tool")?;
+        assert_eq!(tool["outputSchema"]["type"], "object");
+        let structured = &response["result"]["structuredContent"];
+        assert!(
+            structured.is_object(),
+            "{name} has no structured object: {response}"
+        );
+        let validator = jsonschema::validator_for(&tool["outputSchema"])?;
+        assert!(
+            validator.is_valid(structured),
+            "{name}: {:?}",
+            validator.iter_errors(structured).collect::<Vec<_>>()
+        );
+        let legacy: Value = serde_json::from_str(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .ok_or("legacy text")?,
+        )?;
+        assert_eq!(structured["data"], legacy, "{name} changed legacy output");
+        assert!(!validator.is_valid(&json!({})), "{name} must require data");
+    }
+    assert_eq!(
+        responses[3]["result"]["structuredContent"]["data"]["nested"][0]["access_token"],
+        "[REDACTED]"
+    );
+    std::fs::remove_dir_all(root)?;
     Ok(())
 }

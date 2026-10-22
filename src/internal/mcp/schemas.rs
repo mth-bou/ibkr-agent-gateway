@@ -102,25 +102,31 @@ pub fn order_modify_input_schema(required: &[&str]) -> Value {
     schema
 }
 
-/// Creates a generic object output schema with redaction metadata.
+/// Creates a structured tool result schema for object-valued broker data.
 ///
-/// The metadata documents the output policy; it does not perform redaction.
+/// MCP requires structuredContent itself to be an object. The data member keeps
+/// that transport envelope consistent for both object and collection results.
+/// Redaction metadata documents the policy; it does not perform redaction.
 #[must_use]
 pub fn safe_output_schema() -> Value {
-    json!({
-        "type": "object",
-        "additionalProperties": true,
-        "x-redaction": "tokens,cookies,credentials,headers,local_paths"
-    })
+    structured_output_schema(json!({"type":"object", "additionalProperties":true}))
 }
 
-/// Creates an array output schema for tools returning collections.
+/// Creates a structured tool result schema for collection-valued broker data.
 #[must_use]
 pub fn safe_array_output_schema() -> Value {
+    structured_output_schema(
+        json!({"type":"array", "items":{"type":"object", "additionalProperties":true}}),
+    )
+}
+
+fn structured_output_schema(data: Value) -> Value {
     json!({
-        "type": "array",
-        "items": {"type":"object", "additionalProperties":true},
-        "x-redaction": "tokens,cookies,credentials,headers,local_paths"
+        "type":"object",
+        "properties":{"data":data},
+        "required":["data"],
+        "additionalProperties":false,
+        "x-redaction":"tokens,cookies,credentials,headers,local_paths"
     })
 }
 

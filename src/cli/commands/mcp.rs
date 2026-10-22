@@ -1065,15 +1065,14 @@ async fn handle_stdio_request(runtime: &StdioToolRuntime<'_>, request: &Value) -
             }),
         )),
         "tools/call" => Some(match call_tool(runtime, request).await {
-            Ok(value) => jsonrpc_result(
-                id,
-                json!({
-                    "content": [{
-                        "type": "text",
-                        "text": crate::internal::audit::redaction::scrub_json(value).0.to_string()
-                    }]
-                }),
-            ),
+            Ok(value) => {
+                let safe_value = crate::internal::audit::redaction::scrub_json(value).0;
+                jsonrpc_result(id, json!({
+                    "content":[{"type":"text", "text":safe_value.to_string()}],
+                    "structuredContent":{"data":safe_value},
+                    "isError":false
+                }))
+            }
             Err(error) => {
                 jsonrpc_error(id, -32000, &format!("{:?}: {}", error.code, error.message))
             }
