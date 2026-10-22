@@ -638,3 +638,48 @@ async fn concurrent_submits_cannot_share_one_approval() -> Result<(), Box<dyn st
     assert_eq!(writer.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn concurrent_live_writes_with_distinct_approvals_cannot_race_account_limits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let audit =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let request = live::live_submit_request()?;
+    let preview = create_order_preview(&request.order, AuditEventId::new(), None, None)?;
+    audit.append_order_preview(&preview, &request.order).await?;
+    audit.append_approval(&request.approval).await?;
+    let mut second_approval = request.approval.clone();
+    second_approval.approval_id = ibkr_agent_gateway::testing::approval::ApprovalId::new();
+    audit.append_approval(&second_approval).await?;
+    let writer = BlockingFirstWriter {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    };
+    let context = live_context_with_live_writer(&audit, request.order.account_id.clone(), &writer)?;
+    let scopes = ScopeSet::local_with_live([ORDERS_LIVE_SUBMIT])?;
+    let first_args = serde_json::json!({"account_id":request.order.account_id.as_str(),"preview_id":request.order.preview_id.as_uuid().to_string(),"approval_id":request.approval.approval_id.as_uuid().to_string(),"idempotency_key":"account-one"});
+    let mut second_args = first_args.clone();
+    second_args["approval_id"] =
+        serde_json::json!(second_approval.approval_id.as_uuid().to_string());
+    second_args["idempotency_key"] = serde_json::json!("account-two");
+    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(handle_live_submit(&context, &scopes, &first_args), async {
+            writer.entered.notified().await;
+            let result = handle_live_submit(&context, &scopes, &second_args).await;
+            writer.release.notify_one();
+            result
+        })
+    })
+    .await?;
+    first?;
+    assert_eq!(
+        second.err().map(|error| error.code),
+        Some(ErrorCode::LiveLimitRefused)
+    );
+    assert_eq!(writer.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Once the first receipt commits, a retry can acquire ownership and evaluate fresh counters.
+    handle_live_submit(&context, &scopes, &second_args).await?;
+    assert_eq!(writer.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    Ok(())
+}

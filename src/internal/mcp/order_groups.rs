@@ -217,7 +217,7 @@ pub async fn handle_live_bracket_submit(
         &approved_group.group,
     )
     .await?;
-    let request = LiveGroupSubmitRequest {
+    let mut request = LiveGroupSubmitRequest {
         group: approved_group.group,
         idempotency_key: idempotency_key.clone(),
         live_config: context.live_config.clone(),
@@ -243,6 +243,27 @@ pub async fn handle_live_bracket_submit(
             &approved_group.approvals,
         )
         .await?;
+    match group_limit_contexts(
+        context.backend,
+        context.audit_writer,
+        &account_id,
+        &context.live_limit_policy,
+        &request.group,
+    )
+    .await
+    {
+        Ok(contexts) => request.live_limit_contexts = contexts,
+        Err(error) => {
+            handle_pending_order_error(
+                context.audit_writer,
+                &idempotency_key,
+                &request_hash,
+                &error,
+            )
+            .await?;
+            return Err(error);
+        }
+    }
     let mut idempotency_store = IdempotencyStore::default();
     let lifecycle =
         match submit_live_group_order(request, context.live_group_writer, &mut idempotency_store)
@@ -498,12 +519,26 @@ async fn group_limit_contexts(
         if let (Some(existing), Some(prior)) = (&mut context.session_notional, &group_notional)
             && existing.currency == prior.currency
         {
-            existing.amount += prior.amount;
+            existing.amount = existing.amount.checked_add(prior.amount).ok_or_else(|| {
+                GatewayError::new(
+                    ErrorCode::LiveLimitRefused,
+                    "Bracket exposure exceeds decimal range",
+                    false,
+                    None,
+                )
+            })?;
         }
         if let Some(notional) = live_order_notional(order) {
             match &mut group_notional {
                 Some(total) if total.currency == notional.currency => {
-                    total.amount += notional.amount
+                    total.amount = total.amount.checked_add(notional.amount).ok_or_else(|| {
+                        GatewayError::new(
+                            ErrorCode::LiveLimitRefused,
+                            "Bracket exposure exceeds decimal range",
+                            false,
+                            None,
+                        )
+                    })?;
                 }
                 Some(_) => {}
                 None => group_notional = Some(notional),
@@ -515,9 +550,11 @@ async fn group_limit_contexts(
 }
 
 fn live_order_notional(order: &crate::internal::domain::ValidatedOrder) -> Option<Money> {
-    order.limit_price.as_ref().map(|limit_price| Money {
-        amount: limit_price.amount * order.quantity.value,
-        currency: limit_price.currency.clone(),
+    order.limit_price.as_ref().and_then(|limit_price| {
+        Some(Money {
+            amount: limit_price.amount.checked_mul(order.quantity.value)?,
+            currency: limit_price.currency.clone(),
+        })
     })
 }
 

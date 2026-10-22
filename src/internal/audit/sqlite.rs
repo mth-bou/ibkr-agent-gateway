@@ -237,6 +237,12 @@ impl SqliteAuditWriter {
             .execute(&pool)
             .await
             .map_err(|err| map_audit_error(err, "apply runtime control migration"))?;
+        query(include_str!(
+            "migrations/0007_live_execution_reservations.sql"
+        ))
+        .execute(&pool)
+        .await
+        .map_err(|err| map_audit_error(err, "apply live execution reservation migration"))?;
         ensure_order_idempotency_columns(&pool).await?;
 
         let last_chain_hash = load_last_chain_hash(&pool).await?;
@@ -885,9 +891,34 @@ impl SqliteAuditWriter {
                 return Err(approval_reservation_error());
             }
         }
+        if let Some(context) = recovery_context
+            && context.workflow == OrderIdempotencyWorkflow::Live
+        {
+            let hash = self.compute_account_id_hash(context.account_id.as_str())?;
+            let claim = query("INSERT OR IGNORE INTO live_execution_reservations(account_id_hash,idempotency_key) VALUES (?1,?2)")
+                .bind(hash.as_str()).bind(idempotency_key.as_str()).execute(&mut *tx).await.map_err(|err|map_audit_error(err,"reserve live account execution"))?;
+            if claim.rows_affected() != 1 {
+                return Err(GatewayError::new(
+                    ErrorCode::LiveLimitRefused,
+                    "Account has an unresolved live writer operation",
+                    true,
+                    Some(
+                        "Wait for completion or reconcile the existing broker operation"
+                            .to_string(),
+                    ),
+                ));
+            }
+        }
         query("INSERT INTO order_idempotency_records (idempotency_key, request_hash, result_hash, created_at, payload_json, status, updated_at, failure_json) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, NULL)")
             .bind(idempotency_key.as_str()).bind(request_hash).bind(now).bind(payload_json).bind("pending_writer").bind(now)
             .execute(&mut *tx).await.map_err(|err| map_audit_error(err, "insert pending order idempotency record"))?;
+        if let Some(context) = recovery_context {
+            let kind = match context.workflow {
+                OrderIdempotencyWorkflow::Paper => "paper",
+                OrderIdempotencyWorkflow::Live => "live",
+            };
+            query("UPDATE order_idempotency_records SET workflow_kind = ?1 WHERE idempotency_key = ?2").bind(kind).bind(idempotency_key.as_str()).execute(&mut *tx).await.map_err(|err|map_audit_error(err,"classify order workflow"))?;
+        }
         tx.commit()
             .await
             .map_err(|err| map_audit_error(err, "commit approval reservation"))?;
@@ -926,6 +957,11 @@ impl SqliteAuditWriter {
             .bind(idempotency_key.as_str()).bind(request_hash).bind("pending_writer").execute(&mut *tx).await
             .map_err(|err| map_audit_error(err, "delete pending workflow"))?;
         if deleted.rows_affected() == 1 {
+            query("DELETE FROM live_execution_reservations WHERE idempotency_key = ?1")
+                .bind(idempotency_key.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| map_audit_error(err, "release pre-writer account reservation"))?;
             query("DELETE FROM approval_reservations WHERE idempotency_key = ?1")
                 .bind(idempotency_key.as_str())
                 .execute(&mut *tx)
@@ -1148,6 +1184,9 @@ impl SqliteAuditWriter {
             ));
         }
 
+        if live_lifecycle.is_some() {
+            query("UPDATE order_idempotency_records SET workflow_kind = 'live' WHERE idempotency_key = ?1").bind(idempotency_key.as_str()).execute(&mut *tx).await.map_err(|err|map_audit_error(err,"classify completed live workflow"))?;
+        }
         if let Some(lifecycle) = live_lifecycle {
             let live_result = if lifecycle.status.is_terminal() {
                 query("DELETE FROM live_orders_pending WHERE account_id = ?1 AND broker_order_id = ?2")
@@ -1189,6 +1228,12 @@ impl SqliteAuditWriter {
                 return Err(map_audit_error(error, "mark approval consumed"));
             }
         }
+
+        query("DELETE FROM live_execution_reservations WHERE idempotency_key = ?1")
+            .bind(idempotency_key.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_audit_error(err, "release completed account reservation"))?;
 
         if let Err(error) = tx.commit().await {
             return Err(map_audit_error(error, "commit order workflow transaction"));
@@ -1396,7 +1441,7 @@ impl SqliteAuditWriter {
         session_currency: Option<&CurrencyCode>,
     ) -> Result<LiveRateCounts, GatewayError> {
         let rows = query(
-            "SELECT created_at, payload_json FROM order_idempotency_records WHERE status = ?1 ORDER BY created_at ASC",
+            "SELECT created_at, payload_json, workflow_kind FROM order_idempotency_records WHERE status = ?1 ORDER BY created_at ASC",
         )
         .bind("submitted")
         .fetch_all(&self.pool)
@@ -1413,6 +1458,45 @@ impl SqliteAuditWriter {
             let payload_json = row
                 .try_get::<String, _>("payload_json")
                 .map_err(|err| map_audit_error(err, "decode idempotency payload_json"))?;
+            let kind: Option<String> = row
+                .try_get("workflow_kind")
+                .map_err(|err| map_audit_error(err, "decode workflow kind"))?;
+            let payload: serde_json::Value = serde_json::from_str(&payload_json).map_err(|_| {
+                GatewayError::new(
+                    ErrorCode::AuditWriteFailed,
+                    "Invalid historical workflow payload",
+                    false,
+                    None,
+                )
+            })?;
+            if kind.as_deref() == Some("paper")
+                || (kind.is_none() && payload.get("execution_correlation").is_none())
+            {
+                continue;
+            }
+            if let Ok(group) = serde_json::from_value::<crate::internal::domain::OrderGroupLifecycle>(
+                payload.clone(),
+            ) {
+                if group.account_id == *account_id {
+                    if session_currency.is_some() {
+                        return Err(GatewayError::new(
+                            ErrorCode::LiveLimitRefused,
+                            "Grouped historical live notional cannot be reconstructed",
+                            false,
+                            Some(
+                                "Reconcile group exposure before bounded live trading".to_string(),
+                            ),
+                        ));
+                    }
+                    let count = u32::try_from(group.broker_order_ids.len()).unwrap_or(u32::MAX);
+                    counts.submitted_in_session = counts.submitted_in_session.saturating_add(count);
+                    if window_start.is_none_or(|start| created_at >= start) {
+                        counts.submitted_in_window =
+                            counts.submitted_in_window.saturating_add(count);
+                    }
+                }
+                continue;
+            }
             let Ok(lifecycle) = serde_json::from_str::<LiveOrderLifecycleRecord>(&payload_json)
             else {
                 continue;
@@ -1424,7 +1508,7 @@ impl SqliteAuditWriter {
             if let (Some(currency), Some(notional)) = (session_currency, lifecycle.notional)
                 && &notional.currency == currency
             {
-                add_session_notional(&mut counts, notional);
+                add_session_notional(&mut counts, notional)?;
             }
             if window_start.is_none_or(|start| created_at >= start) {
                 counts.submitted_in_window = counts.submitted_in_window.saturating_add(1);
@@ -1434,11 +1518,21 @@ impl SqliteAuditWriter {
     }
 }
 
-fn add_session_notional(counts: &mut LiveRateCounts, notional: Money) {
+fn add_session_notional(counts: &mut LiveRateCounts, notional: Money) -> Result<(), GatewayError> {
     match &mut counts.session_notional {
-        Some(total) => total.amount += notional.amount,
+        Some(total) => {
+            total.amount = total.amount.checked_add(notional.amount).ok_or_else(|| {
+                GatewayError::new(
+                    ErrorCode::LiveLimitRefused,
+                    "Historical live notional exceeds decimal range",
+                    false,
+                    None,
+                )
+            })?
+        }
         None => counts.session_notional = Some(notional),
     }
+    Ok(())
 }
 
 async fn rollback_audit_transaction(pool: &SqlitePool) {
@@ -1495,6 +1589,7 @@ async fn ensure_order_idempotency_columns(pool: &SqlitePool) -> Result<(), Gatew
         ("status", "TEXT NOT NULL DEFAULT 'submitted'"),
         ("updated_at", "INTEGER"),
         ("failure_json", "TEXT"),
+        ("workflow_kind", "TEXT"),
     ] {
         if !sqlite_table_has_column(pool, "order_idempotency_records", name).await? {
             let sql =

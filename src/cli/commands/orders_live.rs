@@ -77,7 +77,7 @@ pub async fn submit(
         &mut live_limit_context,
     )
     .await?;
-    let request = LiveSubmitRequest {
+    let mut request = LiveSubmitRequest {
         order: preview_record.validated_order,
         approval,
         idempotency_key: idempotency_key.clone(),
@@ -89,7 +89,7 @@ pub async fn submit(
         migration_checklist: migration_checklist(gates.acknowledge_migration),
     };
     let mut idempotency_store = IdempotencyStore::default();
-    let policy_registry = StaticPolicyRegistry::single(live_policy);
+    let policy_registry = StaticPolicyRegistry::single(live_policy.clone());
     let recovery_context = OrderIdempotencyRecoveryContext {
         workflow: OrderIdempotencyWorkflow::Live,
         operation: OrderIdempotencyOperation::Submit,
@@ -104,6 +104,17 @@ pub async fn submit(
             std::slice::from_ref(&request.approval),
         )
         .await?;
+    if let Err(error) = apply_live_rate_counters(
+        audit_writer,
+        &request.order.account_id,
+        &live_policy,
+        &mut request.live_limit_context,
+    )
+    .await
+    {
+        handle_pending_order_error(audit_writer, &idempotency_key, &request_hash, &error).await?;
+        return Err(error);
+    }
     let result = match submit_live_order(
         request,
         runtime.writer,

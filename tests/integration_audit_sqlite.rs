@@ -513,3 +513,43 @@ async fn durable_kill_switch_is_shared_with_an_existing_runtime_and_survives_rec
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn paper_receipts_never_consume_the_live_session_budget()
+-> Result<(), Box<dyn std::error::Error>> {
+    let writer =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let account = AccountId::from_static("DU1234567");
+    let payload = json!({"account_id":account.as_str(),"broker_order_id":"paper-1","status":"submitted","updated_at":"2026-05-01T00:00:00Z"});
+    writer
+        .insert_order_idempotency(&IdempotencyKey::new("paper-history")?, "hash", &payload)
+        .await?;
+    let counts = writer.live_rate_counts(&account, None).await?;
+    assert_eq!(counts.submitted_in_session, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn persisted_notional_overflow_is_a_refusal_instead_of_a_process_panic()
+-> Result<(), Box<dyn std::error::Error>> {
+    let writer =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let account = AccountId::from_static("U1234567");
+    for (key, amount) in [
+        ("large-one", rust_decimal::Decimal::MAX.to_string()),
+        ("large-two", "1".to_string()),
+    ] {
+        let payload = json!({"account_id":account.as_str(),"broker_order_id":key,"status":"submitted","notional":{"amount":amount,"currency":"USD"},"execution_correlation":null,"updated_at":"2026-05-01T00:00:00Z"});
+        writer
+            .insert_order_idempotency(&IdempotencyKey::new(key)?, "hash", &payload)
+            .await?;
+    }
+    let currency = ibkr_agent_gateway::prelude::CurrencyCode::new("USD").ok_or("currency")?;
+    assert!(
+        writer
+            .live_rate_counts_with_session_currency(&account, None, Some(&currency))
+            .await
+            .is_err()
+    );
+    Ok(())
+}

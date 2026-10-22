@@ -135,7 +135,7 @@ pub async fn handle_live_submit(
         )
         .await?;
     }
-    let request = LiveSubmitRequest {
+    let mut request = LiveSubmitRequest {
         order: preview_record.validated_order,
         approval,
         idempotency_key: idempotency_key.clone(),
@@ -162,6 +162,29 @@ pub async fn handle_live_submit(
         )
         .await?;
 
+    if let Some(policy_id) = context.live_config.risk_policy_id.as_deref() {
+        let prepared = async {
+            let policy = context.policy_registry.load_policy(policy_id).await?;
+            apply_live_rate_counters(
+                context.audit_writer,
+                &request.order.account_id,
+                &policy,
+                &mut request.live_limit_context,
+            )
+            .await
+        }
+        .await;
+        if let Err(error) = prepared {
+            handle_pending_order_error(
+                context.audit_writer,
+                &idempotency_key,
+                &request_hash,
+                &error,
+            )
+            .await?;
+            return Err(error);
+        }
+    }
     let result = match submit_live_order_without_local_idempotency(
         request,
         context.writer,
@@ -343,7 +366,7 @@ pub async fn handle_live_modify(
         .await?;
     }
 
-    let request = LiveModifyRequest {
+    let mut request = LiveModifyRequest {
         account_id: account_id.clone(),
         broker_order_id: broker_order_id.clone(),
         changes,
@@ -373,6 +396,29 @@ pub async fn handle_live_modify(
         )
         .await?;
 
+    if let Some(policy_id) = context.live_config.risk_policy_id.as_deref() {
+        let prepared = async {
+            let policy = context.policy_registry.load_policy(policy_id).await?;
+            apply_live_rate_counters(
+                context.audit_writer,
+                &request.approved_order.account_id,
+                &policy,
+                &mut request.live_limit_context,
+            )
+            .await
+        }
+        .await;
+        if let Err(error) = prepared {
+            handle_pending_order_error(
+                context.audit_writer,
+                &idempotency_key,
+                &request_hash,
+                &error,
+            )
+            .await?;
+            return Err(error);
+        }
+    }
     let result = match modify_live_order_without_local_idempotency(
         request,
         context.writer,
