@@ -393,7 +393,7 @@ pub enum OrdersCommand {
         /// Simulate the required live submit scope.
         #[arg(long, default_value_t = false)]
         live_scope: bool,
-        /// Simulate an open kill switch.
+        /// Deprecated: use kill-switch open --reason before this command.
         #[arg(long, default_value_t = false)]
         open_kill_switch: bool,
         /// Acknowledge the paper-to-live checklist.
@@ -420,7 +420,7 @@ pub enum OrdersCommand {
         /// Simulate the required live cancel scope.
         #[arg(long, default_value_t = false)]
         live_scope: bool,
-        /// Simulate an open kill switch.
+        /// Deprecated: use kill-switch open --reason before this command.
         #[arg(long, default_value_t = false)]
         open_kill_switch: bool,
         /// Acknowledge the paper-to-live checklist.

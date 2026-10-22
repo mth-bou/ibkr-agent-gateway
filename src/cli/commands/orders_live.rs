@@ -35,6 +35,7 @@ pub async fn submit(
     gates: LiveCommandGates,
     json: bool,
 ) -> Result<(), GatewayError> {
+    validate_live_command_flags(gates)?;
     let audit_writer = runtime.audit_writer;
     let account_id = parse_account_id(account)?;
     let approval_id = ApprovalId::parse(approval_id)?;
@@ -152,6 +153,7 @@ pub async fn cancel(
     gates: LiveCommandGates,
     json: bool,
 ) -> Result<(), GatewayError> {
+    validate_live_command_flags(gates)?;
     let audit_writer = runtime.audit_writer;
     let account_id = parse_account_id(account)?;
     let Some(broker_order_id) = BrokerOrderId::new(broker_order_id) else {
@@ -230,6 +232,43 @@ pub struct LiveCommandGates {
     pub open_kill_switch: bool,
     /// Paper-to-live checklist acknowledgement.
     pub acknowledge_migration: bool,
+}
+
+fn validate_live_command_flags(gates: LiveCommandGates) -> Result<(), GatewayError> {
+    if gates.open_kill_switch {
+        return Err(GatewayError::new(
+            ErrorCode::ConfigInvalid,
+            "--open-kill-switch is deprecated; it cannot override the durable operator gate",
+            false,
+            Some(
+                "Run kill-switch open --reason before live commands and omit --open-kill-switch"
+                    .to_string(),
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod legacy_gate_flag_tests {
+    use super::*;
+    #[test]
+    fn obsolete_open_flag_is_refused_instead_of_silently_overriding_operator_state() {
+        let mut flags = LiveCommandGates {
+            enable_live: true,
+            live_scope: true,
+            open_kill_switch: true,
+            acknowledge_migration: true,
+        };
+        assert_eq!(
+            validate_live_command_flags(flags)
+                .err()
+                .map(|error| error.code),
+            Some(ErrorCode::ConfigInvalid)
+        );
+        flags.open_kill_switch = false;
+        assert!(validate_live_command_flags(flags).is_ok());
+    }
 }
 
 /// Runtime dependencies for live order CLI commands.
