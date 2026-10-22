@@ -104,6 +104,7 @@ todo = "deny"
 dbg_macro = "deny"
 
 [dev-dependencies]
+jsonschema = { version = "0.60", default-features = false }
 tokio.workspace = true
 wiremock.workspace = true
 

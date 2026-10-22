@@ -1,7 +1,10 @@
 //! MCP tool registry.
 
 use super::{
-    schemas::{ToolSchema, object_schema, safe_output_schema},
+    schemas::{
+        ToolSchema, object_schema, object_schema_with_optional, safe_array_output_schema,
+        safe_output_schema,
+    },
     tools::{
         approvals::approvals_create_schema,
         order_groups::{
@@ -171,8 +174,8 @@ fn base_broker_tool_schemas() -> &'static [ToolSchema] {
             ),
             tool("ibkr_executions_list", ORDERS_READ, &["account_id"]),
             tool("ibkr_limits_status", RISK_READ, &["account_id"]),
-            tool("ibkr_audit_tail", AUDIT_READ, &["limit"]),
-            tool("ibkr_audit_export", AUDIT_EXPORT, &["limit"]),
+            tool("ibkr_audit_tail", AUDIT_READ, &[]),
+            tool("ibkr_audit_export", AUDIT_EXPORT, &[]),
         ]
     })
 }
@@ -203,7 +206,23 @@ fn tool(name: &str, scope: &str, required: &[&str]) -> ToolSchema {
     ToolSchema {
         name: name.to_string(),
         scope: scope.to_string(),
-        input_schema: object_schema(required),
-        output_schema: safe_output_schema(),
+        input_schema: match name {
+            "ibkr_orders_history" => {
+                object_schema_with_optional(required, &["from", "to", "status", "limit"])
+            }
+            "ibkr_audit_tail" | "ibkr_audit_export" => {
+                object_schema_with_optional(required, &["limit"])
+            }
+            _ => object_schema(required),
+        },
+        output_schema: match name {
+            "ibkr_accounts_list"
+            | "ibkr_positions_list"
+            | "ibkr_contracts_search"
+            | "ibkr_historical_bars"
+            | "ibkr_orders_list"
+            | "ibkr_executions_list" => safe_array_output_schema(),
+            _ => safe_output_schema(),
+        },
     }
 }

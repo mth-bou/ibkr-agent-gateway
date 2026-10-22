@@ -1,6 +1,6 @@
 //! Audit MCP tool names and helpers.
 
-use super::super::schemas::{ToolSchema, object_schema, safe_output_schema};
+use super::super::schemas::{ToolSchema, object_schema_with_optional, safe_output_schema};
 use crate::internal::auth::{AUDIT_EXPORT, AUDIT_READ};
 
 /// Audit tail tool.
@@ -14,7 +14,7 @@ pub fn audit_tail_schema() -> ToolSchema {
     ToolSchema {
         name: AUDIT_TAIL_TOOL.to_string(),
         scope: AUDIT_READ.to_string(),
-        input_schema: object_schema(&["limit"]),
+        input_schema: object_schema_with_optional(&[], &["limit"]),
         output_schema: safe_output_schema(),
     }
 }
@@ -25,7 +25,7 @@ pub fn audit_export_schema() -> ToolSchema {
     ToolSchema {
         name: AUDIT_EXPORT_TOOL.to_string(),
         scope: AUDIT_EXPORT.to_string(),
-        input_schema: object_schema(&["limit"]),
+        input_schema: object_schema_with_optional(&[], &["limit"]),
         output_schema: safe_output_schema(),
     }
 }
