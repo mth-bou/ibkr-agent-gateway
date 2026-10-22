@@ -331,8 +331,14 @@ async fn stdio_uses_the_selected_real_paper_writer_and_refuses_simulated_bracket
     let directory = std::env::temp_dir().join(format!("ibkr-stdio-paper-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&directory)?;
     let config = directory.join("config.yaml");
-    std::fs::write(&config,format!("broker:\n  backend: client_portal_gateway\n  base_url: {}/\nauth:\n  enabled_scopes: [ibkr:health:read, ibkr:orders:paper:cancel, ibkr:orders:paper:submit]\naudit:\n  sqlite_path: {}\n  hmac_secret_env: IBKR_PAPER_CLI_TEST_SECRET\npaper_trading:\n  enabled: true\n  allowed_accounts: [DU1234567]\n",server.uri(),directory.join("audit.db").display()).replace("\n","
-"))?;
+    std::fs::write(
+        &config,
+        format!(
+            "broker:\n  backend: client_portal_gateway\n  base_url: {}/\nauth:\n  enabled_scopes: [ibkr:health:read, ibkr:orders:paper:cancel, ibkr:orders:paper:submit]\naudit:\n  sqlite_path: {}\n  hmac_secret_env: IBKR_PAPER_CLI_TEST_SECRET\npaper_trading:\n  enabled: true\n  allowed_accounts: [DU1234567]\n",
+            server.uri(),
+            directory.join("audit.db").display()
+        ),
+    )?;
     let requests = [
         serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ibkr_paper_order_cancel","arguments":{"account_id":"DU1234567","broker_order_id":"paper-transport","idempotency_key":"stdio-real-paper"}}}),
         serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ibkr_paper_bracket_order_submit","arguments":{"account_id":"DU1234567","parent_approval_id":uuid::Uuid::new_v4().to_string(),"take_profit_approval_id":uuid::Uuid::new_v4().to_string(),"stop_loss_approval_id":uuid::Uuid::new_v4().to_string(),"idempotency_key":"no-simulated-group"}}}),
@@ -342,12 +348,7 @@ async fn stdio_uses_the_selected_real_paper_writer_and_refuses_simulated_bracket
         .map(serde_json::Value::to_string)
         .collect::<Vec<_>>()
         .join("\n")
-        .replace(
-            "\n", "
-",
-        )
-        + "
-";
+        + "\n";
     let output =
         tokio::task::spawn_blocking(move || -> Result<std::process::Output, std::io::Error> {
             use std::io::Write;
@@ -392,8 +393,9 @@ async fn stdio_uses_the_selected_real_paper_writer_and_refuses_simulated_bracket
             .ok_or("MCP text")?,
     )?;
     assert_eq!(first["broker_order_id"], "paper-transport");
+    assert_eq!(responses[1]["result"]["isError"], true);
     assert!(
-        responses[1]["error"]["message"]
+        responses[1]["result"]["content"][0]["text"]
             .as_str()
             .ok_or("MCP refusal")?
             .contains("BrokerCapabilityUnavailable")

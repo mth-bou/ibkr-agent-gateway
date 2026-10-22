@@ -1088,14 +1088,51 @@ async fn handle_stdio_request(runtime: &StdioToolRuntime<'_>, request: &Value) -
         "tools/call" => Some(match call_tool(runtime, request).await {
             Ok(value) => {
                 let safe_value = crate::internal::audit::redaction::scrub_json(value).0;
-                jsonrpc_result(id, json!({
-                    "content":[{"type":"text", "text":safe_value.to_string()}],
-                    "structuredContent":{"data":safe_value},
-                    "isError":false
-                }))
+                jsonrpc_result(
+                    id,
+                    json!({
+                        "content":[{"type":"text", "text":safe_value.to_string()}],
+                        "structuredContent":{"data":safe_value},
+                        "isError":false
+                    }),
+                )
             }
             Err(error) => {
-                jsonrpc_error(id, -32000, &format!("{:?}: {}", error.code, error.message))
+                let message = crate::internal::audit::redaction::scrub_text(&format!(
+                    "{:?}: {}",
+                    error.code, error.message
+                ));
+                let name = request["params"]["name"]
+                    .as_str()
+                    .unwrap_or("<missing-tool-name>");
+                let empty_arguments = json!({});
+                let arguments = request["params"]
+                    .get("arguments")
+                    .unwrap_or(&empty_arguments);
+                if matches!(
+                    error.code,
+                    ErrorCode::AuditWriteFailed
+                        | ErrorCode::AuditChainInvalid
+                        | ErrorCode::OutputUnsafe
+                ) {
+                    jsonrpc_error(id, -32603, &message)
+                } else if matches!(
+                    error.code,
+                    ErrorCode::AuthMissingScope | ErrorCode::AuditReadForbidden
+                ) {
+                    jsonrpc_error(id, -32000, &message)
+                } else if crate::internal::mcp::registry::find_local_tool_schema(name).is_none()
+                    || crate::internal::mcp::registry::validate_tool_arguments(name, arguments)
+                        .is_err()
+                {
+                    jsonrpc_error(id, -32602, &message)
+                } else {
+                    // Valid tool invocations report execution failures as MCP results.
+                    jsonrpc_result(
+                        id,
+                        json!({"isError":true, "content":[{"type":"text", "text":message}]}),
+                    )
+                }
             }
         }),
         _ => Some(jsonrpc_error(id, -32601, "Method not found")),
@@ -2501,6 +2538,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_distinguishes_protocol_errors_from_business_and_broker_failures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let writer = test_writer().await?;
+        let backend = fake_backend();
+        let scopes = ScopeSet::local_with_paper([
+            HEALTH_READ,
+            crate::internal::auth::MARKETDATA_READ,
+            ORDERS_PREVIEW,
+            APPROVALS_CREATE,
+            crate::internal::auth::PORTFOLIO_READ,
+        ])?;
+        for (name, arguments) in [
+            ("synthetic_unknown_tool", json!({})),
+            (
+                "ibkr_order_preview",
+                json!({"account_id":"DU1234567", "quantity":2}),
+            ),
+        ] {
+            let response = stdio_request(&backend, &writer, &scopes,
+                &json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name, "arguments":arguments}})).await.ok_or("response")?;
+            assert_eq!(response["error"]["code"], -32602, "{name}");
+            assert!(response.get("result").is_none());
+        }
+        for (name, arguments, code) in [
+            (
+                "ibkr_contract_resolve",
+                json!({"symbol":"AMBIG"}),
+                "InputAmbiguousContract",
+            ),
+            (
+                "ibkr_approvals_create",
+                json!({"account_id":"DU1234567", "preview_id":OrderPreviewId::new().as_uuid().to_string()}),
+                "PaperApprovalRequired",
+            ),
+        ] {
+            let response = stdio_request(&backend, &writer, &scopes,
+                &json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name, "arguments":arguments}})).await.ok_or("response")?;
+            assert!(response.get("error").is_none(), "{response}");
+            assert_eq!(response["result"]["isError"], true);
+            assert!(
+                response["result"]["content"][0]["text"]
+                    .as_str()
+                    .ok_or("text")?
+                    .contains(code)
+            );
+        }
+        let unavailable = FakeBackend::new(FakeFixtureStore::new(
+            "/home/synthetic-broker-error-private-path",
+        ));
+        let response = stdio_request(&unavailable, &writer, &scopes,
+            &json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"ibkr_account_summary", "arguments":{"account_id":"DU1234567"}}})).await.ok_or("response")?;
+        assert_eq!(response["result"]["isError"], true);
+        assert!(response.get("error").is_none());
+        assert!(!serde_json::to_string(&response)?.contains("synthetic-broker-error-private-path"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn tools_list_only_advertises_locally_enabled_scopes() -> Result<(), GatewayError> {
         let writer = test_writer().await?;
         let backend = fake_backend();
@@ -2741,7 +2836,10 @@ mod tests {
             )
         })?;
 
-        let message = response["error"]["message"].as_str().unwrap_or_default();
+        assert_eq!(response["result"]["isError"], true);
+        let message = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
         assert!(message.contains("PaperApprovalRequired"));
         let tail = writer.tail_verified(AuditTailRequest::new(10)).await?;
         assert_eq!(tail.events.len(), 2);
