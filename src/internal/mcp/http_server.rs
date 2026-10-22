@@ -2,7 +2,7 @@
 
 use super::{
     http_auth::{
-        RemoteMcpAuthVerifier, authorize_remote_request_with_verifier,
+        RemoteMcpAuthVerifier, authorize_remote_request_with_verifier, bearer_token,
         with_resource_metadata_challenge,
     },
     oauth_metadata::{is_protected_resource_metadata_path, protected_resource_metadata},
@@ -328,16 +328,7 @@ pub fn protected_resource_metadata_response(config: &RemoteMcpConfig) -> HttpMcp
 }
 
 fn has_structurally_valid_bearer_jwt(headers: &BTreeMap<String, String>) -> bool {
-    let Some(header) = header_value(headers, AUTHORIZATION_HEADER) else {
-        return true;
-    };
-    let Some(token) = header
-        .strip_prefix("Bearer ")
-        .or_else(|| header.strip_prefix("bearer "))
-    else {
-        return true;
-    };
-    token.split('.').count() == 3
+    bearer_token(headers).is_none_or(|token| token.split('.').count() == 3)
 }
 
 fn bearer_token_invalid_response(config: &RemoteMcpConfig) -> HttpMcpResponse {

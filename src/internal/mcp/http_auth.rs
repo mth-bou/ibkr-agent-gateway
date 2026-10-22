@@ -140,8 +140,10 @@ pub fn require_bearer_token<'a>(
 ) -> Result<&'a str, HttpMcpResponse> {
     let token =
         bearer_token(headers).ok_or_else(|| auth_error_response(config, missing_token()))?;
-    let segments: Vec<_> = token.split('.').collect();
-    if segments.len() != 3 || segments.iter().any(|segment| segment.is_empty()) {
+    let mut segments = token.split('.');
+    if !(0..3).all(|_| segments.next().is_some_and(|part| !part.is_empty()))
+        || segments.next().is_some()
+    {
         return Err(auth_error_response(
             config,
             GatewayError::new(
@@ -155,15 +157,19 @@ pub fn require_bearer_token<'a>(
     Ok(token)
 }
 
-fn bearer_token(headers: &BTreeMap<String, String>) -> Option<&str> {
+pub(super) fn bearer_token(headers: &BTreeMap<String, String>) -> Option<&str> {
     let value = headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
         .map(|(_, value)| value.as_str())?;
-    value
-        .strip_prefix("Bearer ")
-        .or_else(|| value.strip_prefix("bearer "))
-        .filter(|token| !token.trim().is_empty())
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return None;
+    }
+    // RFC 6750 allows one or more SP bytes after the case-insensitive scheme.
+    // Whitespace inside a credential is never a second token or a separator.
+    let token = token.trim_start_matches(' ');
+    (!token.is_empty() && !token.bytes().any(|byte| byte.is_ascii_whitespace())).then_some(token)
 }
 
 fn auth_error_response(config: &RemoteMcpConfig, error: GatewayError) -> HttpMcpResponse {
