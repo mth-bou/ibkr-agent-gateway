@@ -175,13 +175,22 @@ async fn submit_live_order_inner(
 
     let mut consumed_approval = request.approval.clone();
     consumed_approval.status = ApprovalStatus::Consumed;
-    let notional = live_order_notional(&request.order);
+    let status =
+        LiveOrderLifecycleStatus::from_submit_receipt_status(receipt.broker_status.as_deref());
+    let notional = if matches!(
+        status,
+        LiveOrderLifecycleStatus::Refused | LiveOrderLifecycleStatus::Cancelled
+    ) {
+        None
+    } else {
+        live_order_notional(&request.order)
+    };
 
     let result = LiveSubmitResult {
         lifecycle: LiveOrderLifecycleRecord {
             account_id: request.order.account_id,
             broker_order_id: receipt.broker_order_id,
-            status: LiveOrderLifecycleStatus::Submitted,
+            status,
             notional,
             execution_correlation: None,
             updated_at: now,
@@ -196,13 +205,15 @@ async fn submit_live_order_inner(
 }
 
 fn live_order_notional(order: &ValidatedOrder) -> Option<crate::internal::domain::Money> {
-    order
-        .limit_price
-        .as_ref()
-        .map(|limit_price| crate::internal::domain::Money {
-            amount: limit_price.amount * order.quantity.value,
-            currency: limit_price.currency.clone(),
-        })
+    order.limit_price.as_ref().and_then(|limit_price| {
+        limit_price
+            .amount
+            .checked_mul(order.quantity.value)
+            .map(|amount| crate::internal::domain::Money {
+                amount,
+                currency: limit_price.currency.clone(),
+            })
+    })
 }
 
 fn live_limit_error(refusals: &[RiskRefusal]) -> GatewayError {

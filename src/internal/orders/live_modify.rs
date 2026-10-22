@@ -246,13 +246,15 @@ fn live_error(code: ErrorCode, message: &str, user_action: &str) -> GatewayError
 }
 
 fn live_order_notional(order: &ValidatedOrder) -> Option<crate::internal::domain::Money> {
-    order
-        .limit_price
-        .as_ref()
-        .map(|limit_price| crate::internal::domain::Money {
-            amount: limit_price.amount * order.quantity.value,
-            currency: limit_price.currency.clone(),
-        })
+    order.limit_price.as_ref().and_then(|limit_price| {
+        limit_price
+            .amount
+            .checked_mul(order.quantity.value)
+            .map(|amount| crate::internal::domain::Money {
+                amount,
+                currency: limit_price.currency.clone(),
+            })
+    })
 }
 
 fn live_limit_error(refusals: &[RiskRefusal]) -> GatewayError {

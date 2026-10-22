@@ -109,6 +109,17 @@ impl LiveOrderLifecycleStatus {
         matches!(self, Self::Filled | Self::Cancelled | Self::Refused)
     }
 
+    /// Preserves terminal broker submit outcomes; unknown responses await reconciliation.
+    #[must_use]
+    pub fn from_submit_receipt_status(broker_status: Option<&str>) -> Self {
+        match broker_status.map(normalize_broker_status).as_deref() {
+            Some("filled") => Self::Filled,
+            Some("cancelled" | "canceled" | "apicancelled") => Self::Cancelled,
+            Some("rejected" | "refused" | "inactive") => Self::Refused,
+            Some(_) | None => Self::Submitted,
+        }
+    }
+
     /// Converts a read-only broker status into the live lifecycle model.
     #[must_use]
     pub const fn from_read_only_order_status(status: ReadOnlyOrderStatus) -> Self {
