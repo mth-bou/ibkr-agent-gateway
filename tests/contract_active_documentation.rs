@@ -51,6 +51,11 @@ fn roadmap_links_resolve_in_the_checkout() -> Result<(), Box<dyn std::error::Err
         "specs/011-sidecar-network-daemon/tasks.md",
         "specs/011-sidecar-network-daemon/validation.md",
         "specs/010-correctness-readiness/validation.md",
+        "specs/012-provider-qualification/spec.md",
+        "specs/012-provider-qualification/plan.md",
+        "specs/012-provider-qualification/tasks.md",
+        "specs/012-provider-qualification/validation.md",
+        "specs/000-project-roadmap/contracts/provider-compatibility.md",
     ] {
         check_links(document)?;
     }

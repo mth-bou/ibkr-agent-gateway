@@ -1,7 +1,8 @@
 # Implementation Plan: IBKR Agent Gateway Roadmap
 
 **Updated**: 2026-10-22 | **Spec**: [spec.md](spec.md)
-**Latest local delivery**: [011 sidecar network daemon](../011-sidecar-network-daemon/tasks.md),
+**Latest local delivery**: [012 provider qualification preparation](../012-provider-qualification/tasks.md),
+following [011 sidecar network daemon](../011-sidecar-network-daemon/tasks.md),
 building on [010 correctness and readiness](../010-correctness-readiness/tasks.md).
 Operational qualification remains open in [tasks.md](tasks.md).
 
@@ -16,6 +17,9 @@ checks record the delivered local code and tests at that phase. They do not
 prove a real IBKR connection, successful broker trading, deployed OAuth, a
 deployed sidecar topology, or interoperability with an external provider today.
 Spec 010 tracks corrections found during the October 2026 codebase review.
+Spec 012 corrects client/OAuth interoperability and adds independent MCP SDK
+tests and an optional HTTPS diagnostic. External sessions are deferred because
+no remote service is deployed; local stdio needs no such deployment.
 Spec 011 delivers and locally exercises the authenticated read-only network
 sidecar, including actual CLI processes against mock CPAPI.
 
@@ -27,8 +31,8 @@ sidecar, including actual CLI processes against mock CPAPI.
   schemas; Clap for CLI; `rust_decimal` for financial arithmetic; `time` for
   timestamps; SQLite through SQLx for audit and durable workflow state.
 - OAuth RS256 verification uses Ring and the repository's JWT/JWKS logic. MCP
-  stdio and HTTP are implemented locally; the package does not depend on an
-  MCP framework or provider SDK.
+  stdio and HTTP are implemented locally; production code does not depend on an
+  MCP framework or provider SDK. The official Rust MCP SDK is a test dependency.
 - Linux is the locally exercised target. Other platforms and deployment
   topologies need their own validation evidence.
 - Fake fixtures, unit/integration tests, wiremock HTTP contracts, schema
@@ -100,6 +104,8 @@ stable downstream API.
 | [009](../009-mcp-tool-maturity/tasks.md) | Broader MCP registry, contextual fake reads, modify/bracket workflows | Unsupported CPAPI contextual reads and broker-native bracket/OCA support |
 | [010](../010-correctness-readiness/tasks.md) | Correctness regressions and documentation reconciliation | See its task list for checked evidence and open deployment gates |
 | [011](../011-sidecar-network-daemon/tasks.md) | Authenticated network daemon/relay, pooled reverse HTTP, session renewal/reconnect, durable revocation and local process tests | Target-host TLS, broker/provider sessions, restore/load and operational qualification |
+
+| [012](../012-provider-qualification/tasks.md) | Corrected local client profiles and OAuth discovery, independent MCP SDK contracts, bounded optional deployment diagnostic | Real external provider/client sessions deferred without a deployed OAuth MCP service |
 
 ## Supported and Planned Topologies
 

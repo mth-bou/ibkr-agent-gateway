@@ -1,7 +1,8 @@
 # Tasks: IBKR Agent Gateway Roadmap
 
 **Updated**: 2026-10-22
-**Latest local implementation**: [011 sidecar network daemon](../011-sidecar-network-daemon/tasks.md),
+**Latest local implementation**: [012 provider qualification preparation](../012-provider-qualification/tasks.md),
+following [011 sidecar network daemon](../011-sidecar-network-daemon/tasks.md),
 building on [010 correctness and readiness](../010-correctness-readiness/tasks.md)
 
 A checked historical task means its repository implementation exists. It does
@@ -79,15 +80,15 @@ feature task lists retain their original paths and acceptance history; the
 
 ## Remaining Operational Work
 
-- [ ] R054 [006] Record actual provider/client sessions against deployed OAuth MCP using `examples/mcp-clients/` and `docs/provider-compatibility.md`.
+- [ ] R054 [006/012] **Deferred external qualification**: no server is deployed and future deployment is undecided. Local profiles, OAuth corrections, independent SDK tests and diagnostic are delivered in [spec 012](../012-provider-qualification/tasks.md). Actual OpenAI/Anthropic/Cursor/Continue sessions against deployed OAuth MCP remain unexecuted; see [provider compatibility](../../docs/provider-compatibility.md).
 - [ ] R055 [001/003/007] Exercise authenticated IBKR reads, paper submit/status/modify/cancel, restart recovery and failure cases described in `docs/production-readiness.md`.
 - [ ] R056 [008] Verify target-host deployment, external OAuth/JWKS, audit export/restore, kill-switch incident procedure and concurrency/load behavior in `docs/production-readiness.md`.
 - [ ] R057 [009] Implement documented, entitlement-aware CPAPI contextual operations and broker-native linked brackets before enabling those real broker workflows; preserve refusal in `src/internal/cpapi/` until then.
 
 ## Execution Rules
 
-Use [spec 011](../011-sidecar-network-daemon/tasks.md) and its validation record
-as the latest local delivery, with [spec 010](../010-correctness-readiness/tasks.md)
+Use [spec 012](../012-provider-qualification/tasks.md) and its validation record
+as the latest local preparation, following [spec 011](../011-sidecar-network-daemon/tasks.md), with [spec 010](../010-correctness-readiness/tasks.md)
 as the corrected baseline. Require >=90% global workspace line coverage without
 source exclusions. Before taking an open operational task, preserve one conventional
 commit per corrected problem, with an automated regression test that reproduced

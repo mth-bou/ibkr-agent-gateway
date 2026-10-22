@@ -1,0 +1,23 @@
+{
+  "evidence_kind": "external_provider_session",
+  "status": "not_run",
+  "provider_qualification": false,
+  "provider": null,
+  "client_version": null,
+  "model": null,
+  "observed_at_utc": null,
+  "gateway_commit": null,
+  "gateway_version": null,
+  "resource": null,
+  "issuer": null,
+  "granted_scopes": [],
+  "tool_schema_sha256": null,
+  "provider_response_id": null,
+  "gateway_request_ids": [],
+  "discovery": "not_run",
+  "health_call": "not_run",
+  "missing_token_denial": "not_run",
+  "insufficient_scope_denial": "not_run",
+  "redaction_review": "not_run",
+  "safe_evidence_references": []
+}

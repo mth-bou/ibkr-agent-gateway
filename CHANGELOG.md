@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Independent official Rust MCP SDK contracts against the real stdio process
+  and production HTTP listener, including RS256, schema and scope checks.
+- Native Continue YAML/JSON-import profiles and a public-client Cursor OAuth
+  template. An optional `compat-probe` command checks deployed HTTPS/OAuth with
+  health-only access, bounded I/O and safe summaries without provider API calls.
+
 - Authenticated read-only sidecar network relay and outbound daemon with pooled
   reverse HTTP, heartbeat/session renewal, reconnect, bounded queues and
   graceful shutdown. `sidecar serve|run|revoke --settings ...` use standalone
@@ -23,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   coverage is enforced at 90% without source exclusions.
 
 ### Fixed
+
+- OAuth metadata advertises issuer identifiers, omits mistaken issuer-key
+  resource metadata, and publishes canonical absolute path-aware challenges.
+  Missing/malformed bearer credentials are refused before JWKS network access.
+- Stdio client profiles explicitly pass `--config`, preventing silent fallback
+  to default scopes/backend when the ignored `IBKR_CONFIG` variable was used.
 
 - Bind CLI live submission to both the requested account and approved preview;
   refuse broker status for another account/order before reconciliation changes.
@@ -67,6 +79,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and warning/relabeling or refusing stale data. Live execution stays stricter.
 
 ### Documentation
+
+- Reconcile phase 012 local preparation and defer original R054 external
+  sessions: no OAuth MCP service is deployed and future deployment is undecided.
+  Local stdio remains usable independently; no OpenAI call was made.
 
 - Reconcile the single-package architecture, historical phases 001–009,
   correctness phase 010 and network sidecar phase 011; keep broker, provider and

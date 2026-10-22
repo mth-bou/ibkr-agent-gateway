@@ -46,9 +46,10 @@ cargo llvm-cov report --html --output-dir target/coverage/html
 cargo llvm-cov report --json --output-path target/coverage/coverage.json
 ```
 
-The 2026-10-22 local refresh measured 17,960 of 19,721 source lines covered
-(**91.07%**), with 463 instrumented tests and none ignored. The dated commands,
-toolchain and evidence limits are recorded in spec 011's validation artifact.
+The latest 2026-10-22 local refresh measured 18,824 of 20,598 source lines covered
+(**91.39%**), with 489 instrumented tests and none ignored. The commands,
+toolchain and evidence limits are recorded in
+the source checkout's `specs/012-provider-qualification/validation.md`.
 A local measured threshold is separate from a remotely executed CI job and
 from broker or deployment qualification.
 
@@ -85,6 +86,14 @@ from broker or deployment qualification.
   fail-closed decoding and transactional rollback. Order tests cover CLI/MCP
   refusals, paper replay and independent live modify/cancel gates. Account
   binding and foreign broker-status regressions protect submit/reconciliation.
+- `tests/contract_official_mcp_client.rs` and the private HTTP SDK contract run
+  the official Rust MCP client against real stdio/TCP transports. They check
+  initialization, scope discovery/denial, RS256 and schema-conformant results.
+  `contract_client_profiles` executes the actual shipped config arguments with
+  mock CPAPI. Neither launches an external provider or IDE application.
+- `compat-probe` tests check trusted discovery before credentials, invalid
+  signatures, health-only access, size bounds and safe failure/reporting. The
+  optional deployment command requires HTTPS; mocks never qualify deployment.
 - `tests/contract_active_documentation.rs` checks local links in active guides
   and roadmap artifacts.
 

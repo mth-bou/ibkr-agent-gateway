@@ -81,8 +81,13 @@ qualification remain open. Provider snapshots are local contract tests, not auth
 with the external clients. Real linked broker brackets remain unavailable.
 See [production readiness](docs/production-readiness.md) for exact boundaries.
 
-The current phase is [011 sidecar network daemon](specs/011-sidecar-network-daemon/tasks.md),
-building on [010 correctness and readiness](specs/010-correctness-readiness/tasks.md).
+The current phase is [012 provider qualification preparation](specs/012-provider-qualification/tasks.md),
+building on [011 sidecar network daemon](specs/011-sidecar-network-daemon/tasks.md)
+and [010 correctness and readiness](specs/010-correctness-readiness/tasks.md).
+Client profiles and independent MCP SDK tests are local evidence. External
+provider sessions are deferred: no OAuth MCP server is currently deployed.
+See [provider compatibility](docs/provider-compatibility.md) for local clients
+and the optional `compat-probe` deployment diagnostic.
 [Roadmap status](specs/000-project-roadmap/tasks.md) distinguishes completed
 local implementations from remaining broker, provider and deployment work.
 
