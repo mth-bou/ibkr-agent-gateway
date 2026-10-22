@@ -3119,3 +3119,978 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "unstable-internal-test-support"))]
+mod runtime_regression_tests {
+    use super::*;
+    use crate::internal::{
+        audit::AuditHmacKey,
+        auth::LOCAL_SCOPES,
+        backend::{FakeBackend, FakeFixtureStore},
+        config::PaperTradingConfig,
+        domain::{AccountId, AssetClass, CurrencyCode, Money, Quantity},
+        orders::{LocalCandidateLiveWriter, LocalCandidatePaperWriter},
+        risk::{LiveFrequencyLimit, LiveLimitPolicy, LiveSessionLimit},
+    };
+    use rust_decimal::Decimal;
+    use std::sync::Arc;
+
+    struct Harness {
+        backend: FakeBackend,
+        audit: SqliteAuditWriter,
+        scopes: ScopeSet,
+        live: LiveTradingConfig,
+        policy: LiveLimitPolicy,
+        paper: PaperTradingConfig,
+        remote: RemoteMcpConfig,
+    }
+
+    impl Harness {
+        async fn new() -> Result<Self, Box<dyn std::error::Error>> {
+            let usd = CurrencyCode::new("USD").ok_or("currency")?;
+            let money = |amount| Money {
+                amount: Decimal::from(amount),
+                currency: usd.clone(),
+            };
+            Ok(Self {
+                backend: FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi")),
+                audit: SqliteAuditWriter::connect(
+                    "sqlite::memory:",
+                    Arc::new(AuditHmacKey::ephemeral()?),
+                )
+                .await?,
+                scopes: ScopeSet::local_with_live(LOCAL_SCOPES.iter().copied())?,
+                live: LiveTradingConfig {
+                    enabled: false,
+                    allowed_accounts: vec![AccountId::from_static("U1234567")],
+                    risk_policy_id: Some("runtime-regression".to_string()),
+                    paper_to_live_checklist_acknowledged: true,
+                    ..LiveTradingConfig::default()
+                },
+                policy: LiveLimitPolicy {
+                    policy_id: "runtime-regression".to_string(),
+                    enabled: true,
+                    max_quantity: Some(Quantity::new(Decimal::from(100))),
+                    max_notional: Some(money(100_000)),
+                    allowed_symbols: vec!["AAPL".to_string()],
+                    allowed_asset_classes: vec![AssetClass::Stock],
+                    frequency_limit: Some(LiveFrequencyLimit {
+                        max_orders: 10,
+                        window_seconds: 60,
+                    }),
+                    session_limit: Some(LiveSessionLimit {
+                        max_orders_per_session: 100,
+                        max_session_notional: Some(money(1_000_000)),
+                    }),
+                    max_price_deviation_bps: Some(500),
+                    max_quote_age_seconds: Some(30),
+                },
+                paper: PaperTradingConfig {
+                    enabled: true,
+                    allowed_accounts: vec![AccountId::from_static("DU1234567")],
+                },
+                remote: RemoteMcpConfig {
+                    enabled: true,
+                    bind_address: "127.0.0.1:0".to_string(),
+                    resource: Some(url::Url::parse("https://gateway.example/mcp")?),
+                    issuer: Some(url::Url::parse("https://issuer.example/")?),
+                    jwks_url: Some(url::Url::parse("https://issuer.example/jwks")?),
+                    audiences: vec!["https://gateway.example/mcp".to_string()],
+                    allowed_scopes: LOCAL_SCOPES
+                        .iter()
+                        .map(|scope| (*scope).to_string())
+                        .collect(),
+                    token_id_hmac_secret: Some("synthetic-runtime-audit-secret".to_string()),
+                    ..RemoteMcpConfig::default()
+                },
+            })
+        }
+
+        fn tools(&self) -> StdioToolRuntime<'_> {
+            StdioToolRuntime {
+                backend: &self.backend,
+                audit_writer: &self.audit,
+                scopes: &self.scopes,
+                user_id: LocalUserId::from_static("runtime-regression"),
+                request_id: None,
+                session_id: SessionId::new(),
+                live_config: &self.live,
+                live_writer: &LocalCandidateLiveWriter,
+                live_limit_policy: Some(&self.policy),
+                paper_writer: &LocalCandidatePaperWriter,
+                paper_trading_config: &self.paper,
+                simulate_paper_groups: true,
+            }
+        }
+
+        fn http(&self) -> Result<HttpServeRuntime<'_>, Box<dyn std::error::Error>> {
+            Ok(HttpServeRuntime {
+                backend: &self.backend,
+                audit_writer: &self.audit,
+                live_config: &self.live,
+                live_writer: &LocalCandidateLiveWriter,
+                live_limit_policy: Some(&self.policy),
+                paper_writer: &LocalCandidatePaperWriter,
+                paper_trading_config: &self.paper,
+                simulate_paper_groups: true,
+                config: &self.remote,
+                jwks_url: self.remote.jwks_url.clone().ok_or("JWKS URL")?,
+                jwks_client: crate::internal::oauth::JwksHttpClient::default(),
+                rate_limiter: crate::internal::mcp::http_server::HttpMcpRateLimiter::from_config(
+                    &self.remote,
+                ),
+            })
+        }
+
+        async fn call(
+            &self,
+            name: &str,
+            arguments: Value,
+        ) -> Result<Value, Box<dyn std::error::Error>> {
+            handle_stdio_request(
+                &self.tools(),
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":name,"arguments":arguments}}),
+            )
+            .await
+            .ok_or_else(|| "missing MCP response".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn every_read_route_returns_its_broker_fixture_and_correlated_audit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let harness = Harness::new().await?;
+        for (name, args, fixture) in [
+            (
+                "ibkr_backend_status",
+                json!({}),
+                "session_status_usable.json",
+            ),
+            (
+                "ibkr_session_requirements",
+                json!({}),
+                "session_status_usable.json",
+            ),
+            ("ibkr_session_renew", json!({}), "tickle_success.json"),
+            ("ibkr_accounts_list", json!({}), "accounts_success.json"),
+            (
+                "ibkr_account_metadata",
+                json!({"account_id":"DU1234567"}),
+                "account_metadata.json",
+            ),
+            (
+                "ibkr_account_summary",
+                json!({"account_id":"DU1234567"}),
+                "portfolio_snapshot.json",
+            ),
+            (
+                "ibkr_pnl_daily",
+                json!({"account_id":"DU1234567"}),
+                "pnl_daily.json",
+            ),
+            (
+                "ibkr_pnl_realtime",
+                json!({"account_id":"DU1234567"}),
+                "pnl_realtime.json",
+            ),
+            (
+                "ibkr_positions_list",
+                json!({"account_id":"DU1234567"}),
+                "positions_list.json",
+            ),
+            (
+                "ibkr_portfolio_snapshot",
+                json!({"account_id":"DU1234567"}),
+                "portfolio_snapshot.json",
+            ),
+            (
+                "ibkr_contracts_search",
+                json!({"query":"AAPL"}),
+                "contracts_search_stock_etf.json",
+            ),
+            (
+                "ibkr_market_snapshot",
+                json!({"contract_id":"265598"}),
+                "market_snapshot_live.json",
+            ),
+            (
+                "ibkr_historical_bars",
+                json!({"contract_id":"265598","duration":"1d","bar_size":"1min"}),
+                "historical_bars.json",
+            ),
+            (
+                "ibkr_options_chain",
+                json!({"symbol":"AAPL"}),
+                "options_chain.json",
+            ),
+            (
+                "ibkr_option_greeks",
+                json!({"contract_id":"265598"}),
+                "option_greeks.json",
+            ),
+            (
+                "ibkr_market_depth",
+                json!({"contract_id":"265598"}),
+                "market_depth.json",
+            ),
+            (
+                "ibkr_scanner_run",
+                json!({"scanner_code":"TOP_PERC_GAIN"}),
+                "scanner_run.json",
+            ),
+            ("ibkr_news_list", json!({"symbol":"AAPL"}), "news_list.json"),
+            (
+                "ibkr_news_article",
+                json!({"article_id":"news-1"}),
+                "news_article.json",
+            ),
+            (
+                "ibkr_fundamentals_get",
+                json!({"symbol":"AAPL"}),
+                "fundamentals_get.json",
+            ),
+            (
+                "ibkr_market_session",
+                json!({"exchange":"NYSE"}),
+                "market_session.json",
+            ),
+            (
+                "ibkr_market_holidays",
+                json!({"exchange":"NYSE"}),
+                "market_holidays.json",
+            ),
+            (
+                "ibkr_currency_rate",
+                json!({"base":"EUR","quote":"USD"}),
+                "currency_rate.json",
+            ),
+            (
+                "ibkr_transfer_history",
+                json!({"account_id":"DU1234567"}),
+                "transfer_history.json",
+            ),
+            (
+                "ibkr_orders_list",
+                json!({"account_id":"DU1234567"}),
+                "orders_list.json",
+            ),
+            (
+                "ibkr_order_status",
+                json!({"account_id":"DU1234567","broker_order_id":"123"}),
+                "order_status.json",
+            ),
+            (
+                "ibkr_executions_list",
+                json!({"account_id":"DU1234567"}),
+                "executions_list.json",
+            ),
+        ] {
+            let response = harness.call(name, args).await?;
+            assert_eq!(response["result"]["isError"], false, "{name}: {response}");
+            let expected: Value = serde_json::from_str(&std::fs::read_to_string(
+                std::path::Path::new("tests/fixtures/cpapi").join(fixture),
+            )?)?;
+            assert_eq!(
+                response["result"]["structuredContent"]["data"], expected,
+                "{name}"
+            );
+            let tail = harness
+                .audit
+                .tail_verified(AuditTailRequest::new(2))
+                .await?;
+            assert_eq!(tail.events.len(), 2);
+            assert_eq!(tail.events[0].event.tool_name.as_deref(), Some(name));
+            assert_eq!(
+                tail.events[0].event.result_status,
+                AuditResultStatus::Completed
+            );
+            assert_eq!(
+                tail.events[0].event.request_id,
+                tail.events[1].event.request_id
+            );
+        }
+        let resolved = harness
+            .call("ibkr_contract_resolve", json!({"symbol":"AAPL"}))
+            .await?;
+        assert_eq!(
+            resolved["result"]["structuredContent"]["data"]["contract_id"],
+            "265598"
+        );
+        let gate = harness.call("ibkr_kill_switch_status", json!({})).await?;
+        assert_eq!(
+            gate["result"]["structuredContent"]["data"]["state"],
+            "closed"
+        );
+        let history=harness.call("ibkr_orders_history",json!({"account_id":"DU1234567","from":"2026-05-01T00:00:00Z","to":"2026-06-01T00:00:00Z","status":"filled","limit":1})).await?;
+        assert_eq!(history["result"]["isError"], false);
+        assert_eq!(
+            history["result"]["structuredContent"]["data"]["orders"][0]["status"],
+            "filled"
+        );
+        for tool in ["ibkr_audit_tail", "ibkr_audit_export"] {
+            let response = harness.call(tool, json!({"limit":3})).await?;
+            assert_eq!(response["result"]["isError"], false, "{tool}: {response}");
+        }
+        let limits = harness
+            .call("ibkr_limits_status", json!({"account_id":"DU1234567"}))
+            .await?;
+        let data = &limits["result"]["structuredContent"]["data"];
+        assert_eq!(data["remaining_window_orders"], 10);
+        assert_eq!(data["remaining_session_orders"], 100);
+        assert_eq!(data["remaining_session_notional"]["amount"], "1000000");
+        Ok(())
+    }
+    fn signed_headers(
+        overrides: Value,
+    ) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use hmac::{Hmac, Mac};
+        let mut claims = json!({"iss":"https://issuer.example/","aud":"https://gateway.example/mcp","sub":"regression-caller",
+            "exp":(OffsetDateTime::now_utc()+time::Duration::minutes(10)).unix_timestamp(),
+            "scope":LOCAL_SCOPES.join(" ")});
+        claims
+            .as_object_mut()
+            .ok_or("claims")?
+            .extend(overrides.as_object().ok_or("overrides")?.clone());
+        let header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(
+            &json!({"alg":"HS256","kid":"regression-key"}),
+        )?);
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?);
+        let input = format!("{header}.{payload}");
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"synthetic-regression-signature-key")?;
+        mac.update(input.as_bytes());
+        Ok(BTreeMap::from([(
+            "authorization".to_string(),
+            format!(
+                "Bearer {input}.{}",
+                URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+            ),
+        )]))
+    }
+
+    fn cached_keys(
+        harness: &Harness,
+    ) -> Result<tokio::sync::Mutex<crate::internal::oauth::JwksCache>, Box<dyn std::error::Error>>
+    {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let mut cache = crate::internal::oauth::JwksCache::default();
+        cache.insert(
+            harness.remote.jwks_url.as_ref().ok_or("JWKS URL")?,
+            crate::internal::oauth::Jwks {
+                keys: vec![crate::internal::oauth::Jwk {
+                    kid: Some("regression-key".to_string()),
+                    kty: "oct".to_string(),
+                    alg: Some("HS256".to_string()),
+                    k: Some(URL_SAFE_NO_PAD.encode(b"synthetic-regression-signature-key")),
+                    n: None,
+                    e: None,
+                }],
+            },
+            OffsetDateTime::now_utc(),
+        );
+        Ok(tokio::sync::Mutex::new(cache))
+    }
+
+    fn http_request(
+        path: &str,
+        headers: BTreeMap<String, String>,
+        body: Value,
+    ) -> Result<ParsedHttpRequest, serde_json::Error> {
+        Ok(ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: path.to_string(),
+            headers,
+            body: serde_json::to_vec(&body)?,
+        })
+    }
+
+    fn response_body(response: &HttpResponse) -> Result<Value, serde_json::Error> {
+        serde_json::from_slice(&response.body)
+    }
+
+    #[tokio::test]
+    async fn http_auth_routing_and_discovery_fail_closed_with_safe_responses()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let harness = Harness::new().await?;
+        let runtime = harness.http()?;
+        let cache = cached_keys(&harness)?;
+        let healthy = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ibkr_health","arguments":{}}});
+        let unknown = handle_http_request(
+            &runtime,
+            &cache,
+            http_request("/not-mcp", BTreeMap::new(), healthy.clone())?,
+        )
+        .await;
+        assert_eq!(unknown.status, 404);
+        let invalid_json = handle_http_request(
+            &runtime,
+            &cache,
+            ParsedHttpRequest {
+                method: "POST".to_string(),
+                path: "/mcp".to_string(),
+                headers: BTreeMap::new(),
+                body: b"{".to_vec(),
+            },
+        )
+        .await;
+        assert_eq!(invalid_json.status, 400);
+        assert_eq!(response_body(&invalid_json)?["error"]["code"], -32700);
+        let missing = handle_http_request(
+            &runtime,
+            &cache,
+            http_request("/mcp", BTreeMap::new(), healthy.clone())?,
+        )
+        .await;
+        assert_eq!(missing.status, 401);
+        assert!(missing.headers.contains_key("www-authenticate"));
+        for (claims, code) in [
+            (
+                json!({"iss":"https://unexpected.example/"}),
+                "AUTH_INVALID_ISSUER",
+            ),
+            (
+                json!({"aud":"https://unexpected.example/mcp"}),
+                "AUTH_INVALID_AUDIENCE",
+            ),
+            (json!({"exp":0}), "AUTH_TOKEN_EXPIRED"),
+        ] {
+            let response = handle_http_request(
+                &runtime,
+                &cache,
+                http_request("/mcp", signed_headers(claims)?, healthy.clone())?,
+            )
+            .await;
+            assert_eq!(response.status, 401);
+            assert_eq!(response_body(&response)?["error"], code);
+            assert!(!String::from_utf8_lossy(&response.body).contains("Bearer "));
+        }
+        let accepted = handle_http_request(
+            &runtime,
+            &cache,
+            http_request(
+                "/mcp",
+                signed_headers(json!({}))?,
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            )?,
+        )
+        .await;
+        assert_eq!(accepted.status, 202);
+        assert!(accepted.body.is_empty());
+        let initialized=handle_http_request(&runtime,&cache,http_request("/mcp",signed_headers(json!({}))?,json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}))?).await;
+        assert_eq!(initialized.status, 200);
+        assert_eq!(
+            response_body(&initialized)?["result"]["protocolVersion"],
+            "2025-11-25"
+        );
+        let tail = harness
+            .audit
+            .tail_verified(AuditTailRequest::new(30))
+            .await?;
+        assert!(
+            tail.events
+                .iter()
+                .any(|row| row.event.result_status == AuditResultStatus::DeniedAuth)
+        );
+        assert!(
+            tail.events
+                .iter()
+                .any(|row| row.event.result_status == AuditResultStatus::Authenticated)
+        );
+        assert!(!serde_json::to_string(&tail)?.contains("Bearer "));
+        // A bad discovery document and an unavailable discovery endpoint have distinct safe 503s.
+        let mut invalid = crate::internal::oauth::JwksCache::default();
+        invalid.insert(
+            &runtime.jwks_url,
+            crate::internal::oauth::Jwks { keys: vec![] },
+            OffsetDateTime::now_utc(),
+        );
+        let response = handle_http_request(
+            &runtime,
+            &tokio::sync::Mutex::new(invalid),
+            http_request("/mcp", signed_headers(json!({}))?, healthy.clone())?,
+        )
+        .await;
+        assert_eq!(response.status, 503);
+        assert_eq!(
+            response_body(&response)?["message"],
+            "Remote MCP cannot prepare token validation"
+        );
+        let mut unavailable = harness.http()?;
+        unavailable.jwks_url = url::Url::parse("http://issuer.example/jwks")?;
+        let response = handle_http_request(
+            &unavailable,
+            &tokio::sync::Mutex::new(crate::internal::oauth::JwksCache::default()),
+            http_request("/mcp", signed_headers(json!({}))?, healthy)?,
+        )
+        .await;
+        assert_eq!(response.status, 503);
+        assert_eq!(
+            response_body(&response)?["message"],
+            "Remote MCP cannot fetch JWKS"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn serve_options_reject_unsafe_modes_and_keep_descriptions_side_effect_free()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut harness = Harness::new().await?;
+        let options =
+            |transport, describe, enable_remote_mcp, open_live_kill_switch| McpServeOptions {
+                transport,
+                describe,
+                enable_remote_mcp,
+                bind: "127.0.0.1:0",
+                remote_mcp_config: &harness.remote,
+                json: true,
+                live_reconciler_interval_seconds: 5,
+                open_live_kill_switch,
+                live_limit_policy: Some(&harness.policy),
+                paper_writer: &LocalCandidatePaperWriter,
+                paper_trading_config: &harness.paper,
+                simulate_paper_groups: false,
+            };
+        for (transport, enable_remote, open, code) in [
+            ("unsupported", false, false, ErrorCode::ConfigInvalid),
+            ("http", false, false, ErrorCode::ConfigRemoteMcpForbidden),
+            ("stdio", false, true, ErrorCode::LiveTradingDisabled),
+        ] {
+            let error = serve(
+                &harness.backend,
+                &harness.audit,
+                &harness.scopes,
+                &harness.live,
+                &LocalCandidateLiveWriter,
+                options(transport, false, enable_remote, open),
+            )
+            .await
+            .err()
+            .ok_or("unsafe mode accepted")?;
+            assert_eq!(error.code, code);
+        }
+        for transport in ["http", "stdio"] {
+            serve(
+                &harness.backend,
+                &harness.audit,
+                &harness.scopes,
+                &harness.live,
+                &LocalCandidateLiveWriter,
+                options(transport, true, true, true),
+            )
+            .await?;
+        }
+        assert!(!harness.audit.live_kill_switch().await?.is_open());
+        harness.remote.enabled = false;
+        let options = McpServeOptions {
+            transport: "http",
+            describe: false,
+            enable_remote_mcp: true,
+            bind: "127.0.0.1:0",
+            remote_mcp_config: &harness.remote,
+            json: false,
+            live_reconciler_interval_seconds: 5,
+            open_live_kill_switch: false,
+            live_limit_policy: Some(&harness.policy),
+            paper_writer: &LocalCandidatePaperWriter,
+            paper_trading_config: &harness.paper,
+            simulate_paper_groups: false,
+        };
+        let error = serve(
+            &harness.backend,
+            &harness.audit,
+            &harness.scopes,
+            &harness.live,
+            &LocalCandidateLiveWriter,
+            options,
+        )
+        .await
+        .err()
+        .ok_or("disabled remote mode accepted")?;
+        assert_eq!(error.code, ErrorCode::ConfigRemoteMcpForbidden);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn public_http_serve_binds_handles_metadata_and_persists_the_operator_gate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut harness = Harness::new().await?;
+        let reserved = TcpListener::bind("127.0.0.1:0").await?;
+        let address = reserved.local_addr()?;
+        harness.remote.bind_address = address.to_string();
+        let options = McpServeOptions {
+            transport: "http",
+            describe: false,
+            enable_remote_mcp: true,
+            bind: &harness.remote.bind_address,
+            remote_mcp_config: &harness.remote,
+            json: true,
+            live_reconciler_interval_seconds: 5,
+            open_live_kill_switch: true,
+            live_limit_policy: Some(&harness.policy),
+            paper_writer: &LocalCandidatePaperWriter,
+            paper_trading_config: &harness.paper,
+            simulate_paper_groups: false,
+        };
+        // Binding errors are reported without replacing the already-open listener.
+        let error = serve_http(
+            &harness.backend,
+            &harness.audit,
+            &harness.live,
+            &LocalCandidateLiveWriter,
+            &options,
+            &harness.remote,
+        )
+        .await
+        .err()
+        .ok_or("second bind succeeded")?;
+        assert_eq!(error.code, ErrorCode::BrokerBackendUnavailable);
+        drop(reserved);
+        harness.live.enabled = true;
+        let clients = async {
+            let mut connected = None;
+            for _ in 0..100 {
+                if let Ok(stream) = TcpStream::connect(address).await {
+                    connected = Some(stream);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let mut stream = connected.ok_or("HTTP listener did not bind")?;
+            stream.write_all(b"GET /.well-known/oauth-protected-resource HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+                .await??;
+            assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
+            Ok::<(), Box<dyn std::error::Error>>(())
+        };
+        tokio::select! {
+            result=serve(&harness.backend,&harness.audit,&harness.scopes,&harness.live,&LocalCandidateLiveWriter,options)=>{result?;return Err("listener exited unexpectedly".into());}
+            result=clients=>result?,
+        }
+        assert!(harness.audit.live_kill_switch().await?.is_open());
+        let missing = RemoteMcpConfig::default();
+        let options = McpServeOptions {
+            transport: "http",
+            describe: false,
+            enable_remote_mcp: true,
+            bind: "127.0.0.1:0",
+            remote_mcp_config: &missing,
+            json: false,
+            live_reconciler_interval_seconds: 5,
+            open_live_kill_switch: false,
+            live_limit_policy: Some(&harness.policy),
+            paper_writer: &LocalCandidatePaperWriter,
+            paper_trading_config: &harness.paper,
+            simulate_paper_groups: false,
+        };
+        assert_eq!(
+            serve_http(
+                &harness.backend,
+                &harness.audit,
+                &harness.live,
+                &LocalCandidateLiveWriter,
+                &options,
+                &missing
+            )
+            .await
+            .err()
+            .ok_or("missing discovery accepted")?
+            .code,
+            ErrorCode::ConfigInvalid
+        );
+        Ok(())
+    }
+    fn single_preview_args(account: &str) -> Value {
+        json!({"account_id":account,"symbol":"AAPL","side":"buy","quantity":"1","order_type":"limit","time_in_force":"day","limit_price":"100"})
+    }
+
+    fn successful_data(response: Value) -> Result<Value, Box<dyn std::error::Error>> {
+        if response["result"]["isError"] != false {
+            return Err(format!("unexpected MCP error: {response}").into());
+        }
+        Ok(response["result"]["structuredContent"]["data"].clone())
+    }
+
+    #[tokio::test]
+    async fn approval_routes_bind_accounts_expiry_and_allow_paper_lifecycle_operations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let harness = Harness::new().await?;
+        let preview = successful_data(
+            harness
+                .call("ibkr_order_preview", single_preview_args("DU1234567"))
+                .await?,
+        )?;
+        let preview_id = crate::internal::domain::OrderPreviewId::parse(
+            preview["preview_id"].as_str().ok_or("preview")?,
+        )?;
+        let mismatch = harness
+            .call(
+                "ibkr_approvals_create",
+                json!({"account_id":"DU7654321","preview_id":preview_id.as_uuid().to_string()}),
+            )
+            .await?;
+        assert_eq!(mismatch["result"]["isError"], true);
+        assert!(
+            mismatch["result"]["content"][0]["text"]
+                .as_str()
+                .ok_or("text")?
+                .contains("ApprovalPreviewMismatch")
+        );
+        let approval=successful_data(harness.call("ibkr_approvals_create",json!({"account_id":"DU1234567","preview_id":preview_id.as_uuid().to_string(),"ttl_seconds":600})).await?)?;
+        assert_eq!(approval["approved_by"], "runtime-regression");
+        let submitted=successful_data(harness.call("ibkr_paper_order_submit",json!({"account_id":"DU1234567","approval_id":approval["approval_id"],"idempotency_key":"regression-paper-submit"})).await?)?;
+        assert_eq!(submitted["broker_order_id"], "paper-order-local");
+        let modified=successful_data(harness.call("ibkr_paper_order_modify",json!({"account_id":"DU1234567","broker_order_id":"123","idempotency_key":"regression-paper-modify","quantity":"2"})).await?)?;
+        assert_eq!(modified["broker_order_id"], "123");
+        let cancelled=successful_data(harness.call("ibkr_paper_order_cancel",json!({"account_id":"DU1234567","broker_order_id":"123","idempotency_key":"regression-paper-cancel"})).await?)?;
+        assert_eq!(cancelled["broker_order_id"], "123");
+        let mut expired = harness
+            .audit
+            .load_order_preview(&preview_id)
+            .await?
+            .ok_or("stored preview")?;
+        expired.preview.preview_id = crate::internal::domain::OrderPreviewId::new();
+        expired.validated_order.preview_id = expired.preview.preview_id.clone();
+        expired.preview.expires_at = OffsetDateTime::now_utc() - time::Duration::seconds(1);
+        expired.validated_order.expires_at = expired.preview.expires_at;
+        harness
+            .audit
+            .append_order_preview(&expired.preview, &expired.validated_order)
+            .await?;
+        let response=harness.call("ibkr_approvals_create",json!({"account_id":"DU1234567","preview_id":expired.preview.preview_id.as_uuid().to_string()})).await?;
+        assert_eq!(response["result"]["isError"], true);
+        assert!(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .ok_or("text")?
+                .contains("expired")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grouped_and_live_dispatch_preserve_explicit_modes_and_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut harness = Harness::new().await?;
+        let group = successful_data(
+            harness
+                .call(
+                    "ibkr_bracket_order_preview",
+                    json!({"account_id":"DU1234567","symbol":"AAPL","side":"buy","quantity":"1",
+            "entry_limit_price":"100","take_profit_limit_price":"110","stop_loss_stop_price":"90"}),
+                )
+                .await?,
+        )?;
+        let mut approvals = Vec::new();
+        for leg in ["parent", "take_profit", "stop_loss"] {
+            approvals.push(
+                successful_data(
+                    harness
+                        .call(
+                            "ibkr_approvals_create",
+                            json!({"account_id":"DU1234567","preview_id":group[leg]["preview_id"]}),
+                        )
+                        .await?,
+                )?["approval_id"]
+                    .clone(),
+            );
+        }
+        let args = json!({"account_id":"DU1234567","parent_approval_id":approvals[0],"take_profit_approval_id":approvals[1],"stop_loss_approval_id":approvals[2],"idempotency_key":"regression-bracket"});
+        let mut broker_mode = harness.tools();
+        broker_mode.simulate_paper_groups = false;
+        assert_eq!(
+            execute_tool(&broker_mode, "ibkr_paper_bracket_order_submit", &args)
+                .await
+                .err()
+                .ok_or("native bracket accepted")?
+                .code,
+            ErrorCode::BrokerCapabilityUnavailable
+        );
+        harness.paper.enabled = false;
+        assert_eq!(
+            execute_tool(&harness.tools(), "ibkr_paper_bracket_order_submit", &args)
+                .await
+                .err()
+                .ok_or("disabled paper accepted")?
+                .code,
+            ErrorCode::PaperTradingDisabled
+        );
+        harness.paper.enabled = true;
+        let mut wrong_account = args.clone();
+        wrong_account["account_id"] = json!("DU9999999");
+        assert_eq!(
+            execute_tool(
+                &harness.tools(),
+                "ibkr_paper_bracket_order_submit",
+                &wrong_account
+            )
+            .await
+            .err()
+            .ok_or("unlisted paper account accepted")?
+            .code,
+            ErrorCode::PaperTradingDisabled
+        );
+        let submitted = successful_data(
+            harness
+                .call("ibkr_paper_bracket_order_submit", args)
+                .await?,
+        )?;
+        assert_eq!(
+            submitted["broker_order_ids"]
+                .as_array()
+                .ok_or("legs")?
+                .len(),
+            3
+        );
+        // Disabled live config is still consulted after the shared dispatcher has built its policy context.
+        let missing = crate::internal::approval::ApprovalId::new()
+            .as_uuid()
+            .to_string();
+        let preview = crate::internal::domain::OrderPreviewId::new()
+            .as_uuid()
+            .to_string();
+        for (name, args) in [
+            (
+                "ibkr_live_order_submit",
+                json!({"account_id":"U1234567","approval_id":missing,"preview_id":preview,"idempotency_key":"missing-live-submit"}),
+            ),
+            (
+                "ibkr_live_order_modify",
+                json!({"account_id":"U1234567","approval_id":missing,"preview_id":preview,"broker_order_id":"123","quantity":"1","idempotency_key":"missing-live-modify"}),
+            ),
+            (
+                "ibkr_live_order_cancel",
+                json!({"account_id":"U1234567","broker_order_id":"123","idempotency_key":"disabled-live-cancel"}),
+            ),
+            (
+                "ibkr_live_bracket_order_submit",
+                json!({"account_id":"U1234567","parent_approval_id":missing,"take_profit_approval_id":missing,"stop_loss_approval_id":missing,"idempotency_key":"missing-live-bracket"}),
+            ),
+        ] {
+            let response = harness.call(name, args).await?;
+            assert_eq!(response["result"]["isError"], true, "{name}: {response}");
+            let tail = harness
+                .audit
+                .tail_verified(AuditTailRequest::new(2))
+                .await?;
+            assert_eq!(tail.events[0].event.tool_name.as_deref(), Some(name));
+            assert_ne!(
+                tail.events[0].event.result_status,
+                AuditResultStatus::Completed
+            );
+        }
+        assert!(harness.audit.pending_live_orders().await?.is_empty());
+        assert_eq!(
+            execute_tool(&harness.tools(), "synthetic_unregistered_tool", &json!({}))
+                .await
+                .err()
+                .ok_or("unknown dispatch accepted")?
+                .code,
+            ErrorCode::ReadonlyWriteForbidden
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn history_parsing_bounds_filters_and_limits_subtract_only_matching_currency()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (status, expected) in [
+            ("open", ReadOnlyOrderStatus::Open),
+            ("filled", ReadOnlyOrderStatus::Filled),
+            ("cancelled", ReadOnlyOrderStatus::Cancelled),
+            ("canceled", ReadOnlyOrderStatus::Cancelled),
+            ("unknown", ReadOnlyOrderStatus::Unknown),
+        ] {
+            let request = parse_orders_history_request(
+                &json!({"account_id":"DU1234567","status":status,"from":"2026-01-01T00:00:00Z","to":"2026-02-01T00:00:00Z","limit":900}),
+            )?;
+            assert_eq!(request.status, Some(expected));
+            assert_eq!(request.limit, 500);
+            assert!(request.from < request.to);
+        }
+        assert_eq!(
+            parse_orders_history_request(&json!({"account_id":"DU1234567","limit":0}))?.limit,
+            1
+        );
+        assert_eq!(
+            parse_orders_history_request(&json!({"account_id":"DU1234567"}))?.limit,
+            100
+        );
+        assert!(
+            parse_orders_history_request(&json!({"account_id":"DU1234567","status":"invented"}))
+                .is_err()
+        );
+        assert!(
+            parse_orders_history_request(&json!({"account_id":"DU1234567","from":"invalid"}))
+                .is_err()
+        );
+        assert!(parse_orders_history_request(&json!({"account_id":""})).is_err());
+        assert_eq!(
+            parse_contract_id("")
+                .err()
+                .ok_or("empty contract accepted")?
+                .code,
+            ErrorCode::InputInvalidContract
+        );
+        let account = AccountId::from_static("U1234567");
+        let mut policy = LiveLimitPolicy::default();
+        let empty = build_limits_status(
+            account.clone(),
+            &policy,
+            crate::internal::audit::LiveRateCounts::default(),
+        )?;
+        assert!(empty.remaining_window_orders.is_none());
+        assert!(empty.remaining_session_notional.is_none());
+        let usd = CurrencyCode::new("USD").ok_or("USD")?;
+        policy.frequency_limit = Some(LiveFrequencyLimit {
+            max_orders: 3,
+            window_seconds: 60,
+        });
+        policy.session_limit = Some(LiveSessionLimit {
+            max_orders_per_session: 5,
+            max_session_notional: Some(Money {
+                amount: Decimal::from(100),
+                currency: usd.clone(),
+            }),
+        });
+        let counts = crate::internal::audit::LiveRateCounts {
+            submitted_in_window: 10,
+            submitted_in_session: 2,
+            session_notional: Some(Money {
+                amount: Decimal::from(25),
+                currency: usd.clone(),
+            }),
+        };
+        let status = build_limits_status(account.clone(), &policy, counts.clone())?;
+        assert_eq!(status.remaining_window_orders, Some(0));
+        assert_eq!(status.remaining_session_orders, Some(3));
+        assert_eq!(
+            status.remaining_session_notional.ok_or("remaining")?.amount,
+            Decimal::from(75)
+        );
+        let mut mismatch = counts;
+        mismatch
+            .session_notional
+            .as_mut()
+            .ok_or("notional")?
+            .currency = CurrencyCode::new("EUR").ok_or("EUR")?;
+        assert!(
+            build_limits_status(account.clone(), &policy, mismatch)?
+                .remaining_session_notional
+                .is_none()
+        );
+        assert_eq!(
+            build_limits_status(
+                account,
+                &policy,
+                crate::internal::audit::LiveRateCounts::default()
+            )?
+            .remaining_session_notional
+            .ok_or("full budget")?
+            .amount,
+            Decimal::from(100)
+        );
+        Ok(())
+    }
+}
