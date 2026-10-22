@@ -498,6 +498,7 @@ fn http_transport_response(
 }
 
 fn http_json_response(status: u16, body: Value) -> HttpResponse {
+    let body = crate::internal::audit::redaction::scrub_json(body).0;
     let mut headers = BTreeMap::new();
     headers.insert("content-type".to_string(), "application/json".to_string());
     HttpResponse {
@@ -674,7 +675,7 @@ async fn handle_stdio_request(runtime: &StdioToolRuntime<'_>, request: &Value) -
                 json!({
                     "content": [{
                         "type": "text",
-                        "text": value.to_string()
+                        "text": crate::internal::audit::redaction::scrub_json(value).0.to_string()
                     }]
                 }),
             ),
@@ -1319,7 +1320,7 @@ fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
         "id": id,
         "error": {
             "code": code,
-            "message": message
+            "message": crate::internal::audit::redaction::scrub_text(message)
         }
     })
 }

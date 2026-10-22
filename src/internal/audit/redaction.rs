@@ -13,6 +13,10 @@ type HmacSha256 = Hmac<Sha256>;
 pub const SENSITIVE_FIELD_NAMES: &[&str] = &[
     "token",
     "access_token",
+    "api_key",
+    "apikey",
+    "private_key",
+    "client_secret",
     "refresh_token",
     "cookie",
     "set-cookie",
@@ -62,19 +66,95 @@ pub fn scrub_audit_metadata(
     let mut redactions = Vec::new();
     let scrubbed = metadata
         .into_iter()
-        .map(|(key, value)| {
-            if is_sensitive_field_name(&key) {
-                redactions.push(RedactionRecord {
-                    field_path: format!("metadata.{key}"),
-                    reason: "sensitive field name".to_string(),
-                });
-                (key, Value::String("[REDACTED]".to_string()))
-            } else {
-                (key, value)
-            }
+        .map(|(key, mut value)| {
+            scrub_value(
+                &mut value,
+                &format!("metadata.{key}"),
+                is_sensitive_field_name(&key),
+                &mut redactions,
+            );
+            (key, value)
         })
         .collect();
     (scrubbed, redactions)
+}
+
+/// Scrubs nested JSON at an output or persistence boundary while preserving safe identifiers.
+#[must_use]
+pub fn scrub_json(mut value: Value) -> (Value, Vec<RedactionRecord>) {
+    let mut redactions = Vec::new();
+    scrub_value(&mut value, "$", false, &mut redactions);
+    (value, redactions)
+}
+
+/// Replaces text containing credential-like values or private local paths.
+#[must_use]
+pub fn scrub_text(value: &str) -> String {
+    if contains_sensitive_value(value) {
+        "[REDACTED]".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+fn contains_sensitive_value(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    [
+        "bearer ",
+        "basic ",
+        "password=",
+        "password:",
+        "access_token=",
+        "refresh_token=",
+        "client_secret=",
+        "cookie=",
+        "authorization:",
+        "/home/",
+        "/users/",
+        "\\users\\",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn scrub_value(
+    value: &mut Value,
+    path: &str,
+    sensitive_name: bool,
+    redactions: &mut Vec<RedactionRecord>,
+) {
+    let sensitive_value = value.as_str().is_some_and(contains_sensitive_value);
+    if sensitive_name || sensitive_value {
+        *value = Value::String("[REDACTED]".to_string());
+        redactions.push(RedactionRecord {
+            field_path: path.to_string(),
+            reason: if sensitive_name {
+                "sensitive field name"
+            } else {
+                "sensitive value"
+            }
+            .to_string(),
+        });
+        return;
+    }
+    match value {
+        Value::Object(fields) => {
+            for (key, nested) in fields {
+                scrub_value(
+                    nested,
+                    &format!("{path}.{key}"),
+                    is_sensitive_field_name(key),
+                    redactions,
+                );
+            }
+        }
+        Value::Array(values) => {
+            for (index, nested) in values.iter_mut().enumerate() {
+                scrub_value(nested, &format!("{path}[{index}]"), false, redactions);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -134,5 +214,30 @@ mod scrub_tests {
         assert!(is_sensitive_field_name("X-AuthORIZATION-Header"));
         assert!(is_sensitive_field_name("session_cookie"));
         assert!(!is_sensitive_field_name("symbol"));
+    }
+}
+
+#[cfg(test)]
+mod nested_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn metadata_redacts_nested_fields_values_and_records_precise_paths() {
+        let metadata = BTreeMap::from([(
+            "broker".to_string(),
+            json!({
+                "account_id":"DU123", "items":[{"refresh_token":"synthetic-refresh"}, {"note":"Bearer synthetic-value"}]
+            }),
+        )]);
+        let (safe, redactions) = scrub_audit_metadata(metadata);
+        assert_eq!(safe["broker"]["account_id"], "DU123");
+        assert_eq!(safe["broker"]["items"][0]["refresh_token"], "[REDACTED]");
+        assert_eq!(safe["broker"]["items"][1]["note"], "[REDACTED]");
+        assert_eq!(
+            redactions[0].field_path,
+            "metadata.broker.items[0].refresh_token"
+        );
+        assert_eq!(redactions[1].field_path, "metadata.broker.items[1].note");
     }
 }
