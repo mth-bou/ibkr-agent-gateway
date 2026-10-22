@@ -3,10 +3,14 @@
     {
       "name": "ibkr-agent-gateway",
       "command": "ibkr-agent",
-      "args": ["mcp", "serve", "--transport", "stdio"],
-      "env": {
-        "IBKR_CONFIG": "./config/local.example.yaml"
-      }
+      "args": [
+        "--config",
+        "/absolute/path/to/ibkr-gateway.yaml",
+        "mcp",
+        "serve",
+        "--transport",
+        "stdio"
+      ]
     }
   ]
 }
