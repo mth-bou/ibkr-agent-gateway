@@ -1,0 +1,24 @@
+# Native standalone Continue MCP block: copy into .continue/mcpServers/.
+# Official schema/transport references checked 2026-10-22:
+# https://docs.continue.dev/reference
+# https://docs.continue.dev/customize/deep-dives/mcp
+# Replace the config path with your absolute, operator-owned gateway config.
+# Supply that config's audit HMAC environment variable to the Continue process.
+# Model/provider configuration is separate; this profile contains no API key.
+# Continue also imports Cursor-compatible JSON from .continue/mcpServers/.
+# Remote streamable-http transport is documented; interactive OAuth configuration
+# and a real authenticated Continue client session are not qualified here.
+name: IBKR Agent Gateway MCP
+version: 1.0.0
+schema: v1
+mcpServers:
+  - name: ibkr-agent-gateway
+    type: stdio
+    command: ibkr-agent
+    args:
+      - --config
+      - /absolute/path/to/ibkr-gateway.yaml
+      - mcp
+      - serve
+      - --transport
+      - stdio

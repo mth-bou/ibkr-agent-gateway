@@ -17,6 +17,15 @@ fn example(file: &str) -> Result<Value, Box<dyn std::error::Error>> {
     let file = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("examples/mcp-clients")
         .join(file);
+    if file
+        .extension()
+        .is_some_and(|extension| extension == "yaml")
+    {
+        return Ok(config::Config::builder()
+            .add_source(config::File::from(file))
+            .build()?
+            .try_deserialize()?);
+    }
     Ok(serde_json::from_slice(&std::fs::read(file)?)?)
 }
 fn server_entry(profile: &Value) -> Result<&Value, Box<dyn std::error::Error>> {
@@ -58,6 +67,7 @@ fn launch_arguments(
 async fn selected_configuration_is_observable(profile_name: &str) -> TestResult {
     let profile = example(profile_name)?;
     let entry = server_entry(&profile)?;
+    assert_eq!(entry["command"], "ibkr-agent");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/iserver/auth/status"))
@@ -184,7 +194,12 @@ async fn continue_json_profile_selects_the_operator_config_in_the_real_cli() -> 
 
 #[test]
 fn stdio_profiles_refuse_a_missing_selected_config_instead_of_starting_defaults() -> TestResult {
-    for profile_name in ["cursor.json", "continue.json", "generic-inspector.json"] {
+    for profile_name in [
+        "cursor.json",
+        "continue.json",
+        "continue.yaml",
+        "generic-inspector.json",
+    ] {
         let profile = example(profile_name)?;
         let entry = server_entry(&profile)?;
         let absent =
@@ -201,5 +216,80 @@ fn stdio_profiles_refuse_a_missing_selected_config_instead_of_starting_defaults(
         let error: Value = serde_json::from_slice(&output.stderr)?;
         assert_eq!(error["code"], "CONFIG_INVALID");
     }
+    Ok(())
+}
+
+// Vendor reference checked 2026-10-22: https://cursor.com/docs/mcp and
+// https://docs.continue.dev/customize/deep-dives/mcp (Cursor-compatible JSON).
+#[test]
+fn json_client_profiles_use_documented_map_entries_and_explicit_stdio_type() -> TestResult {
+    for name in ["cursor.json", "continue.json"] {
+        let profile = example(name)?;
+        let servers = profile["mcpServers"]
+            .as_object()
+            .ok_or("client import requires the Cursor-compatible server-name map")?;
+        assert_eq!(servers.len(), 1);
+        let entry = servers
+            .get("ibkr-agent-gateway")
+            .ok_or("missing named server")?;
+        assert_eq!(entry["type"], "stdio");
+        assert_eq!(entry["command"], "ibkr-agent");
+        assert!(
+            entry["args"]
+                .as_array()
+                .is_some_and(|args| args.iter().any(|arg| arg == "--config"))
+        );
+        assert!(
+            entry.get("env").is_none(),
+            "environment-only IBKR_CONFIG cannot select a CLI configuration"
+        );
+    }
+    Ok(())
+}
+
+// Native standalone block metadata: https://docs.continue.dev/reference#mcpservers
+#[tokio::test]
+async fn native_continue_yaml_has_required_metadata_and_selects_the_operator_config() -> TestResult
+{
+    let profile = example("continue.yaml")?;
+    assert!(
+        profile["name"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty())
+    );
+    assert!(
+        profile["version"]
+            .as_str()
+            .is_some_and(|version| !version.is_empty())
+    );
+    assert_eq!(profile["schema"], "v1");
+    assert_eq!(profile["mcpServers"][0]["type"], "stdio");
+    selected_configuration_is_observable("continue.yaml").await
+}
+
+// Static public-client OAuth fields and env interpolation: https://cursor.com/docs/mcp
+#[test]
+fn cursor_remote_oauth_template_is_https_read_only_and_has_no_embedded_secret() -> TestResult {
+    let profile = example("cursor-remote-oauth.json")?;
+    let entry = &profile["mcpServers"]["ibkr-agent-gateway-remote"];
+    let endpoint = url::Url::parse(entry["url"].as_str().ok_or("missing remote URL")?)?;
+    assert_eq!(endpoint.scheme(), "https");
+    assert_eq!(endpoint.path(), "/mcp");
+    assert!(entry.get("command").is_none());
+    assert!(entry.get("headers").is_none());
+    assert!(entry["auth"].get("CLIENT_SECRET").is_none());
+    assert_eq!(
+        entry["auth"]["CLIENT_ID"],
+        "${env:IBKR_MCP_OAUTH_CLIENT_ID}"
+    );
+    let scopes = entry["auth"]["scopes"]
+        .as_array()
+        .ok_or("missing requested read scopes")?;
+    assert!(!scopes.is_empty());
+    assert!(
+        scopes
+            .iter()
+            .all(|scope| scope.as_str().is_some_and(|scope| scope.ends_with(":read")))
+    );
     Ok(())
 }

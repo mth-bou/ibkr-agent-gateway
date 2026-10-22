@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "ibkr-agent-gateway-remote": {
+      "url": "https://gateway.example.com/mcp",
+      "auth": {
+        "CLIENT_ID": "${env:IBKR_MCP_OAUTH_CLIENT_ID}",
+        "scopes": [
+          "ibkr:health:read",
+          "ibkr:accounts:read"
+        ]
+      }
+    }
+  }
+}

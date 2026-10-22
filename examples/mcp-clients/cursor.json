@@ -9,7 +9,8 @@
         "serve",
         "--transport",
         "stdio"
-      ]
+      ],
+      "type": "stdio"
     }
   }
 }

@@ -1,7 +1,6 @@
 {
-  "mcpServers": [
-    {
-      "name": "ibkr-agent-gateway",
+  "mcpServers": {
+    "ibkr-agent-gateway": {
       "command": "ibkr-agent",
       "args": [
         "--config",
@@ -10,7 +9,8 @@
         "serve",
         "--transport",
         "stdio"
-      ]
+      ],
+      "type": "stdio"
     }
-  ]
+  }
 }
