@@ -234,10 +234,9 @@ impl CliRuntimeConfig {
         let backend = parse_backend(&file_config.broker.backend)?;
         let client_portal_base_url = match backend {
             BrokerBackendKind::Fake => None,
-            BrokerBackendKind::ClientPortalGateway => Some(parse_url(
-                file_config.broker.base_url.as_deref(),
-                "broker.base_url",
-            )?),
+            BrokerBackendKind::ClientPortalGateway | BrokerBackendKind::SidecarRelay => Some(
+                parse_url(file_config.broker.base_url.as_deref(), "broker.base_url")?,
+            ),
         };
         let verify_tls = !file_config
             .broker
@@ -596,6 +595,7 @@ fn parse_backend(value: &str) -> Result<BrokerBackendKind, GatewayError> {
     match value {
         "fake" => Ok(BrokerBackendKind::Fake),
         "client_portal_gateway" => Ok(BrokerBackendKind::ClientPortalGateway),
+        "sidecar_relay" => Ok(BrokerBackendKind::SidecarRelay),
         _ => Err(GatewayError::new(
             ErrorCode::ConfigInvalid,
             format!("Unsupported broker backend: {value}"),

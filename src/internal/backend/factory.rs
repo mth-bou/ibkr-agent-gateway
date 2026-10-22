@@ -34,25 +34,39 @@ pub fn create_backend_with_market_policy(
     policy: crate::internal::domain::MarketDataPolicy,
 ) -> Result<Box<dyn IbkrBackend>, GatewayError> {
     crate::internal::config::validate_market_data_policy(&policy)?;
-    let inner: Box<dyn IbkrBackend> = match config.backend {
-        BrokerBackendKind::Fake => Ok::<Box<dyn IbkrBackend>, GatewayError>(Box::new(
-            FakeBackend::new(FakeFixtureStore::new(config.fixture_root)),
-        )),
-        BrokerBackendKind::ClientPortalGateway => {
-            let Some(base_url) = config.client_portal_base_url else {
-                return Err(GatewayError::new(
-                    ErrorCode::ConfigMissingBrokerBaseUrl,
-                    "Client Portal Gateway base URL is required",
-                    false,
-                    Some("Configure broker.client_portal_gateway.base_url".to_string()),
-                ));
-            };
-            Ok::<Box<dyn IbkrBackend>, GatewayError>(Box::new(ClientPortalBackend::new(
-                ClientPortalClient::new(base_url, config.verify_tls)?,
-                config.audit_hmac_key,
-            )))
-        }
-    }?;
+    let inner: Box<dyn IbkrBackend> =
+        match config.backend {
+            BrokerBackendKind::Fake => Ok::<Box<dyn IbkrBackend>, GatewayError>(Box::new(
+                FakeBackend::new(FakeFixtureStore::new(config.fixture_root)),
+            )),
+            BrokerBackendKind::SidecarRelay => {
+                let url = config
+                    .client_portal_base_url
+                    .ok_or_else(crate::internal::sidecar::network::config::configuration_error)?;
+                if !config.verify_tls {
+                    return Err(crate::internal::sidecar::network::config::configuration_error());
+                }
+                let token =
+                    crate::internal::sidecar::network::config::secret("IBKR_RELAY_GATEWAY_TOKEN")?;
+                Ok(Box::new(
+                    crate::internal::sidecar::network::backend::RelayBackend::new(url, &token)?,
+                ) as Box<dyn IbkrBackend>)
+            }
+            BrokerBackendKind::ClientPortalGateway => {
+                let Some(base_url) = config.client_portal_base_url else {
+                    return Err(GatewayError::new(
+                        ErrorCode::ConfigMissingBrokerBaseUrl,
+                        "Client Portal Gateway base URL is required",
+                        false,
+                        Some("Configure broker.client_portal_gateway.base_url".to_string()),
+                    ));
+                };
+                Ok::<Box<dyn IbkrBackend>, GatewayError>(Box::new(ClientPortalBackend::new(
+                    ClientPortalClient::new(base_url, config.verify_tls)?,
+                    config.audit_hmac_key,
+                )))
+            }
+        }?;
     Ok(Box::new(super::policy::PolicyBackend { inner, policy }))
 }
 

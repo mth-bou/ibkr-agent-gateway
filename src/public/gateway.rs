@@ -55,6 +55,16 @@ impl GatewayConfig {
         }
     }
 
+    /// Creates an authenticated read-only relay backend. The credential is read
+    /// from `IBKR_RELAY_GATEWAY_TOKEN`; HTTPS is required except literal loopback.
+    #[must_use]
+    pub fn sidecar_relay(base_url: Url) -> Self {
+        Self {
+            backend: BrokerBackendKind::SidecarRelay,
+            ..Self::client_portal(base_url)
+        }
+    }
+
     /// Overrides TLS verification for Client Portal Gateway calls.
     #[must_use]
     pub const fn with_verify_tls(mut self, verify_tls: bool) -> Self {

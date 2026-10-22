@@ -15,6 +15,8 @@ pub enum BrokerBackendKind {
     ClientPortalGateway,
     /// Deterministic fake backend for offline validation.
     Fake,
+    /// Authenticated read-only reverse sidecar relay.
+    SidecarRelay,
 }
 
 /// Externally visible broker session status.

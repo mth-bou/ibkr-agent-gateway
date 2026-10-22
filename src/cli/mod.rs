@@ -514,6 +514,24 @@ pub enum McpCommand {
 /// Sidecar commands.
 #[derive(Debug, Subcommand)]
 pub enum SidecarCommand {
+    /// Run the private remote relay service behind HTTPS termination.
+    Serve {
+        /// Explicit relay settings file.
+        #[arg(long)]
+        settings: std::path::PathBuf,
+    },
+    /// Run the local outbound-only sidecar daemon.
+    Run {
+        /// Explicit daemon settings file.
+        #[arg(long)]
+        settings: std::path::PathBuf,
+    },
+    /// Revoke the configured pairing durably, including on running relays.
+    Revoke {
+        /// Explicit relay settings file.
+        #[arg(long)]
+        settings: std::path::PathBuf,
+    },
     /// Sidecar identity commands.
     Identity {
         /// Identity subcommand.
@@ -633,6 +651,11 @@ pub async fn run_from_args(
 
 /// Runs the parsed CLI.
 pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> {
+    if let Command::Sidecar { command } = &cli.command
+        && let Some(result) = commands::sidecar::network_command(command).await
+    {
+        return result;
+    }
     let runtime = CliRuntime::load(cli.config.as_deref()).await?;
     let audit_metadata = command_audit_metadata(&cli.command);
     if let Some(metadata) = audit_metadata
@@ -1013,6 +1036,12 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
             )
             .await
         }
+        Command::Sidecar {
+            command:
+                SidecarCommand::Serve { .. }
+                | SidecarCommand::Run { .. }
+                | SidecarCommand::Revoke { .. },
+        } => Err(crate::internal::sidecar::network::config::configuration_error()),
         Command::Sidecar {
             command:
                 SidecarCommand::Identity {
