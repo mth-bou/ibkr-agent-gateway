@@ -45,13 +45,19 @@ pub fn hmac_sha256_hex(secret: &[u8], value: &[u8]) -> Result<String, hmac::dige
 /// Returns true when a field name is sensitive.
 #[must_use]
 pub fn is_sensitive_field_name(name: &str) -> bool {
+    // Header, snake_case and camelCase spellings identify the same credential.
+    let normalized: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
     SENSITIVE_FIELD_NAMES.iter().any(|sensitive| {
-        let needle = sensitive.as_bytes();
-        name.len() >= needle.len()
-            && name
-                .as_bytes()
-                .windows(needle.len())
-                .any(|window| window.eq_ignore_ascii_case(needle))
+        let needle: String = sensitive
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|character| character.to_ascii_lowercase())
+            .collect();
+        normalized.contains(&needle)
     })
 }
 
@@ -214,6 +220,23 @@ mod scrub_tests {
         assert!(is_sensitive_field_name("X-AuthORIZATION-Header"));
         assert!(is_sensitive_field_name("session_cookie"));
         assert!(!is_sensitive_field_name("symbol"));
+    }
+
+    #[test]
+    fn redacts_header_and_camel_case_credential_names() {
+        let (value, redactions) = super::scrub_json(json!({
+            "nested": {
+                "X-Api-Key": "synthetic-key",
+                "privateKey": "synthetic-private",
+                "clientSecret": "synthetic-client",
+                "symbol": "AAPL"
+            }
+        }));
+        for key in ["X-Api-Key", "privateKey", "clientSecret"] {
+            assert_eq!(value["nested"][key], "[REDACTED]", "key {key}");
+        }
+        assert_eq!(value["nested"]["symbol"], "AAPL");
+        assert_eq!(redactions.len(), 3);
     }
 }
 

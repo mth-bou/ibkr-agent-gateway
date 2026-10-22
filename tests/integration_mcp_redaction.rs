@@ -19,7 +19,8 @@ fn stdio_and_cli_redact_nested_broker_payloads_and_errors() -> Result<(), Box<dy
     let root = std::env::temp_dir().join(format!("ibkr-redaction-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root)?;
     let fixture = json!({"account_id":"DU123", "positions":[{"symbol":"AAPL", "Access_Token":"synthetic-access",
-        "nested":{"Cookie":"synthetic-cookie", "authorization":"Bearer synthetic-auth"}}],
+        "nested":{"Cookie":"synthetic-cookie", "authorization":"Bearer synthetic-auth",
+            "X-Api-Key":"synthetic-header-key", "privateKey":"synthetic-private-key", "clientSecret":"synthetic-client-secret"}}],
         "note":"Bearer synthetic-value", "password":"synthetic-password", "local_path":"/home/synthetic/private"});
     std::fs::write(root.join("portfolio_snapshot.json"), fixture.to_string())?;
     let config = root.join("config.yaml");
@@ -85,6 +86,9 @@ fn stdio_and_cli_redact_nested_broker_payloads_and_errors() -> Result<(), Box<dy
             "synthetic-auth",
             "synthetic-value",
             "synthetic-password",
+            "synthetic-header-key",
+            "synthetic-private-key",
+            "synthetic-client-secret",
             "/home/synthetic",
         ] {
             assert!(!rendered.contains(marker), "output leaks {marker}");
