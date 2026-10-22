@@ -3,7 +3,8 @@
 # https://docs.continue.dev/reference
 # https://docs.continue.dev/customize/deep-dives/mcp
 # Replace the config path with your absolute, operator-owned gateway config.
-# Supply that config's audit HMAC environment variable to the Continue process.
+# Resolve IBKR_AUDIT_HMAC_SECRET through Continue local secrets.
+# Match the environment name to audit.hmac_secret_env in the gateway config.
 # Model/provider configuration is separate; this profile contains no API key.
 # Continue also imports Cursor-compatible JSON from .continue/mcpServers/.
 # Remote streamable-http transport is documented; interactive OAuth configuration
@@ -22,3 +23,5 @@ mcpServers:
       - serve
       - --transport
       - stdio
+    env:
+      IBKR_AUDIT_HMAC_SECRET: ${{ secrets.IBKR_AUDIT_HMAC_SECRET }}

@@ -93,7 +93,7 @@ async fn selected_configuration_is_observable(profile_name: &str) -> TestResult 
     std::fs::write(
         &selected,
         format!(
-            "broker:\n  backend: client_portal_gateway\n  base_url: {}\nauth:\n  enabled_scopes: [ibkr:health:read, ibkr:accounts:read]\naudit:\n  sqlite_path: {}\n  hmac_secret_env: CLIENT_PROFILE_AUDIT_KEY\n",
+            "broker:\n  backend: client_portal_gateway\n  base_url: {}\nauth:\n  enabled_scopes: [ibkr:health:read, ibkr:accounts:read]\naudit:\n  sqlite_path: {}\n  hmac_secret_env: IBKR_AUDIT_HMAC_SECRET\n",
             server.uri(),
             root.join("audit.sqlite3").display()
         ),
@@ -102,14 +102,27 @@ async fn selected_configuration_is_observable(profile_name: &str) -> TestResult 
     command
         .args(launch_arguments(entry, &selected)?)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .env(
-            "CLIENT_PROFILE_AUDIT_KEY",
-            "synthetic-profile-audit-key-at-least-32-bytes",
-        )
+        // MCP clients may forward only explicitly configured environment values.
+        .env_clear()
         .env("NO_PROXY", "127.0.0.1,localhost")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(environment) = entry["env"].as_object() {
+        for (name, value) in environment {
+            let expected = if profile_name == "cursor.json" {
+                "${env:IBKR_AUDIT_HMAC_SECRET}"
+            } else {
+                "${{ secrets.IBKR_AUDIT_HMAC_SECRET }}"
+            };
+            assert_eq!(name, "IBKR_AUDIT_HMAC_SECRET");
+            assert_eq!(
+                value, expected,
+                "profile must reference a client-resolved secret"
+            );
+            command.env(name, "synthetic-profile-audit-key-at-least-32-bytes");
+        }
+    }
     // Reproduce the old profiles exactly: their IBKR_CONFIG variable was supplied
     // but never read by Clap. New profiles select the same file via --config.
     if entry["env"].get("IBKR_CONFIG").is_some() {
@@ -240,7 +253,7 @@ fn json_client_profiles_use_documented_map_entries_and_explicit_stdio_type() -> 
                 .is_some_and(|args| args.iter().any(|arg| arg == "--config"))
         );
         assert!(
-            entry.get("env").is_none(),
+            entry["env"].get("IBKR_CONFIG").is_none(),
             "environment-only IBKR_CONFIG cannot select a CLI configuration"
         );
     }

@@ -10,7 +10,10 @@
         "--transport",
         "stdio"
       ],
-      "type": "stdio"
+      "type": "stdio",
+      "env": {
+        "IBKR_AUDIT_HMAC_SECRET": "${env:IBKR_AUDIT_HMAC_SECRET}"
+      }
     }
   }
 }
