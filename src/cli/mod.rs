@@ -123,6 +123,12 @@ pub enum Command {
         #[command(subcommand)]
         command: AuditCommand,
     },
+    /// Durable live kill switch shared with running gateway processes.
+    KillSwitch {
+        /// Operator action.
+        #[command(subcommand)]
+        command: KillSwitchCommand,
+    },
     /// MCP commands.
     Mcp {
         /// MCP subcommand.
@@ -134,6 +140,23 @@ pub enum Command {
         /// Sidecar subcommand.
         #[command(subcommand)]
         command: SidecarCommand,
+    },
+}
+
+/// Operator actions on the durable live gate.
+#[derive(Debug, Subcommand)]
+pub enum KillSwitchCommand {
+    /// Inspect the persisted gate.
+    Status,
+    /// Permit future live writes after all other gates pass.
+    Open {
+        #[arg(long)]
+        reason: String,
+    },
+    /// Refuse future live writes immediately.
+    Close {
+        #[arg(long)]
+        reason: String,
     },
 }
 
@@ -608,6 +631,15 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
 
     let result = match &cli.command {
         Command::Health => commands::health::run(cli.json),
+        Command::KillSwitch { command } => {
+            commands::kill_switch::run(
+                &runtime.audit_writer,
+                command,
+                runtime.live_trading_config.enabled,
+                cli.json,
+            )
+            .await
+        }
         Command::Backend {
             command: BackendCommand::Status,
         } => commands::backend::status(runtime.backend.as_ref(), cli.json).await,
@@ -1012,6 +1044,16 @@ struct CommandAuditMetadata<'a> {
 
 fn command_audit_metadata(command: &Command) -> Option<CommandAuditMetadata<'_>> {
     match command {
+        Command::KillSwitch { command } => Some(meta(
+            "ibkr_kill_switch_control",
+            match command {
+                KillSwitchCommand::Status => HEALTH_READ,
+                KillSwitchCommand::Open { .. } => ORDERS_LIVE_SUBMIT,
+                KillSwitchCommand::Close { .. } => ORDERS_LIVE_CANCEL,
+            },
+            AuditEventType::ToolCompleted,
+            None,
+        )),
         Command::Health => Some(meta(
             "ibkr_health",
             HEALTH_READ,
@@ -1364,5 +1406,24 @@ mod tests {
             unreachable!("audit commands must be guarded by audit metadata");
         };
         assert_eq!(metadata.scope, AUDIT_READ);
+    }
+}
+
+#[cfg(test)]
+mod kill_switch_command_tests {
+    use super::*;
+    #[test]
+    fn operator_can_address_the_running_gate_through_durable_control_commands() {
+        assert!(
+            Cli::try_parse_from([
+                "ibkr-agent",
+                "kill-switch",
+                "close",
+                "--reason",
+                "operator stop"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["ibkr-agent", "kill-switch", "status"]).is_ok());
     }
 }

@@ -481,3 +481,35 @@ async fn ambiguous_writer_failures_keep_approvals_reserved()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn durable_kill_switch_is_shared_with_an_existing_runtime_and_survives_reconnect()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{domain::LocalUserId, orders::KillSwitch};
+    let dir = std::env::temp_dir().join(format!("ibkr-control-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let url = format!("sqlite://{}?mode=rwc", dir.join("audit.db").display());
+    let key = Arc::new(AuditHmacKey::ephemeral()?);
+    let runtime = SqliteAuditWriter::connect(&url, key.clone()).await?;
+    assert!(!runtime.live_kill_switch().await?.is_open());
+    let operator = SqliteAuditWriter::connect(&url, key.clone()).await?;
+    operator
+        .set_live_kill_switch(&KillSwitch::open(
+            LocalUserId::from_static("operator"),
+            "paper validated",
+        ))
+        .await?;
+    assert!(runtime.live_kill_switch().await?.is_open());
+    operator
+        .set_live_kill_switch(&KillSwitch::closed(
+            LocalUserId::from_static("operator"),
+            "emergency",
+        ))
+        .await?;
+    assert!(!runtime.live_kill_switch().await?.is_open());
+    let restarted = SqliteAuditWriter::connect(&url, key).await?;
+    assert!(!restarted.live_kill_switch().await?.is_open());
+    drop((operator, runtime, restarted));
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

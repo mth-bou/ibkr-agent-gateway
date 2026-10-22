@@ -143,6 +143,48 @@ impl SqliteAuditWriter {
         self.audit_hmac_key.compute_account_id_hash(account_id)
     }
 
+    /// Reads the durable operator gate. Missing state always means closed.
+    pub async fn live_kill_switch(
+        &self,
+    ) -> Result<crate::internal::orders::KillSwitch, GatewayError> {
+        let row = query(
+            "SELECT payload_json FROM gateway_controls WHERE control_name = 'live_kill_switch'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| map_audit_error(err, "read live kill switch"))?;
+        match row {
+            None => Ok(crate::internal::orders::KillSwitch::closed(
+                crate::internal::domain::LocalUserId::from_static("gateway"),
+                "not enabled by an operator",
+            )),
+            Some(row) => {
+                let payload: String = row
+                    .try_get("payload_json")
+                    .map_err(|err| map_audit_error(err, "decode live kill switch"))?;
+                serde_json::from_str(&payload).map_err(|_| {
+                    GatewayError::new(
+                        ErrorCode::AuditWriteFailed,
+                        "Invalid durable live kill switch",
+                        false,
+                        None,
+                    )
+                })
+            }
+        }
+    }
+
+    /// Updates the operator gate shared by every process using this database.
+    pub async fn set_live_kill_switch(
+        &self,
+        value: &crate::internal::orders::KillSwitch,
+    ) -> Result<(), GatewayError> {
+        let payload = serialize_audit_payload(value, "serialize live kill switch")?;
+        query("INSERT INTO gateway_controls (control_name, payload_json) VALUES ('live_kill_switch', ?1) ON CONFLICT(control_name) DO UPDATE SET payload_json = excluded.payload_json")
+            .bind(payload).execute(&self.pool).await.map_err(|err| map_audit_error(err, "set live kill switch"))?;
+        Ok(())
+    }
+
     /// Opens a SQLite audit writer and ensures the schema exists.
     ///
     /// The connection is configured for WAL journalling and `NORMAL`
@@ -191,6 +233,10 @@ impl SqliteAuditWriter {
             .execute(&pool)
             .await
             .map_err(|err| map_audit_error(err, "apply approval reservation migration"))?;
+        query(include_str!("migrations/0006_gateway_controls.sql"))
+            .execute(&pool)
+            .await
+            .map_err(|err| map_audit_error(err, "apply runtime control migration"))?;
         ensure_order_idempotency_columns(&pool).await?;
 
         let last_chain_hash = load_last_chain_hash(&pool).await?;

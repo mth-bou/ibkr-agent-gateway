@@ -66,6 +66,19 @@ pub async fn serve(
     live_writer: &dyn LiveOrderWriter,
     options: McpServeOptions<'_>,
 ) -> Result<(), GatewayError> {
+    if options.open_live_kill_switch && !options.describe {
+        if !live_config.enabled {
+            return Err(GatewayError::new(
+                ErrorCode::LiveTradingDisabled,
+                "Cannot open live gate while live trading is disabled",
+                false,
+                None,
+            ));
+        }
+        audit_writer
+            .set_live_kill_switch(&crate::cli::commands::orders_live::kill_switch(true))
+            .await?;
+    }
     let status = match options.transport {
         "stdio" => {
             if options.describe {
@@ -109,7 +122,6 @@ pub async fn serve(
                     audit_writer,
                     live_config,
                     live_writer,
-                    options.open_live_kill_switch,
                     options.live_limit_policy,
                     &config,
                 )
@@ -137,7 +149,6 @@ async fn serve_http(
     audit_writer: &SqliteAuditWriter,
     live_config: &LiveTradingConfig,
     live_writer: &dyn LiveOrderWriter,
-    open_live_kill_switch: bool,
     live_limit_policy: Option<&crate::internal::risk::LiveLimitPolicy>,
     config: &RemoteMcpConfig,
 ) -> Result<(), GatewayError> {
@@ -169,7 +180,6 @@ async fn serve_http(
         audit_writer,
         live_config,
         live_writer,
-        open_live_kill_switch,
         live_limit_policy,
         config,
         jwks_url,
@@ -200,7 +210,6 @@ struct HttpServeRuntime<'a> {
     audit_writer: &'a SqliteAuditWriter,
     live_config: &'a LiveTradingConfig,
     live_writer: &'a dyn LiveOrderWriter,
-    open_live_kill_switch: bool,
     live_limit_policy: Option<&'a crate::internal::risk::LiveLimitPolicy>,
     config: &'a RemoteMcpConfig,
     jwks_url: url::Url,
@@ -301,7 +310,6 @@ async fn handle_http_request(
         session_id: auth_context.session_id.clone(),
         live_config: runtime.live_config,
         live_writer: runtime.live_writer,
-        open_live_kill_switch: runtime.open_live_kill_switch,
         live_limit_policy: runtime.live_limit_policy,
     };
     match handle_stdio_request(&tool_runtime, &body).await {
@@ -662,7 +670,6 @@ async fn serve_stdio(
         session_id: SessionId::new(),
         live_config,
         live_writer,
-        open_live_kill_switch: options.open_live_kill_switch,
         live_limit_policy: options.live_limit_policy,
     };
     let mut reconciliation_interval = tokio::time::interval(Duration::from_secs(
@@ -725,7 +732,6 @@ struct StdioToolRuntime<'a> {
     session_id: SessionId,
     live_config: &'a LiveTradingConfig,
     live_writer: &'a dyn LiveOrderWriter,
-    open_live_kill_switch: bool,
     live_limit_policy: Option<&'a crate::internal::risk::LiveLimitPolicy>,
 }
 
@@ -846,7 +852,7 @@ async fn execute_tool(
             Ok(serde_json::to_value(runtime.backend.keepalive().await?).map_err(output_error)?)
         }
         "ibkr_kill_switch_status" => Ok(serde_json::to_value(
-            crate::cli::commands::orders_live::kill_switch(runtime.open_live_kill_switch),
+            runtime.audit_writer.live_kill_switch().await?,
         )
         .map_err(output_error)?),
         "ibkr_accounts_list" => {
@@ -1139,9 +1145,7 @@ async fn execute_tool(
                     live_config: runtime.live_config.clone(),
                     live_limit_policy: crate::internal::risk::LiveLimitPolicy::default(),
                     live_group_writer: &crate::internal::orders::LocalCandidateLiveGroupWriter,
-                    kill_switch: crate::cli::commands::orders_live::kill_switch(
-                        runtime.open_live_kill_switch,
-                    ),
+                    kill_switch: runtime.audit_writer.live_kill_switch().await?,
                     migration_checklist: crate::cli::commands::orders_live::migration_checklist(
                         runtime.live_config.paper_to_live_checklist_acknowledged,
                     ),
@@ -1185,9 +1189,7 @@ async fn execute_tool(
                     live_config: runtime.live_config.clone(),
                     live_limit_policy: live_policy,
                     live_group_writer: &live_group_writer,
-                    kill_switch: crate::cli::commands::orders_live::kill_switch(
-                        runtime.open_live_kill_switch,
-                    ),
+                    kill_switch: runtime.audit_writer.live_kill_switch().await?,
                     migration_checklist: crate::cli::commands::orders_live::migration_checklist(
                         runtime.live_config.paper_to_live_checklist_acknowledged,
                     ),
@@ -1211,9 +1213,7 @@ async fn execute_tool(
                 writer: runtime.live_writer,
                 policy_registry: &policy_registry,
                 live_config: runtime.live_config.clone(),
-                kill_switch: crate::cli::commands::orders_live::kill_switch(
-                    runtime.open_live_kill_switch,
-                ),
+                kill_switch: runtime.audit_writer.live_kill_switch().await?,
                 migration_checklist: crate::cli::commands::orders_live::migration_checklist(
                     runtime.live_config.paper_to_live_checklist_acknowledged,
                 ),
@@ -1512,7 +1512,6 @@ mod tests {
             session_id: SessionId::new(),
             live_config: &live_config,
             live_writer: &live_writer,
-            open_live_kill_switch: false,
             live_limit_policy: None,
         };
         handle_stdio_request(&runtime, request).await
@@ -1535,6 +1534,39 @@ mod tests {
                 None,
             )
         })
+    }
+
+    #[tokio::test]
+    async fn an_existing_mcp_runtime_observes_operator_gate_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi"));
+        let audit =
+            SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                .await?;
+        let scopes = ScopeSet::read_only([crate::internal::auth::HEALTH_READ])?;
+        let config = LiveTradingConfig::default();
+        let runtime = StdioToolRuntime {
+            backend: &backend,
+            audit_writer: &audit,
+            scopes: &scopes,
+            user_id: LocalUserId::from_static("operator"),
+            request_id: Some(crate::internal::domain::RequestId::new()),
+            session_id: SessionId::new(),
+            live_config: &config,
+            live_writer: &LocalCandidateLiveWriter,
+            live_limit_policy: None,
+        };
+        let request = json!({"params":{"name":"ibkr_kill_switch_status","arguments":{}}});
+        assert_eq!(call_tool(&runtime, &request).await?["state"], "closed");
+        audit
+            .set_live_kill_switch(&crate::cli::commands::orders_live::kill_switch(true))
+            .await?;
+        assert_eq!(call_tool(&runtime, &request).await?["state"], "open");
+        audit
+            .set_live_kill_switch(&crate::cli::commands::orders_live::kill_switch(false))
+            .await?;
+        assert_eq!(call_tool(&runtime, &request).await?["state"], "closed");
+        Ok(())
     }
 
     #[tokio::test]
@@ -1655,7 +1687,6 @@ mod tests {
             audit_writer: &writer,
             live_config: &live_config,
             live_writer: &live_writer,
-            open_live_kill_switch: false,
             live_limit_policy: None,
             config: &config,
             jwks_url,
@@ -2154,7 +2185,6 @@ mod tests {
             audit_writer: &writer,
             live_config: &live_config,
             live_writer: &live_writer,
-            open_live_kill_switch: false,
             live_limit_policy: None,
             config: &config,
             jwks_url,
@@ -2225,7 +2255,6 @@ mod tests {
             audit_writer: &writer,
             live_config: &live_config,
             live_writer: &live_writer,
-            open_live_kill_switch: false,
             live_limit_policy: None,
             config: &config,
             jwks_url,

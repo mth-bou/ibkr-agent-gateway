@@ -7,6 +7,7 @@ pub mod audit;
 pub mod backend;
 pub mod contracts;
 pub mod health;
+pub mod kill_switch;
 pub mod market;
 pub mod mcp;
 pub mod orders;

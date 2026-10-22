@@ -84,7 +84,7 @@ pub async fn submit(
         live_config,
         live_scope_granted: gates.live_scope,
         live_limit_context,
-        kill_switch: kill_switch(gates.open_kill_switch),
+        kill_switch: audit_writer.live_kill_switch().await?,
         audit_available: true,
         migration_checklist: migration_checklist(gates.acknowledge_migration),
     };
@@ -173,7 +173,7 @@ pub async fn cancel(
         idempotency_key: idempotency_key.clone(),
         live_config: live_config_for_invocation(runtime.live_config, gates.enable_live),
         live_scope_granted: gates.live_scope,
-        kill_switch: kill_switch(gates.open_kill_switch),
+        kill_switch: audit_writer.live_kill_switch().await?,
         audit_available: true,
         migration_checklist: migration_checklist(gates.acknowledge_migration),
     };
