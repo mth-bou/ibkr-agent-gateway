@@ -47,6 +47,15 @@ pub async fn submit(
         .load_order_preview(&approval.preview_id)
         .await?
         .ok_or_else(missing_preview)?;
+    if approval.account_id != account_id || preview_record.validated_order.account_id != account_id
+    {
+        return Err(GatewayError::new(
+            ErrorCode::InputUnauthorizedAccount,
+            "Requested account does not match the approved live order",
+            false,
+            Some("Use the account associated with the approval and preview".to_string()),
+        ));
+    }
     let idempotency_key = IdempotencyKey::new(idempotency_key)?;
     let request_hash = stable_request_hash(
         "cli.live.submit",
