@@ -965,7 +965,7 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
                 },
         } => {
             let live_writer = runtime.live_order_writer(*live_broker)?;
-            let _paper_writer = runtime.paper_order_writer(*paper_broker)?;
+            let paper_writer = runtime.paper_order_writer(*paper_broker)?;
             commands::mcp::serve(
                 runtime.backend.as_ref(),
                 &runtime.audit_writer,
@@ -982,6 +982,9 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
                     live_reconciler_interval_seconds: runtime.live_reconciler_interval_seconds,
                     open_live_kill_switch: *open_live_kill_switch,
                     live_limit_policy: runtime.live_limit_policy.as_ref(),
+                    paper_writer: paper_writer.as_ref(),
+                    paper_trading_config: &runtime.paper_trading_config,
+                    simulate_paper_groups: *paper_broker == PaperBrokerChoice::LocalCandidate,
                 },
             )
             .await

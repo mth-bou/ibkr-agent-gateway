@@ -76,6 +76,12 @@ pub struct McpServeOptions<'a> {
     pub open_live_kill_switch: bool,
     /// Explicit live policy loaded from operator configuration.
     pub live_limit_policy: Option<&'a crate::internal::risk::LiveLimitPolicy>,
+    /// Explicitly selected paper broker writer.
+    pub paper_writer: &'a dyn crate::internal::orders::PaperOrderWriter,
+    /// Validated operator-owned paper account allowlist.
+    pub paper_trading_config: &'a crate::internal::config::PaperTradingConfig,
+    /// Whether grouped paper calls are explicitly offline simulations.
+    pub simulate_paper_groups: bool,
 }
 
 /// Runs `ibkr-agent mcp serve`.
@@ -143,7 +149,7 @@ pub async fn serve(
                     audit_writer,
                     live_config,
                     live_writer,
-                    options.live_limit_policy,
+                    &options,
                     &config,
                 )
                 .await;
@@ -170,7 +176,7 @@ async fn serve_http(
     audit_writer: &SqliteAuditWriter,
     live_config: &LiveTradingConfig,
     live_writer: &dyn LiveOrderWriter,
-    live_limit_policy: Option<&crate::internal::risk::LiveLimitPolicy>,
+    options: &McpServeOptions<'_>,
     config: &RemoteMcpConfig,
 ) -> Result<(), GatewayError> {
     crate::internal::config::validate_remote_mcp_config(config, config.enabled)?;
@@ -201,7 +207,10 @@ async fn serve_http(
         audit_writer,
         live_config,
         live_writer,
-        live_limit_policy,
+        live_limit_policy: options.live_limit_policy,
+        paper_writer: options.paper_writer,
+        paper_trading_config: options.paper_trading_config,
+        simulate_paper_groups: options.simulate_paper_groups,
         config,
         jwks_url,
         jwks_client,
@@ -257,6 +266,9 @@ struct HttpServeRuntime<'a> {
     live_config: &'a LiveTradingConfig,
     live_writer: &'a dyn LiveOrderWriter,
     live_limit_policy: Option<&'a crate::internal::risk::LiveLimitPolicy>,
+    paper_writer: &'a dyn crate::internal::orders::PaperOrderWriter,
+    paper_trading_config: &'a crate::internal::config::PaperTradingConfig,
+    simulate_paper_groups: bool,
     config: &'a RemoteMcpConfig,
     jwks_url: url::Url,
     jwks_client: crate::internal::oauth::JwksHttpClient,
@@ -387,6 +399,9 @@ async fn handle_http_request(
         live_config: runtime.live_config,
         live_writer: runtime.live_writer,
         live_limit_policy: runtime.live_limit_policy,
+        paper_writer: runtime.paper_writer,
+        paper_trading_config: runtime.paper_trading_config,
+        simulate_paper_groups: runtime.simulate_paper_groups,
     };
     match handle_stdio_request(&tool_runtime, &body).await {
         Some(response) => http_json_response(200, response),
@@ -961,6 +976,9 @@ async fn serve_stdio(
         live_config,
         live_writer,
         live_limit_policy: options.live_limit_policy,
+        paper_writer: options.paper_writer,
+        paper_trading_config: options.paper_trading_config,
+        simulate_paper_groups: options.simulate_paper_groups,
     };
     let maintenance = run_periodic_maintenance(
         backend,
@@ -1012,6 +1030,9 @@ struct StdioToolRuntime<'a> {
     live_config: &'a LiveTradingConfig,
     live_writer: &'a dyn LiveOrderWriter,
     live_limit_policy: Option<&'a crate::internal::risk::LiveLimitPolicy>,
+    paper_writer: &'a dyn crate::internal::orders::PaperOrderWriter,
+    paper_trading_config: &'a crate::internal::config::PaperTradingConfig,
+    simulate_paper_groups: bool,
 }
 
 async fn handle_stdio_request(runtime: &StdioToolRuntime<'_>, request: &Value) -> Option<Value> {
@@ -1429,6 +1450,30 @@ async fn execute_tool(
         | "ibkr_paper_order_cancel"
         | "ibkr_paper_order_modify"
         | "ibkr_paper_bracket_order_submit" => {
+            if name == "ibkr_paper_bracket_order_submit" {
+                if !runtime.simulate_paper_groups {
+                    return Err(GatewayError::new(
+                        ErrorCode::BrokerCapabilityUnavailable,
+                        "Selected paper writer has no broker-linked bracket capability",
+                        false,
+                        None,
+                    ));
+                }
+                let account = parse_account_id(arg_string(args, "account_id")?)?;
+                if !runtime.paper_trading_config.enabled
+                    || !runtime
+                        .paper_trading_config
+                        .allowed_accounts
+                        .contains(&account)
+                {
+                    return Err(GatewayError::new(
+                        ErrorCode::PaperTradingDisabled,
+                        "Paper account is not enabled in operator configuration",
+                        false,
+                        None,
+                    ));
+                }
+            }
             if name == "ibkr_bracket_order_preview" || name == "ibkr_paper_bracket_order_submit" {
                 let context = crate::internal::mcp::order_groups::McpOrderGroupContext {
                     backend: runtime.backend,
@@ -1453,8 +1498,13 @@ async fn execute_tool(
                 backend: runtime.backend,
                 audit_writer: runtime.audit_writer,
             };
-            crate::internal::mcp::order_workflows::handle_order_workflow_tool(
+            let paper = crate::internal::mcp::order_workflows::McpPaperOrderRuntime {
+                config: runtime.paper_trading_config,
+                writer: runtime.paper_writer,
+            };
+            crate::internal::mcp::order_workflows::handle_order_workflow_tool_with_runtime(
                 &context,
+                &paper,
                 runtime.scopes,
                 name,
                 args,
@@ -1804,6 +1854,14 @@ mod tests {
             live_config: &live_config,
             live_writer: &live_writer,
             live_limit_policy: None,
+            paper_writer: &crate::internal::orders::LocalCandidatePaperWriter,
+            paper_trading_config: &crate::internal::config::PaperTradingConfig {
+                enabled: true,
+                allowed_accounts: vec![crate::internal::domain::AccountId::from_static(
+                    "DU1234567",
+                )],
+            },
+            simulate_paper_groups: true,
         };
         handle_stdio_request(&runtime, request).await
     }
@@ -1846,6 +1904,14 @@ mod tests {
             live_config: &config,
             live_writer: &LocalCandidateLiveWriter,
             live_limit_policy: None,
+            paper_writer: &crate::internal::orders::LocalCandidatePaperWriter,
+            paper_trading_config: &crate::internal::config::PaperTradingConfig {
+                enabled: true,
+                allowed_accounts: vec![crate::internal::domain::AccountId::from_static(
+                    "DU1234567",
+                )],
+            },
+            simulate_paper_groups: true,
         };
         let request = json!({"params":{"name":"ibkr_kill_switch_status","arguments":{}}});
         assert_eq!(call_tool(&runtime, &request).await?["state"], "closed");
@@ -1979,6 +2045,14 @@ mod tests {
             live_config: &live_config,
             live_writer: &live_writer,
             live_limit_policy: None,
+            paper_writer: &crate::internal::orders::LocalCandidatePaperWriter,
+            paper_trading_config: &crate::internal::config::PaperTradingConfig {
+                enabled: true,
+                allowed_accounts: vec![crate::internal::domain::AccountId::from_static(
+                    "DU1234567",
+                )],
+            },
+            simulate_paper_groups: true,
             config: &config,
             jwks_url,
             jwks_client: crate::internal::oauth::JwksHttpClient::default(),
@@ -2189,6 +2263,14 @@ mod tests {
             live_config: &live_config,
             live_writer: &live_writer,
             live_limit_policy: None,
+            paper_writer: &crate::internal::orders::LocalCandidatePaperWriter,
+            paper_trading_config: &crate::internal::config::PaperTradingConfig {
+                enabled: true,
+                allowed_accounts: vec![crate::internal::domain::AccountId::from_static(
+                    "DU1234567",
+                )],
+            },
+            simulate_paper_groups: true,
             config: &config,
             jwks_url: url::Url::parse("https://issuer.example/jwks")?,
             jwks_client: crate::internal::oauth::JwksHttpClient::default(),
@@ -2759,6 +2841,14 @@ mod tests {
             live_config: &live_config,
             live_writer: &live_writer,
             live_limit_policy: None,
+            paper_writer: &crate::internal::orders::LocalCandidatePaperWriter,
+            paper_trading_config: &crate::internal::config::PaperTradingConfig {
+                enabled: true,
+                allowed_accounts: vec![crate::internal::domain::AccountId::from_static(
+                    "DU1234567",
+                )],
+            },
+            simulate_paper_groups: true,
             config: &config,
             jwks_url,
             jwks_client: crate::internal::oauth::JwksHttpClient::default(),
@@ -2829,6 +2919,14 @@ mod tests {
             live_config: &live_config,
             live_writer: &live_writer,
             live_limit_policy: None,
+            paper_writer: &crate::internal::orders::LocalCandidatePaperWriter,
+            paper_trading_config: &crate::internal::config::PaperTradingConfig {
+                enabled: true,
+                allowed_accounts: vec![crate::internal::domain::AccountId::from_static(
+                    "DU1234567",
+                )],
+            },
+            simulate_paper_groups: true,
             config: &config,
             jwks_url,
             jwks_client: crate::internal::oauth::JwksHttpClient::default(),

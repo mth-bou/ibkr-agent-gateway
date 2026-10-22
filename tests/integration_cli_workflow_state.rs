@@ -313,3 +313,92 @@ async fn run_paper_cli(
     })
     .await??)
 }
+
+#[tokio::test]
+async fn stdio_uses_the_selected_real_paper_writer_and_refuses_simulated_brackets()
+-> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .and(path("/iserver/account/DU1234567/order/paper-transport"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"order_id":"paper-transport","order_status":"Cancelled"}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let directory = std::env::temp_dir().join(format!("ibkr-stdio-paper-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory)?;
+    let config = directory.join("config.yaml");
+    std::fs::write(&config,format!("broker:\n  backend: client_portal_gateway\n  base_url: {}/\nauth:\n  enabled_scopes: [ibkr:health:read, ibkr:orders:paper:cancel, ibkr:orders:paper:submit]\naudit:\n  sqlite_path: {}\n  hmac_secret_env: IBKR_PAPER_CLI_TEST_SECRET\npaper_trading:\n  enabled: true\n  allowed_accounts: [DU1234567]\n",server.uri(),directory.join("audit.db").display()).replace("\n","
+"))?;
+    let requests = [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ibkr_paper_order_cancel","arguments":{"account_id":"DU1234567","broker_order_id":"paper-transport","idempotency_key":"stdio-real-paper"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ibkr_paper_bracket_order_submit","arguments":{"account_id":"DU1234567","parent_approval_id":uuid::Uuid::new_v4().to_string(),"take_profit_approval_id":uuid::Uuid::new_v4().to_string(),"stop_loss_approval_id":uuid::Uuid::new_v4().to_string(),"idempotency_key":"no-simulated-group"}}}),
+    ];
+    let input = requests
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace(
+            "\n", "
+",
+        )
+        + "
+";
+    let output =
+        tokio::task::spawn_blocking(move || -> Result<std::process::Output, std::io::Error> {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            let mut child = Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+                .args([
+                    "--config",
+                    config.to_str().unwrap_or_default(),
+                    "mcp",
+                    "serve",
+                    "--transport",
+                    "stdio",
+                    "--paper-broker",
+                    "client-portal",
+                ])
+                .env(
+                    "IBKR_PAPER_CLI_TEST_SECRET",
+                    "synthetic-paper-runtime-test-key-0001",
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(input.as_bytes())?;
+            }
+            child.wait_with_output()
+        })
+        .await??;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let responses = String::from_utf8(output.stdout)?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let first: serde_json::Value = serde_json::from_str(
+        responses[0]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("MCP text")?,
+    )?;
+    assert_eq!(first["broker_order_id"], "paper-transport");
+    assert!(
+        responses[1]["error"]["message"]
+            .as_str()
+            .ok_or("MCP refusal")?
+            .contains("BrokerCapabilityUnavailable")
+    );
+    assert_eq!(server.received_requests().await.ok_or("requests")?.len(), 1);
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
