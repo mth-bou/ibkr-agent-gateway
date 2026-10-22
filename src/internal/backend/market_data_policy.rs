@@ -33,3 +33,73 @@ pub fn apply_market_data_policy(
         )),
     }
 }
+
+/// Applies freshness and delayed-data rules to a returned snapshot.
+pub fn apply_snapshot_policy(
+    policy: &MarketDataPolicy,
+    snapshot: &mut crate::internal::domain::MarketSnapshot,
+    now: time::OffsetDateTime,
+) -> Result<(), GatewayError> {
+    apply_market_data_policy(policy, snapshot.data_status)?;
+    if snapshot.source_timestamp > now
+        || snapshot.received_at > now
+        || snapshot.source_timestamp > snapshot.received_at
+    {
+        return Err(GatewayError::new(
+            ErrorCode::MarketDataIncomplete,
+            "Snapshot timestamps are invalid",
+            false,
+            None,
+        ));
+    }
+    let age = u64::try_from((now - snapshot.source_timestamp).whole_seconds()).unwrap_or(u64::MAX);
+    snapshot.staleness_seconds = snapshot.staleness_seconds.max(age);
+    if snapshot.staleness_seconds > policy.max_snapshot_age_seconds
+        || snapshot.data_status == MarketDataStatus::Stale
+    {
+        snapshot.data_status = MarketDataStatus::Stale;
+        apply_market_data_policy(policy, MarketDataStatus::Stale)?;
+        snapshot
+            .warnings
+            .push("Market data exceeds the configured maximum snapshot age".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::internal::domain::MarketSnapshot;
+    #[test]
+    fn a_live_label_does_not_bypass_the_configured_maximum_age()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut quote: MarketSnapshot = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/cpapi/market_snapshot_live.json"
+        ))?;
+        let policy = MarketDataPolicy {
+            stale_policy: StalePolicy::Refuse,
+            ..Default::default()
+        };
+        let now = quote.source_timestamp + time::Duration::seconds(901);
+        assert_eq!(
+            apply_snapshot_policy(&policy, &mut quote, now)
+                .err()
+                .map(|e| e.code),
+            Some(ErrorCode::MarketDataStale)
+        );
+        Ok(())
+    }
+    #[test]
+    fn stale_warning_mode_relabels_data_and_keeps_a_warning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut quote: MarketSnapshot = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/cpapi/market_snapshot_live.json"
+        ))?;
+        let now = quote.source_timestamp + time::Duration::seconds(901);
+        apply_snapshot_policy(&MarketDataPolicy::default(), &mut quote, now)?;
+        assert_eq!(quote.data_status, MarketDataStatus::Stale);
+        assert_eq!(quote.staleness_seconds, 901);
+        assert!(!quote.warnings.is_empty());
+        Ok(())
+    }
+}

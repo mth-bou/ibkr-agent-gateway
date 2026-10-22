@@ -2,14 +2,18 @@
 
 use crate::internal::audit::{AuditHmacKey, SqliteAuditWriter};
 use crate::internal::auth::{LOCAL_SCOPES, ScopeSet};
-use crate::internal::backend::{BackendFactoryConfig, IbkrBackend, create_backend};
+use crate::internal::backend::{
+    BackendFactoryConfig, IbkrBackend, create_backend_with_market_policy,
+};
 use crate::internal::config::{
     AuditRetentionConfig, LiveTradingConfig, PaperTradingConfig, RemoteMcpConfig, SidecarConfig,
     validate_audit_retention_config, validate_live_trading_config, validate_paper_trading_config,
     validate_remote_mcp_config, validate_sidecar_config, validate_tls_bypass_localhost_only,
 };
 use crate::internal::cpapi::{ClientPortalClient, ClientPortalLiveWriter, ClientPortalPaperWriter};
-use crate::internal::domain::{AccountId, BrokerBackendKind, ErrorCode, GatewayError};
+use crate::internal::domain::{
+    AccountId, BrokerBackendKind, ErrorCode, GatewayError, MarketDataPolicy,
+};
 use crate::internal::orders::{
     LiveOrderWriter, LocalCandidateLiveWriter, LocalCandidatePaperWriter, PaperOrderWriter,
     RefusingLiveWriter, RefusingPaperWriter, recover_pending_order_idempotency,
@@ -60,13 +64,16 @@ impl CliRuntime {
         };
 
         let audit_hmac_key = Arc::new(AuditHmacKey::new(config.audit_hmac_secret)?);
-        let backend = create_backend(BackendFactoryConfig {
-            backend: config.backend,
-            fixture_root: config.fixture_root.clone(),
-            client_portal_base_url: config.client_portal_base_url.clone(),
-            verify_tls: config.verify_tls,
-            audit_hmac_key: audit_hmac_key.clone(),
-        })?;
+        let backend = create_backend_with_market_policy(
+            BackendFactoryConfig {
+                backend: config.backend,
+                fixture_root: config.fixture_root.clone(),
+                client_portal_base_url: config.client_portal_base_url.clone(),
+                verify_tls: config.verify_tls,
+                audit_hmac_key: audit_hmac_key.clone(),
+            },
+            config.market_data_policy,
+        )?;
         let audit_writer =
             SqliteAuditWriter::connect(&config.audit_database_url, audit_hmac_key.clone()).await?;
         recover_pending_order_idempotency(&audit_writer, backend.as_ref()).await?;
@@ -160,6 +167,7 @@ impl CliRuntime {
 }
 
 struct CliRuntimeConfig {
+    market_data_policy: MarketDataPolicy,
     backend: BrokerBackendKind,
     fixture_root: PathBuf,
     client_portal_base_url: Option<Url>,
@@ -180,6 +188,7 @@ impl CliRuntimeConfig {
         let audit_path = default_dev_audit_path();
         Ok(Self {
             backend: BrokerBackendKind::Fake,
+            market_data_policy: MarketDataPolicy::default(),
             fixture_root: PathBuf::from("tests/fixtures/cpapi"),
             client_portal_base_url: None,
             verify_tls: true,
@@ -270,6 +279,7 @@ impl CliRuntimeConfig {
 
         Ok(Self {
             backend,
+            market_data_policy: file_config.market_data,
             fixture_root: file_config
                 .broker
                 .fixture_root
@@ -315,6 +325,8 @@ fn running_under_cargo_test() -> bool {
 #[serde(deny_unknown_fields)]
 struct CliConfigFile {
     broker: BrokerConfigFile,
+    #[serde(default)]
+    market_data: MarketDataPolicy,
     auth: AuthConfigFile,
     audit: AuditConfigFile,
     #[serde(default)]
@@ -719,6 +731,33 @@ mod tests {
             .err()
             .ok_or("real writer accepted fake backend")?;
         assert_eq!(error.code, ErrorCode::ConfigInvalid);
+        Ok(())
+    }
+
+    #[test]
+    fn market_data_yaml_preserves_configured_policy_and_missing_section_defaults()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = "broker:\n  backend: fake\nauth:\n  enabled_scopes: [ibkr:health:read]\naudit:\n  sqlite_path: ./audit.sqlite3\n  hmac_secret_env: FIXTURE_UNUSED_ENV\n";
+        let parse = |yaml: &str| {
+            config::Config::builder()
+                .add_source(config::File::from_str(yaml, config::FileFormat::Yaml))
+                .build()
+                .and_then(config::Config::try_deserialize::<CliConfigFile>)
+        };
+        assert_eq!(
+            parse(base)?.market_data,
+            crate::internal::domain::MarketDataPolicy::default()
+        );
+        let yaml = format!(
+            "{base}market_data:\n  max_snapshot_age_seconds: 15\n  allow_delayed: false\n  stale_policy: refuse\n  missing_timestamp_policy: refuse\n"
+        );
+        let policy = parse(&yaml)?.market_data;
+        assert_eq!(policy.max_snapshot_age_seconds, 15);
+        assert!(!policy.allow_delayed);
+        assert_eq!(
+            policy.stale_policy,
+            crate::internal::domain::StalePolicy::Refuse
+        );
         Ok(())
     }
 

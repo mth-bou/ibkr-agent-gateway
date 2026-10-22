@@ -25,10 +25,19 @@ pub struct BackendFactoryConfig {
 
 /// Creates a boxed backend from configuration.
 pub fn create_backend(config: BackendFactoryConfig) -> Result<Box<dyn IbkrBackend>, GatewayError> {
-    match config.backend {
-        BrokerBackendKind::Fake => Ok(Box::new(FakeBackend::new(FakeFixtureStore::new(
-            config.fixture_root,
-        )))),
+    create_backend_with_market_policy(config, crate::internal::domain::MarketDataPolicy::default())
+}
+
+/// Creates a backend with operator-owned market-data read rules.
+pub fn create_backend_with_market_policy(
+    config: BackendFactoryConfig,
+    policy: crate::internal::domain::MarketDataPolicy,
+) -> Result<Box<dyn IbkrBackend>, GatewayError> {
+    crate::internal::config::validate_market_data_policy(&policy)?;
+    let inner: Box<dyn IbkrBackend> = match config.backend {
+        BrokerBackendKind::Fake => Ok::<Box<dyn IbkrBackend>, GatewayError>(Box::new(
+            FakeBackend::new(FakeFixtureStore::new(config.fixture_root)),
+        )),
         BrokerBackendKind::ClientPortalGateway => {
             let Some(base_url) = config.client_portal_base_url else {
                 return Err(GatewayError::new(
@@ -38,10 +47,43 @@ pub fn create_backend(config: BackendFactoryConfig) -> Result<Box<dyn IbkrBacken
                     Some("Configure broker.client_portal_gateway.base_url".to_string()),
                 ));
             };
-            Ok(Box::new(ClientPortalBackend::new(
+            Ok::<Box<dyn IbkrBackend>, GatewayError>(Box::new(ClientPortalBackend::new(
                 ClientPortalClient::new(base_url, config.verify_tls)?,
                 config.audit_hmac_key,
             )))
         }
+    }?;
+    Ok(Box::new(super::policy::PolicyBackend { inner, policy }))
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    #[tokio::test]
+    async fn factory_applies_read_policy_before_returning_market_data()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = BackendFactoryConfig {
+            backend: BrokerBackendKind::Fake,
+            fixture_root: PathBuf::from("tests/fixtures/cpapi"),
+            client_portal_base_url: None,
+            verify_tls: true,
+            audit_hmac_key: Arc::new(AuditHmacKey::ephemeral()?),
+        };
+        let backend = create_backend_with_market_policy(
+            config,
+            crate::internal::domain::MarketDataPolicy {
+                stale_policy: crate::internal::domain::StalePolicy::Refuse,
+                ..Default::default()
+            },
+        )?;
+        let result = backend
+            .market_snapshot(&crate::internal::domain::ContractId::from_static("265598"))
+            .await;
+        assert_eq!(
+            result.err().map(|error| error.code),
+            Some(ErrorCode::MarketDataStale)
+        );
+        assert!(!backend.list_accounts().await?.is_empty());
+        Ok(())
     }
 }
