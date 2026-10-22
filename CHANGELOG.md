@@ -80,11 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
-- Clarify the reusable crate's consumer-selected embedded, local and remote
-  topologies. R054 tracks actual client sessions per transport: stdio needs no
-  OAuth, while remote tests can use temporary or operator-supplied infrastructure.
-  No maintainer-hosted service is required; no OpenAI call was made.
-
+- Document embedded, local and remote integration modes and qualification
+  status per client/transport.
 - Reconcile the single-package architecture, historical phases 001–009,
   correctness phase 010 and network sidecar phase 011; keep broker, provider and
   target-host qualification separate from local implementation evidence.

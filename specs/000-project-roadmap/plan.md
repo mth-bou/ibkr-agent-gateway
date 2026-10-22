@@ -1,6 +1,6 @@
 # Implementation Plan: IBKR Agent Gateway Roadmap
 
-**Updated**: 2026-10-22 | **Spec**: [spec.md](spec.md)
+**Updated**: 2026-10-23 | **Spec**: [spec.md](spec.md)
 **Latest local delivery**: [012 provider qualification preparation](../012-provider-qualification/tasks.md),
 following [011 sidecar network daemon](../011-sidecar-network-daemon/tasks.md),
 building on [010 correctness and readiness](../010-correctness-readiness/tasks.md).
@@ -19,8 +19,8 @@ deployed sidecar topology, or interoperability with an external provider today.
 Spec 010 tracks corrections found during the October 2026 codebase review.
 Spec 012 corrects client/OAuth interoperability and adds independent MCP SDK
 tests and an optional HTTPS diagnostic. Actual client sessions still need
-qualification per transport. Consumer topology remains a choice; local stdio
-needs no OAuth, and remote use does not require a maintainer-hosted service.
+qualification per client/transport. Local stdio does not require OAuth;
+remote HTTP requires explicit authorization configuration.
 Spec 011 delivers and locally exercises the authenticated read-only network
 sidecar, including actual CLI processes against mock CPAPI.
 
@@ -109,13 +109,10 @@ stable downstream API.
 
 ## Supported and Planned Topologies
 
-The published crate is reusable infrastructure. Developers and operators choose
-embedded SDK, local CLI/MCP stdio, secured remote MCP HTTP and the optional
-sidecar read backend. The maintainer's personal deployment choices do not
-restrict these capabilities. No central maintainer-operated service or specific
-identity/model provider is required. Preserve explicit opt-in and security
-requirements for remote access; track external qualification separately from
-implemented capability.
+Supported integration modes are embedded Rust SDK, local CLI/MCP stdio and
+remote MCP HTTP, with an optional sidecar read backend. Remote access requires
+explicit activation and authorization configuration. The OAuth issuer is
+configurable. Qualification is recorded separately for each client/transport.
 
 Local direct access is implemented: CLI/stdio MCP -> gateway -> manually
 authenticated local Client Portal Gateway. HTTP MCP can use a gateway with a

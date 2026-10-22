@@ -17,12 +17,15 @@ The sidecar now has a locally tested read-only network daemon under
 `src/internal/sidecar/network/`, with standalone serve/run settings and durable
 revocation. Local process/mock-CPAPI tests do not qualify actual IBKR or a
 target deployment. Provider SDK protocol tests and the optional compat-probe
-are local evidence. This is a reusable crate: preserve consumers' choice of
-embedded SDK, local CLI/stdio and secured remote HTTP/OAuth, including the
-optional sidecar read topology. The maintainer need not host a service. Track
-qualification per client/transport; absent evidence does not remove a supported
-capability. Local stdio does not require OAuth. Keep R054–R057 open until their
-required operational evidence exists.
+are local evidence. Supported modes include embedded SDK, local CLI/stdio,
+secured remote HTTP/OAuth and optional sidecar reads. Track qualification per
+client/transport. Local stdio does not require OAuth. Keep R054–R057 open until
+their required operational evidence exists.
+
+Versioned documentation must be concise, factual, impersonal and neutral.
+Describe behavior, configuration, requirements and known limits; omit
+conversation history and personal deployment preferences. Keep dated validation
+results distinct from general usage instructions.
 
 Use an automated regression test for each behavior fix and a separate
 conventional commit per corrected problem. Distinguish offline tests, remote CI,

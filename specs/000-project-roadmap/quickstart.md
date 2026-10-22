@@ -24,9 +24,8 @@ simulated workflows from real IBKR paper trading and deployed OAuth MCP.
 
 The remaining product sequence is correctness first, then authenticated broker
 paper qualification and target-host operation. Sidecar networking is implemented locally. Actual provider/client sessions
-remain unverified per client/transport. Consumers choose local stdio without
-OAuth or remote HTTP with their configured issuer; a temporary qualification
-environment can validate remote access without a maintainer-hosted service.
+remain unverified per client/transport. Local stdio requires no OAuth;
+remote HTTP qualification requires an accessible HTTPS/OAuth test service.
 Unsupported contextual/linked-bracket broker adapters require their own
 implementation and evidence. Live enablement
 is a separate operator decision after those relevant prerequisites.

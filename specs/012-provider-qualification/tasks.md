@@ -21,10 +21,7 @@
 - [ ] P014 Actual Continue application session over local stdio; verify client support before claiming a remote interactive OAuth mode.
 - [ ] P015 Record exact versions/transport/time/correlated results and denial evidence; only then close R054.
 
-The crate preserves embedded SDK, local CLI/stdio, secured remote HTTP/OAuth and
-optional sidecar read usage. Consumers choose their topology and issuer. A
-permanent maintainer-operated service is not required; remote qualification can
-use temporary or explicitly authorized operator infrastructure. Preparation
-makes no OpenAI calls. P011–P015 remain unverified; local protocol completion
-must not check these boxes or R054. See [spec.md](spec.md), [plan.md](plan.md) and
+P011–P015 remain unverified. Local stdio qualification requires no OAuth;
+remote qualification requires an accessible HTTPS/OAuth test service.
+Local protocol tests do not complete these tasks or R054. See [spec.md](spec.md), [plan.md](plan.md) and
 [provider compatibility](../../docs/provider-compatibility.md).

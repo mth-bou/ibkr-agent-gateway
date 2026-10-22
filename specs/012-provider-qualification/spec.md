@@ -7,13 +7,10 @@ to client interoperability. Keep global workspace line coverage >=90% without
 source exclusions, bounded async I/O, strict credential isolation and a focused
 commit plus regression for each corrected behavior.
 
-This is a published, reusable crate. Developers and users choose embedded SDK,
-local CLI/MCP stdio or explicitly enabled remote MCP HTTP/OAuth, optionally
-using the sidecar read backend. The maintainer's personal deployment choice
-does not restrict consumers. Remote access retains its opt-in and authorization
-requirements; no permanent maintainer service is a prerequisite for the crate.
-This delivery prepares qualification without OpenAI API calls. Do not infer
-credentials or fabricate external sessions.
+Supported modes include embedded SDK, local CLI/MCP stdio, remote MCP
+HTTP/OAuth and optional sidecar reads. Remote access requires explicit
+activation and authorization. Automated local contracts require no provider
+API credentials; actual client sessions are recorded separately.
 
 ## Local acceptance
 
@@ -33,8 +30,7 @@ credentials or fabricate external sessions.
 
 ## R054 acceptance by client and transport
 
-The original wording grouped client qualification under deployed OAuth MCP.
-Track the relevant transports separately to preserve consumer choice:
+Qualification is recorded separately for each client and transport:
 
 - Record actual Cursor/Continue application sessions over local stdio without
   requiring OAuth. Qualify any claimed remote application mode separately.
@@ -46,6 +42,5 @@ Track the relevant transports separately to preserve consumer choice:
 Local SDK tests, snapshots and deployment probes do not replace genuine client
 sessions.
 
-R054 remains unchecked until its required session evidence exists. A missing
-qualification is an explicit evidence gap; it neither removes an implemented
-capability nor makes a public maintainer-hosted service a product requirement.
+R054 remains open until its required client-session evidence is recorded.
+Implemented capabilities and qualification status are reported separately.
