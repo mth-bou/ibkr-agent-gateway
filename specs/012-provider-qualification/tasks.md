@@ -13,15 +13,18 @@
 - [X] P009 Pass formatting, strict Clippy, default tests, full instrumented suite >=90% global coverage, docs/book, audit and package gates.
 - [X] P010 Reconcile final documentation and record measured evidence in [validation.md](validation.md).
 
-## Deferred external acceptance
+## Pending actual client sessions
 
-- [ ] P011 Actual OpenAI MCP connector session against the intended deployed OAuth service.
-- [ ] P012 Actual Anthropic MCP connector session against the intended deployed OAuth service.
-- [ ] P013 Actual Cursor application session with intended OAuth config.
-- [ ] P014 Actual Continue application session with intended OAuth config; verify client support before claiming interactive OAuth.
-- [ ] P015 Record exact versions/time/correlated results and denial evidence; only then close original R054.
+- [ ] P011 Actual OpenAI MCP connector session against configured HTTPS/OAuth test infrastructure.
+- [ ] P012 Actual Anthropic MCP connector session against configured HTTPS/OAuth test infrastructure.
+- [ ] P013 Actual Cursor application session over local stdio; record any remote mode separately.
+- [ ] P014 Actual Continue application session over local stdio; verify client support before claiming a remote interactive OAuth mode.
+- [ ] P015 Record exact versions/transport/time/correlated results and denial evidence; only then close R054.
 
-No server is deployed; future deployment is undecided. The user selected
-preparation without OpenAI calls. P011–P015 are deferred; local completion must
-not check these boxes or R054. See [spec.md](spec.md), [plan.md](plan.md) and
+The crate preserves embedded SDK, local CLI/stdio, secured remote HTTP/OAuth and
+optional sidecar read usage. Consumers choose their topology and issuer. A
+permanent maintainer-operated service is not required; remote qualification can
+use temporary or explicitly authorized operator infrastructure. Preparation
+makes no OpenAI calls. P011–P015 remain unverified; local protocol completion
+must not check these boxes or R054. See [spec.md](spec.md), [plan.md](plan.md) and
 [provider compatibility](../../docs/provider-compatibility.md).

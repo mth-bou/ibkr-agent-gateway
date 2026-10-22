@@ -84,8 +84,10 @@ See [production readiness](docs/production-readiness.md) for exact boundaries.
 The current phase is [012 provider qualification preparation](specs/012-provider-qualification/tasks.md),
 building on [011 sidecar network daemon](specs/011-sidecar-network-daemon/tasks.md)
 and [010 correctness and readiness](specs/010-correctness-readiness/tasks.md).
-Client profiles and independent MCP SDK tests are local evidence. External
-provider sessions are deferred: no OAuth MCP server is currently deployed.
+Developers and operators choose embedded SDK, local CLI/MCP stdio or explicitly
+enabled remote MCP HTTP/OAuth, with an optional sidecar read backend. No
+maintainer-hosted service is required. Client profiles and independent MCP SDK
+tests are local evidence; actual external client sessions remain unqualified.
 See [provider compatibility](docs/provider-compatibility.md) for local clients
 and the optional `compat-probe` deployment diagnostic.
 [Roadmap status](specs/000-project-roadmap/tasks.md) distinguishes completed

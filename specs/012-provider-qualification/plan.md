@@ -12,15 +12,20 @@ sending a credential. Limit its functional probe to health; deliberately test
 missing/invalid credentials and insufficient scope without accessing accounts.
 Reports must label direct protocol probes as such, never as provider sessions.
 
-Actual R054 acceptance additionally needs a reachable deployed HTTPS/OAuth MCP
-endpoint and genuine OpenAI, Anthropic, Cursor and Continue client sessions.
-Record exact client/model versions, UTC time, endpoint, discovery/call outcomes,
-safe correlation and evidence kind. Keep each unavailable target pending.
+Actual R054 acceptance additionally needs genuine client sessions per transport:
+Cursor/Continue local stdio requires no OAuth service, while remote connectors
+require reachable HTTPS/OAuth test infrastructure. A temporary environment or
+authorized consumer deployment is sufficient; the maintainer need not operate
+a permanent service. Preserve consumers' embedded SDK/local/remote/sidecar
+choices independently of which topology the maintainer personally uses.
+Record exact client/model versions, transport, UTC time, endpoint when relevant,
+discovery/call outcomes, safe correlation and evidence kind. Keep each
+unavailable target pending.
 Snapshots, templates, mock API responses, self-asserted attestations and a direct
 MCP probe do not prove an external provider has connected. Do not mark R054
-complete until that evidence exists. The user confirmed no server is deployed, future deployment is undecided, and
-preparation should make no OpenAI API call. External acceptance is deferred;
-local protocol work proceeds without deployment.
+complete until that evidence exists. Preparation makes no OpenAI API call.
+Missing client access/test infrastructure limits session evidence, not the
+crate's offered topologies. Local protocol work proceeds without deployment.
 
 Primary references checked 2026-10-22:
 - https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization

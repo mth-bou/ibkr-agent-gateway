@@ -3,6 +3,7 @@
   "status": "not_run",
   "provider_qualification": false,
   "provider": null,
+  "transport": null,
   "client_version": null,
   "model": null,
   "observed_at_utc": null,

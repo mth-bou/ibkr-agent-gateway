@@ -80,7 +80,7 @@ feature task lists retain their original paths and acceptance history; the
 
 ## Remaining Operational Work
 
-- [ ] R054 [006/012] **Deferred external qualification**: no server is deployed and future deployment is undecided. Local profiles, OAuth corrections, independent SDK tests and diagnostic are delivered in [spec 012](../012-provider-qualification/tasks.md). Actual OpenAI/Anthropic/Cursor/Continue sessions against deployed OAuth MCP remain unexecuted; see [provider compatibility](../../docs/provider-compatibility.md).
+- [ ] R054 [006/012] **Client/transport qualification**: local profiles, OAuth corrections, independent SDK tests and diagnostic are delivered in [spec 012](../012-provider-qualification/tasks.md). Record actual Cursor/Continue stdio sessions and remote connector sessions with HTTPS/OAuth test infrastructure separately. Keep consumer topology/provider choices flexible; a maintainer-hosted service is not required. Actual sessions remain unverified; see [provider compatibility](../../docs/provider-compatibility.md).
 - [ ] R055 [001/003/007] Exercise authenticated IBKR reads, paper submit/status/modify/cancel, restart recovery and failure cases described in `docs/production-readiness.md`.
 - [ ] R056 [008] Verify target-host deployment, external OAuth/JWKS, audit export/restore, kill-switch incident procedure and concurrency/load behavior in `docs/production-readiness.md`.
 - [ ] R057 [009] Implement documented, entitlement-aware CPAPI contextual operations and broker-native linked brackets before enabling those real broker workflows; preserve refusal in `src/internal/cpapi/` until then.

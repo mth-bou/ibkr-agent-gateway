@@ -4,10 +4,17 @@ Date: 2026-10-22. Branch: `feat/provider-qualification`.
 
 ## Evidence boundary
 
-No OAuth MCP server is deployed. The user confirmed future deployment is
-undecided and requested preparation without an OpenAI call. No OpenAI,
-Anthropic, Cursor or Continue external session is claimed. R054 remains open
-and externally deferred. Local stdio usage does not require deployment.
+This validation run did not deploy or access an external OAuth MCP server and
+made no OpenAI call. No OpenAI, Anthropic, Cursor or Continue application/provider
+session is claimed. R054 remains open for actual client-session evidence.
+Local stdio usage and its application qualification do not require OAuth.
+
+The product scope preserves consumers' choice of embedded SDK, local CLI/stdio,
+secured remote HTTP/OAuth and optional sidecar reads. The maintainer's personal
+deployment choice is not a constraint on the published crate. Remote evidence
+can use a temporary test service or an explicitly authorized operator endpoint;
+no permanent maintainer service is required. This documentation clarification
+changes no runtime code, existing test result or measured coverage below.
 
 The official Rust MCP SDK tests exercise the real CLI stdio process and the
 production HTTP TCP listener. HTTP uses synthetic RS256 JWTs and an in-memory

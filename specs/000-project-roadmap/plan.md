@@ -18,8 +18,9 @@ prove a real IBKR connection, successful broker trading, deployed OAuth, a
 deployed sidecar topology, or interoperability with an external provider today.
 Spec 010 tracks corrections found during the October 2026 codebase review.
 Spec 012 corrects client/OAuth interoperability and adds independent MCP SDK
-tests and an optional HTTPS diagnostic. External sessions are deferred because
-no remote service is deployed; local stdio needs no such deployment.
+tests and an optional HTTPS diagnostic. Actual client sessions still need
+qualification per transport. Consumer topology remains a choice; local stdio
+needs no OAuth, and remote use does not require a maintainer-hosted service.
 Spec 011 delivers and locally exercises the authenticated read-only network
 sidecar, including actual CLI processes against mock CPAPI.
 
@@ -104,10 +105,17 @@ stable downstream API.
 | [009](../009-mcp-tool-maturity/tasks.md) | Broader MCP registry, contextual fake reads, modify/bracket workflows | Unsupported CPAPI contextual reads and broker-native bracket/OCA support |
 | [010](../010-correctness-readiness/tasks.md) | Correctness regressions and documentation reconciliation | See its task list for checked evidence and open deployment gates |
 | [011](../011-sidecar-network-daemon/tasks.md) | Authenticated network daemon/relay, pooled reverse HTTP, session renewal/reconnect, durable revocation and local process tests | Target-host TLS, broker/provider sessions, restore/load and operational qualification |
-
-| [012](../012-provider-qualification/tasks.md) | Corrected local client profiles and OAuth discovery, independent MCP SDK contracts, bounded optional deployment diagnostic | Real external provider/client sessions deferred without a deployed OAuth MCP service |
+| [012](../012-provider-qualification/tasks.md) | Corrected local client profiles and OAuth discovery, independent MCP SDK contracts, bounded optional deployment diagnostic | Actual client sessions per transport: local stdio applications and remote connectors with HTTPS/OAuth test infrastructure |
 
 ## Supported and Planned Topologies
+
+The published crate is reusable infrastructure. Developers and operators choose
+embedded SDK, local CLI/MCP stdio, secured remote MCP HTTP and the optional
+sidecar read backend. The maintainer's personal deployment choices do not
+restrict these capabilities. No central maintainer-operated service or specific
+identity/model provider is required. Preserve explicit opt-in and security
+requirements for remote access; track external qualification separately from
+implemented capability.
 
 Local direct access is implemented: CLI/stdio MCP -> gateway -> manually
 authenticated local Client Portal Gateway. HTTP MCP can use a gateway with a

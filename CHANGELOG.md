@@ -80,9 +80,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
-- Reconcile phase 012 local preparation and defer original R054 external
-  sessions: no OAuth MCP service is deployed and future deployment is undecided.
-  Local stdio remains usable independently; no OpenAI call was made.
+- Clarify the reusable crate's consumer-selected embedded, local and remote
+  topologies. R054 tracks actual client sessions per transport: stdio needs no
+  OAuth, while remote tests can use temporary or operator-supplied infrastructure.
+  No maintainer-hosted service is required; no OpenAI call was made.
 
 - Reconcile the single-package architecture, historical phases 001–009,
   correctness phase 010 and network sidecar phase 011; keep broker, provider and

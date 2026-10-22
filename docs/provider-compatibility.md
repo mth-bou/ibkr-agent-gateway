@@ -4,6 +4,31 @@ The gateway is provider-neutral. Broker, risk, audit and MCP production modules
 have no OpenAI or Anthropic SDK dependency. The official Rust MCP SDK `rmcp`
 is a development-only dependency used as an independent protocol client.
 
+## Consumer choice
+
+This is a reusable Rust crate with a CLI, not a service that requires a
+maintainer-operated deployment. Each developer or operator chooses their
+integration and infrastructure:
+
+| Usage | Configuration and authorization |
+|-------|---------------------------------|
+| Embedded Rust SDK | Use the public `Gateway` facade and its supported backend configuration; MCP OAuth is not required |
+| Local CLI or MCP stdio | Select local configuration, scopes, backend and audit; MCP OAuth is not required |
+| Remote MCP HTTP | Explicitly enable the remote service and configure HTTPS, the expected OAuth issuer/JWKS, audiences, scopes and audit |
+| Sidecar read backend | Optionally reach a local Client Portal Gateway through the private relay/daemon; remote MCP OAuth remains separate |
+
+The maintainer's own topology does not restrict these choices. Remote access
+remains disabled by default and requires its security settings when enabled.
+An operator may configure their compatible OAuth issuer; the crate verifies
+tokens and does not provide an authorization server that issues them. Neither
+an identity provider nor a model provider is hardcoded as mandatory. Broker
+authentication is independent of MCP client authorization.
+
+R054 qualifies client/transport combinations. It must track implementation,
+automated protocol evidence and actual client sessions separately. Missing
+external-session evidence means that combination is not yet qualified; it
+does not remove the capability or require every consumer to deploy a server.
+
 ## Current evidence
 
 Local tests launch the real CLI and exercise stdio and HTTP using the official
@@ -13,10 +38,20 @@ also execute the shipped launch arguments against mock CPAPI and the selected
 audit database. These tests do not launch Cursor or Continue applications and
 do not authenticate an OpenAI or Anthropic connector.
 
-As of 2026-10-22, no remote server is deployed or planned with certainty.
-External qualification is deferred; no provider API call was made for this
-phase. A deployed OAuth service is optional for local stdio usage. R054 remains
-open for its original external-session acceptance criteria.
+The 2026-10-22 validation run used local test services and made no provider API
+call. Actual client sessions remain unverified, independently of whether the
+maintainer personally deploys a service. R054 remains open for that evidence.
+
+| Combination | Automated evidence | Actual application/provider session |
+|-------------|--------------------|-------------------------------------|
+| Cursor / Continue over stdio | Shipped launch profiles executed with mock CPAPI; independent SDK exercises stdio | Not yet recorded; requires no remote OAuth deployment |
+| Generic MCP over HTTP/OAuth | Official SDK exercises the production listener with synthetic RS256 credentials | External issuer/TLS deployment not qualified |
+| OpenAI / Anthropic remote connectors | Local protocol/schema contracts and optional deployment probe | Not yet recorded; requires an accessible HTTPS/OAuth test service |
+
+A temporary qualification environment or an explicitly authorized operator
+deployment can provide remote evidence; a permanent maintainer service is not
+required. Evidence must identify the exact client, transport and configuration
+tested, rather than implying universal compatibility.
 
 ## Local clients
 
@@ -55,7 +90,8 @@ and [Continue MCP guide](https://docs.continue.dev/customize/deep-dives/mcp).
 
 ## Optional deployed OAuth diagnostic
 
-If a server is eventually deployed, first use [remote MCP OAuth](remote-mcp-oauth.md).
+For an operator's deployed or temporary test service, first use
+[remote MCP OAuth](remote-mcp-oauth.md).
 With a dedicated OAuth token carrying only `ibkr:health:read` supplied through a
 secure environment, run:
 
@@ -88,6 +124,12 @@ successful health call, correlation ids and denied access evidence. Store safe
 request/response summaries, never full headers, credentials or account data.
 Record failed and unavailable targets explicitly. A versioned template is
 [provider-session-record.example.json](provider-session-record.example.json).
+
+Qualify local stdio sessions in the actual Cursor/Continue application without
+requiring OAuth. Qualify remote sessions separately with the configured HTTPS
+endpoint and issuer. Record `not_applicable` for OAuth-only evidence fields in a
+stdio record, and identify its transport explicitly. The example record is a
+template, not evidence of a completed session.
 
 OpenAI and Anthropic connectors require their genuine remote MCP calls;
 local snapshots or direct HTTP probes cannot substitute for them. Their current
