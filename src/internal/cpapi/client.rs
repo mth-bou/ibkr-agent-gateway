@@ -358,41 +358,25 @@ impl ClientPortalClient {
         Ok(serde_json::Value::Array(trades))
     }
 
-    /// Calls the daily PnL endpoint family.
-    pub async fn pnl_daily(&self, account_id: &str) -> Result<CpapiPnlResponse, GatewayError> {
-        self.get_json(&["iserver", "account", account_id, "pnl", "daily"], &[])
-            .await
+    /// Refuses: partitioned PnL does not provide the daily realized/period contract required here.
+    pub async fn pnl_daily(&self, _account_id: &str) -> Result<CpapiPnlResponse, GatewayError> {
+        Err(unsupported_capability("pnl_daily"))
     }
 
-    /// Calls the realtime PnL endpoint family.
-    pub async fn pnl_realtime(&self, account_id: &str) -> Result<CpapiPnlResponse, GatewayError> {
-        self.get_json(&["iserver", "account", account_id, "pnl", "realtime"], &[])
-            .await
+    /// Refuses until the partitioned PnL response is explicitly mapped to the domain contract.
+    pub async fn pnl_realtime(&self, _account_id: &str) -> Result<CpapiPnlResponse, GatewayError> {
+        Err(unsupported_capability("pnl_realtime"))
     }
 
-    /// Calls the bounded order history endpoint family.
+    /// Refuses: today's live-order snapshot is not arbitrary bounded order history.
     pub async fn orders_history(
         &self,
-        account_id: &str,
-        limit: u32,
-        from_unix: Option<i64>,
-        to_unix: Option<i64>,
+        _account_id: &str,
+        _limit: u32,
+        _from_unix: Option<i64>,
+        _to_unix: Option<i64>,
     ) -> Result<CpapiOrdersHistoryResponse, GatewayError> {
-        let limit = limit.to_string();
-        let from = from_unix.map(|value| value.to_string());
-        let to = to_unix.map(|value| value.to_string());
-        let mut pairs = vec![("limit", limit.as_str())];
-        if let Some(from) = from.as_deref() {
-            pairs.push(("from", from));
-        }
-        if let Some(to) = to.as_deref() {
-            pairs.push(("to", to));
-        }
-        self.get_json(
-            &["iserver", "account", account_id, "orders", "history"],
-            &pairs,
-        )
-        .await
+        Err(unsupported_capability("orders_history"))
     }
 
     /// Calls the safe account metadata endpoint family.
@@ -400,14 +384,54 @@ impl ClientPortalClient {
         &self,
         account_id: &str,
     ) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(&["portfolio", account_id, "metadata"], &[])
-            .await
+        use crate::internal::domain::{
+            AccountCapabilityProfile, AccountId, AccountMarginProfile, AccountMode,
+        };
+        let accounts = self.accounts().await?;
+        if !accounts
+            .accounts
+            .iter()
+            .any(|account| account.account_id == account_id)
+        {
+            return Err(invalid_broker_response());
+        }
+        let value: serde_json::Value = self
+            .get_json(&["portfolio", account_id, "meta"], &[])
+            .await?;
+        if value["accountId"].as_str() != Some(account_id) {
+            return Err(invalid_broker_response());
+        }
+        let margin_profile = match value["tradingType"].as_str() {
+            Some("CASH") => AccountMarginProfile::Cash,
+            Some("MARGIN" | "MARGN" | "PMRGN") => AccountMarginProfile::Margin,
+            _ => AccountMarginProfile::Unknown,
+        };
+        let profile = AccountCapabilityProfile {
+            account_id: AccountId::new(account_id).ok_or_else(invalid_broker_response)?,
+            // No paper/live attestation or product/shorting permissions are provided here.
+            account_mode: AccountMode::Unknown,
+            base_currency: value["currency"]
+                .as_str()
+                .and_then(crate::internal::domain::CurrencyCode::new),
+            margin_profile,
+            product_permissions: Vec::new(),
+            option_level: None,
+            shorting_allowed: None,
+            pdt_status: None,
+            gfv_status: None,
+            restrictions: if value["noClientTrading"] == true {
+                vec!["client_trading_disabled".to_string()]
+            } else {
+                Vec::new()
+            },
+            metadata_redacted: true,
+        };
+        serde_json::to_value(profile).map_err(map_json_error)
     }
 
-    /// Calls a bounded options-chain endpoint family.
-    pub async fn options_chain(&self, symbol: &str) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(&["iserver", "secdef", "options"], &[("symbol", symbol)])
-            .await
+    /// Refuses until the search/strikes/secdef-info option discovery workflow is implemented.
+    pub async fn options_chain(&self, _symbol: &str) -> Result<serde_json::Value, GatewayError> {
+        Err(unsupported_capability("options_chain"))
     }
 
     /// Calls an option greek snapshot endpoint family.
@@ -415,68 +439,62 @@ impl ClientPortalClient {
         &self,
         contract_id: &str,
     ) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(
-            &["iserver", "marketdata", "snapshot"],
-            &[
-                ("conids", contract_id),
-                ("fields", "delta,gamma,theta,vega,iv"),
-            ],
-        )
-        .await
+        self.initialize_trading().await?;
+        let value: serde_json::Value = self
+            .get_json(
+                &["iserver", "marketdata", "snapshot"],
+                &[
+                    ("conids", contract_id),
+                    ("fields", "7308,7309,7310,7311,7633,6509"),
+                ],
+            )
+            .await?;
+        serde_json::to_value(super::mapper::map_option_greeks(&value, contract_id)?)
+            .map_err(map_json_error)
     }
 
-    /// Calls a bounded market-depth endpoint family.
-    pub async fn market_depth(&self, contract_id: &str) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(
-            &["iserver", "marketdata", "depth"],
-            &[("conid", contract_id)],
-        )
-        .await
+    /// Refuses: no documented HTTP market-depth adapter is implemented.
+    pub async fn market_depth(
+        &self,
+        _contract_id: &str,
+    ) -> Result<serde_json::Value, GatewayError> {
+        Err(unsupported_capability("market_depth"))
     }
 
-    /// Calls a broker scanner endpoint family.
-    pub async fn scanner_run(&self, scanner_code: &str) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(&["iserver", "scanner", "run"], &[("scanner", scanner_code)])
-            .await
+    /// Refuses: scanner POST needs instrument/location parameters absent from this interface.
+    pub async fn scanner_run(
+        &self,
+        _scanner_code: &str,
+    ) -> Result<serde_json::Value, GatewayError> {
+        Err(unsupported_capability("scanner_run"))
     }
 
-    /// Calls a broker news metadata endpoint family.
-    pub async fn news_list(&self, symbol: &str) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(&["iserver", "news", "list"], &[("symbol", symbol)])
-            .await
+    /// Refuses: no documented news-list adapter is implemented.
+    pub async fn news_list(&self, _symbol: &str) -> Result<serde_json::Value, GatewayError> {
+        Err(unsupported_capability("news_list"))
     }
 
-    /// Calls a broker news article endpoint family.
-    pub async fn news_article(&self, article_id: &str) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(
-            &["iserver", "news", "article"],
-            &[("article_id", article_id)],
-        )
-        .await
+    /// Refuses: no documented article adapter is implemented.
+    pub async fn news_article(&self, _article_id: &str) -> Result<serde_json::Value, GatewayError> {
+        Err(unsupported_capability("news_article"))
     }
 
-    /// Calls a fundamentals endpoint family.
-    pub async fn fundamentals_get(&self, symbol: &str) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(&["iserver", "fundamentals"], &[("symbol", symbol)])
-            .await
+    /// Refuses: no documented fundamental-report adapter is implemented.
+    pub async fn fundamentals_get(&self, _symbol: &str) -> Result<serde_json::Value, GatewayError> {
+        Err(unsupported_capability("fundamentals_get"))
     }
 
-    /// Calls a market session endpoint family.
-    pub async fn market_session(&self, exchange: &str) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(
-            &["iserver", "marketdata", "session"],
-            &[("exchange", exchange)],
-        )
-        .await
+    /// Refuses: the broker contract schedule cannot be resolved from an exchange alone.
+    pub async fn market_session(&self, _exchange: &str) -> Result<serde_json::Value, GatewayError> {
+        Err(unsupported_capability("market_session"))
     }
 
-    /// Calls a market holidays endpoint family.
-    pub async fn market_holidays(&self, exchange: &str) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(
-            &["iserver", "marketdata", "holidays"],
-            &[("exchange", exchange)],
-        )
-        .await
+    /// Refuses: no documented exchange-holiday adapter is implemented.
+    pub async fn market_holidays(
+        &self,
+        _exchange: &str,
+    ) -> Result<serde_json::Value, GatewayError> {
+        Err(unsupported_capability("market_holidays"))
     }
 
     /// Calls a currency-rate endpoint family.
@@ -485,20 +503,28 @@ impl ClientPortalClient {
         base: &str,
         quote: &str,
     ) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(
-            &["iserver", "currency", "rate"],
-            &[("base", base), ("quote", quote)],
-        )
-        .await
+        use crate::internal::domain::{CurrencyCode, CurrencyRate};
+        let base = CurrencyCode::new(base).ok_or_else(invalid_endpoint)?;
+        let quote = CurrencyCode::new(quote).ok_or_else(invalid_endpoint)?;
+        let value: serde_json::Value = self
+            .get_json(
+                &["iserver", "exchangerate"],
+                &[("source", base.as_str()), ("target", quote.as_str())],
+            )
+            .await?;
+        let rate = super::mapper::wire_decimal(&value["rate"])?;
+        if rate <= rust_decimal::Decimal::ZERO {
+            return Err(invalid_broker_response());
+        }
+        serde_json::to_value(CurrencyRate { base, quote, rate }).map_err(map_json_error)
     }
 
-    /// Calls a transfer-history endpoint family.
+    /// Refuses: no documented transfer-history adapter is implemented.
     pub async fn transfer_history(
         &self,
-        account_id: &str,
+        _account_id: &str,
     ) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(&["portfolio", account_id, "transfers"], &[])
-            .await
+        Err(unsupported_capability("transfer_history"))
     }
 
     /// Posts a JSON body to a path and decodes the JSON response.
@@ -600,6 +626,18 @@ impl ClientPortalClient {
         }
         Ok(url)
     }
+}
+
+fn unsupported_capability(capability: &str) -> GatewayError {
+    GatewayError::new(
+        ErrorCode::BrokerCapabilityUnavailable,
+        format!("{capability} has no implemented Client Portal broker contract"),
+        false,
+        Some(
+            "Use a supported broker capability; fake fixtures do not establish live support"
+                .to_string(),
+        ),
+    )
 }
 
 fn normalize_history_size(value: &str) -> Result<String, GatewayError> {

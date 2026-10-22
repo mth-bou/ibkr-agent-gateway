@@ -147,7 +147,7 @@ pub(crate) fn map_market_snapshot(
     contract_id: &str,
     currency: CurrencyCode,
 ) -> Result<crate::internal::domain::MarketSnapshot, GatewayError> {
-    use crate::internal::domain::{MarketDataStatus, MarketSnapshot};
+    use crate::internal::domain::MarketSnapshot;
     let rows = value.as_array().ok_or_else(invalid_wire_response)?;
     let row = rows
         .iter()
@@ -168,19 +168,7 @@ pub(crate) fn map_market_snapshot(
     if age < -60 {
         return Err(invalid_wire_response());
     }
-    let data_status = match row["6509"].as_str().and_then(|s| s.chars().next()) {
-        Some('R') => MarketDataStatus::Live,
-        Some('D' | 'Y') => MarketDataStatus::Delayed,
-        Some('Z') => MarketDataStatus::Stale,
-        _ => {
-            return Err(GatewayError::new(
-                ErrorCode::MarketDataIncomplete,
-                "Broker market data availability is unknown or unavailable",
-                true,
-                Some("Check market data subscriptions and retry".to_string()),
-            ));
-        }
-    };
+    let data_status = wire_market_status(row)?;
     let money = |key: &str| -> Result<_, GatewayError> {
         let Some(value) = row.get(key).filter(|v| !v.is_null()) else {
             return Ok(None);
@@ -404,5 +392,76 @@ pub(crate) fn map_order(
         currency: row["cashCcy"].as_str().and_then(CurrencyCode::new),
         created_at: None,
         updated_at,
+    })
+}
+
+fn wire_market_status(
+    row: &serde_json::Value,
+) -> Result<crate::internal::domain::MarketDataStatus, GatewayError> {
+    use crate::internal::domain::MarketDataStatus;
+    match row["6509"].as_str().and_then(|s| s.chars().next()) {
+        Some('R') => Ok(MarketDataStatus::Live),
+        Some('D' | 'Y') => Ok(MarketDataStatus::Delayed),
+        Some('Z') => Ok(MarketDataStatus::Stale),
+        _ => Err(GatewayError::new(
+            ErrorCode::MarketDataIncomplete,
+            "Broker market data availability is unknown or unavailable",
+            true,
+            Some("Check market data subscriptions and retry".to_string()),
+        )),
+    }
+}
+
+pub(crate) fn map_option_greeks(
+    value: &serde_json::Value,
+    contract_id: &str,
+) -> Result<crate::internal::domain::OptionGreeks, GatewayError> {
+    use crate::internal::domain::OptionGreeks;
+    let rows = value.as_array().ok_or_else(invalid_wire_response)?;
+    let row = rows
+        .iter()
+        .find(|row| wire_id(&row["conid"]).as_deref() == Some(contract_id))
+        .ok_or_else(invalid_wire_response)?;
+    let timestamp = wire_timestamp(row["_updated"].as_i64().ok_or_else(|| {
+        GatewayError::new(
+            ErrorCode::MarketDataIncomplete,
+            "Broker greek snapshot has no source timestamp",
+            true,
+            Some("Retry after the broker snapshot pre-flight completes".to_string()),
+        )
+    })?)?;
+    if timestamp > OffsetDateTime::now_utc() + time::Duration::seconds(60) {
+        return Err(invalid_wire_response());
+    }
+    let decimal = |field: &str| {
+        row.get(field)
+            .filter(|value| !value.is_null())
+            .map(wire_decimal)
+            .transpose()
+    };
+    let delta = decimal("7308")?;
+    let gamma = decimal("7309")?;
+    let theta = decimal("7310")?;
+    let vega = decimal("7311")?;
+    // IBKR field 7633 is a percentage; the domain uses a unit ratio.
+    let implied_volatility = decimal("7633")?.map(|value| value / rust_decimal::Decimal::from(100));
+    if delta.is_none()
+        && gamma.is_none()
+        && theta.is_none()
+        && vega.is_none()
+        && implied_volatility.is_none()
+    {
+        return Err(invalid_wire_response());
+    }
+    Ok(OptionGreeks {
+        contract_id: ContractId::new(contract_id).ok_or_else(invalid_wire_response)?,
+        delta,
+        gamma,
+        theta,
+        vega,
+        implied_volatility,
+        model_source: Some("IBKR market snapshot".to_string()),
+        data_status: wire_market_status(row)?,
+        timestamp,
     })
 }
