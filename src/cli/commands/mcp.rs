@@ -287,7 +287,10 @@ async fn handle_http_request(
         );
     }
     if request.method == "GET"
-        && request.path == crate::internal::mcp::oauth_metadata::PROTECTED_RESOURCE_METADATA_PATH
+        && crate::internal::mcp::oauth_metadata::is_protected_resource_metadata_path(
+            runtime.config,
+            &request.path,
+        )
     {
         return http_transport_response(
             crate::internal::mcp::http_server::protected_resource_metadata_response(runtime.config),
@@ -342,6 +345,21 @@ async fn handle_http_request(
     };
     if !valid_jsonrpc_request(&body) {
         return http_json_response(400, jsonrpc_error(Value::Null, -32600, "Invalid Request"));
+    }
+    if let Err(response) =
+        crate::internal::mcp::http_auth::require_bearer_token(runtime.config, &request.headers)
+    {
+        if let Err(audit_error) = record_http_auth_audit(
+            &Err(response.clone()),
+            &request.headers,
+            &body,
+            runtime.audit_writer,
+        )
+        .await
+        {
+            return audit_error;
+        }
+        return http_transport_response(response);
     }
     let jwks = match jwks_cache
         .lock()
@@ -470,18 +488,15 @@ async fn poll_one_http_connection(
     .await
 }
 
-async fn authorize_http_jsonrpc(
-    config: &RemoteMcpConfig,
-    auth_verifier: &crate::internal::mcp::http_auth::RemoteMcpAuthVerifier,
+async fn record_http_auth_audit(
+    auth: &Result<
+        crate::internal::auth::RemoteAuthContext,
+        crate::internal::mcp::http_server::HttpMcpResponse,
+    >,
     headers: &BTreeMap<String, String>,
     body: &Value,
     audit_writer: &SqliteAuditWriter,
-) -> Result<crate::internal::auth::RemoteAuthContext, HttpResponse> {
-    let auth = crate::internal::mcp::http_auth::authorize_remote_request_without_required_scope(
-        config,
-        auth_verifier,
-        headers,
-    );
+) -> Result<(), HttpResponse> {
     let status = if auth.is_ok() {
         AuditResultStatus::Authenticated
     } else {
@@ -505,12 +520,12 @@ async fn authorize_http_jsonrpc(
             .map_err(output_error)
             .map_err(audit_unavailable_http_response)?,
     ));
-    if let Ok(context) = &auth {
+    if let Ok(context) = auth {
         event.user_id = context.user_id.clone();
         event.request_id = context.request_id.clone();
         event.session_id = context.session_id.clone();
         event.scopes = context.scopes.as_set().iter().cloned().collect();
-    } else if let Err(response) = &auth {
+    } else if let Err(response) = auth {
         event.error_code = serde_json::from_value(response.body["error"].clone()).ok();
     }
     event.output_hash = Some(crate::internal::audit::sha256_hex(
@@ -524,6 +539,22 @@ async fn authorize_http_jsonrpc(
         .append(&event)
         .await
         .map_err(audit_unavailable_http_response)?;
+    Ok(())
+}
+
+async fn authorize_http_jsonrpc(
+    config: &RemoteMcpConfig,
+    auth_verifier: &crate::internal::mcp::http_auth::RemoteMcpAuthVerifier,
+    headers: &BTreeMap<String, String>,
+    body: &Value,
+    audit_writer: &SqliteAuditWriter,
+) -> Result<crate::internal::auth::RemoteAuthContext, HttpResponse> {
+    let auth = crate::internal::mcp::http_auth::authorize_remote_request_without_required_scope(
+        config,
+        auth_verifier,
+        headers,
+    );
+    record_http_auth_audit(&auth, headers, body, audit_writer).await?;
     let context = auth.map_err(http_transport_response)?;
     if body.get("method").and_then(Value::as_str) == Some("tools/call") {
         let tool_name = body["params"]["name"]
@@ -3510,6 +3541,131 @@ mod runtime_regression_tests {
     }
 
     #[tokio::test]
+    async fn unauthenticated_initialize_challenges_without_contacting_unavailable_jwks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let harness = Harness::new().await?;
+        // Keep an HTTPS destination open without serving it: fetching JWKS here
+        // would time out, and accepting a socket would prove an unwanted fetch.
+        let issuer = std::net::TcpListener::bind("127.0.0.1:0")?;
+        issuer.set_nonblocking(true)?;
+        let mut runtime = harness.http()?;
+        runtime.jwks_url = url::Url::parse(&format!("https://{}/jwks", issuer.local_addr()?))?;
+        runtime.jwks_client =
+            crate::internal::oauth::JwksHttpClient::new(Duration::from_millis(30), 64 * 1024)?;
+        let cache = tokio::sync::Mutex::new(crate::internal::oauth::JwksCache::default());
+        for (index, authorization) in [
+            None,
+            Some("Basic synthetic-discovery-secret"),
+            Some("Bearer "),
+            Some("Bearer synthetic-not-a-jwt"),
+            Some("Bearer header..signature"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut headers = BTreeMap::from([(
+                "x-request-id".to_string(),
+                uuid::Uuid::from_u128(index as u128 + 1).to_string(),
+            )]);
+            if let Some(value) = authorization {
+                headers.insert("authorization".to_string(), value.to_string());
+            }
+            let response = handle_http_request(
+                &runtime,
+                &cache,
+                http_request(
+                    "/mcp",
+                    headers,
+                    json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+                )?,
+            )
+            .await;
+            assert_eq!(response.status, 401, "header case {index}");
+            assert!(
+                response
+                    .headers
+                    .get("www-authenticate")
+                    .is_some_and(|challenge| challenge.contains(
+                        "https://gateway.example/.well-known/oauth-protected-resource/mcp"
+                    ))
+            );
+            let rendered = String::from_utf8_lossy(&response.body);
+            assert!(!rendered.contains("synthetic-"));
+            assert!(!rendered.contains("header..signature"));
+            assert_eq!(
+                issuer
+                    .accept()
+                    .err()
+                    .ok_or("JWKS fetch attempted before bearer validation")?
+                    .kind(),
+                std::io::ErrorKind::WouldBlock,
+            );
+        }
+        let tail = harness
+            .audit
+            .tail_verified(AuditTailRequest::new(10))
+            .await?;
+        assert_eq!(tail.events.len(), 5, "every denial must be durably audited");
+        assert!(
+            tail.events
+                .iter()
+                .all(|row| row.event.result_status == AuditResultStatus::DeniedAuth)
+        );
+        for index in 1..=5 {
+            assert!(
+                tail.events
+                    .iter()
+                    .any(|row| row.event.request_id.as_uuid() == uuid::Uuid::from_u128(index))
+            );
+        }
+        let rendered = serde_json::to_string(&tail)?;
+        assert!(!rendered.contains("synthetic-"));
+        assert!(!rendered.contains("header..signature"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn path_aware_discovery_is_public_without_a_working_issuer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let harness = Harness::new().await?;
+        let mut runtime = harness.http()?;
+        runtime.jwks_url = url::Url::parse("http://unavailable.example/jwks")?;
+        let cache = tokio::sync::Mutex::new(crate::internal::oauth::JwksCache::default());
+        for path in [
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-protected-resource",
+        ] {
+            let response = handle_http_request(
+                &runtime,
+                &cache,
+                ParsedHttpRequest {
+                    method: "GET".to_string(),
+                    path: path.to_string(),
+                    headers: BTreeMap::new(),
+                    body: Vec::new(),
+                },
+            )
+            .await;
+            assert_eq!(response.status, 200, "{path}");
+            let metadata = response_body(&response)?;
+            assert_eq!(metadata["resource"], "https://gateway.example/mcp");
+            assert_eq!(
+                metadata["authorization_servers"],
+                json!(["https://issuer.example/"])
+            );
+        }
+        assert!(
+            harness
+                .audit
+                .tail_verified(AuditTailRequest::new(10))
+                .await?
+                .events
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn http_auth_routing_and_discovery_fail_closed_with_safe_responses()
     -> Result<(), Box<dyn std::error::Error>> {
         let harness = Harness::new().await?;
@@ -4239,7 +4395,7 @@ mod runtime_regression_tests {
     }
 
     #[tokio::test]
-    async fn authenticated_http_request_is_refused_when_its_audit_precondition_fails()
+    async fn http_requests_are_refused_when_their_auth_audit_precondition_fails()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut harness = Harness::new().await?;
         let path = std::env::temp_dir().join(format!(
@@ -4260,6 +4416,23 @@ mod runtime_regression_tests {
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ibkr_order_preview","arguments":single_preview_args("DU1234567")}}))?).await;
         assert_eq!(response.status, 503);
         assert_eq!(response_body(&response)?["error"], "AUDIT_WRITE_FAILED");
+        let mut runtime = harness.http()?;
+        runtime.jwks_url = url::Url::parse("http://unavailable.example/jwks")?;
+        let unauthenticated = handle_http_request(
+            &runtime,
+            &tokio::sync::Mutex::new(crate::internal::oauth::JwksCache::default()),
+            http_request(
+                "/mcp",
+                BTreeMap::new(),
+                json!({"jsonrpc":"2.0","id":2,"method":"initialize"}),
+            )?,
+        )
+        .await;
+        assert_eq!(unauthenticated.status, 503);
+        assert_eq!(
+            response_body(&unauthenticated)?["error"],
+            "AUDIT_WRITE_FAILED"
+        );
         let (count,): (i64,) =
             sqlx_core::query_as::query_as("SELECT COUNT(*) FROM order_preview_records")
                 .fetch_one(&pool)
