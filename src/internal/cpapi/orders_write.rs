@@ -7,8 +7,8 @@
 
 use super::client::ClientPortalClient;
 use super::live_writer::{
-    SubmitOutcome, build_submit_body, interpret_submit_response, is_cancel_accepted_status,
-    read_broker_order_id, too_many_replies,
+    SubmitOutcome, build_submit_body, interpret_cancel_response, interpret_submit_response,
+    too_many_replies,
 };
 use super::ticket_modify::{block_ticket, modify_ticket, remember_submit};
 use crate::internal::audit::SqliteAuditWriter;
@@ -191,23 +191,10 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
         )
         .await?;
         let response: Value = self.client.delete_json(&path).await?;
-        let object = response
-            .as_object()
-            .ok_or_else(super::live_writer::invalid_response)?;
-        let echoed = read_broker_order_id(object).unwrap_or_else(|| broker_order_id.clone());
-        if echoed != *broker_order_id || object.contains_key("error") {
-            return Err(super::live_writer::invalid_response());
-        }
-        let broker_status = object
-            .get("order_status")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let accepted = match broker_status.as_deref() {
-            Some(status) => is_cancel_accepted_status(status),
-            None => object.contains_key("msg"),
-        };
+        let (accepted, broker_status) =
+            interpret_cancel_response(&response, account_id, broker_order_id)?;
         Ok(PaperCancelReceipt {
-            broker_order_id: echoed,
+            broker_order_id: broker_order_id.clone(),
             accepted,
             broker_status,
         })

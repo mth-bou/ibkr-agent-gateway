@@ -517,3 +517,53 @@ async fn paper_reply_limit_never_confirms_beyond_the_configured_count()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn cancel_does_not_accept_arbitrary_messages_or_invalid_echoed_identifiers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{
+        config::PaperTradingConfig, cpapi::ClientPortalPaperWriter, orders::PaperOrderWriter,
+    };
+    for body in [
+        json!({"msg":null}),
+        json!({"msg":"Rejected"}),
+        json!({"msg":true}),
+        json!({"msg":"Request was submitted","order_id":null}),
+        json!({"order_id":"foreign","order_status":"Cancelled"}),
+        json!({"error":"refused","order_id":"123","order_status":"Cancelled"}),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/iserver/account/DU1234567/order/123"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let live = ClientPortalLiveWriter::new(client(&server)?);
+        let paper = ClientPortalPaperWriter::with_config(
+            client(&server)?,
+            PaperTradingConfig {
+                enabled: true,
+                allowed_accounts: vec![AccountId::from_static("DU1234567")],
+            },
+        );
+        let key = IdempotencyKey::new("cancel-validation")?;
+        let live_outcome = live
+            .cancel_live(
+                &AccountId::from_static("DU1234567"),
+                &BrokerOrderId::from_static("123"),
+                &key,
+            )
+            .await;
+        let paper_outcome = paper
+            .cancel_paper(
+                &AccountId::from_static("DU1234567"),
+                &BrokerOrderId::from_static("123"),
+                &key,
+            )
+            .await;
+        assert!(!live_outcome.is_ok_and(|receipt| receipt.accepted));
+        assert!(!paper_outcome.is_ok_and(|receipt| receipt.accepted));
+    }
+    Ok(())
+}
