@@ -60,6 +60,11 @@ pub enum PaperBrokerChoice {
 /// Top-level commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Offline full-state backup and restoration; no broker backend is started.
+    State {
+        #[command(subcommand)]
+        command: StateCommand,
+    },
     /// Diagnose a deployed OAuth MCP endpoint using a dedicated health-only token.
     CompatProbe {
         /// Canonical public HTTPS MCP resource URL.
@@ -462,6 +467,29 @@ pub enum ExecutionsCommand {
     },
 }
 
+/// Offline runtime maintenance commands using explicit files and a key reference.
+#[derive(Debug, Subcommand)]
+pub enum StateCommand {
+    /// Back up an existing complete workflow database without overwriting files.
+    Backup {
+        #[arg(long)]
+        database: std::path::PathBuf,
+        #[arg(long)]
+        output: std::path::PathBuf,
+        #[arg(long)]
+        hmac_secret_env: String,
+    },
+    /// Restore an authenticated backup to a new, write-quarantined database.
+    Restore {
+        #[arg(long)]
+        input: std::path::PathBuf,
+        #[arg(long)]
+        output: std::path::PathBuf,
+        #[arg(long)]
+        hmac_secret_env: String,
+    },
+}
+
 /// Audit commands.
 #[derive(Debug, Subcommand)]
 pub enum AuditCommand {
@@ -663,6 +691,17 @@ pub async fn run_from_args(
 
 /// Runs the parsed CLI.
 pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> {
+    if let Command::State { command } = &cli.command {
+        if cli.config.is_some() {
+            return Err(GatewayError::new(
+                ErrorCode::ConfigInvalid,
+                "State maintenance uses explicit files and does not accept --config",
+                false,
+                None,
+            ));
+        }
+        return commands::state::run(command, cli.json).await;
+    }
     if let Command::CompatProbe {
         endpoint,
         issuer,
@@ -693,6 +732,7 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
     }
 
     let result = match &cli.command {
+        Command::State { command } => commands::state::run(command, cli.json).await,
         Command::CompatProbe {
             endpoint,
             issuer,
@@ -1159,6 +1199,7 @@ struct CommandAuditMetadata<'a> {
 
 fn command_audit_metadata(command: &Command) -> Option<CommandAuditMetadata<'_>> {
     match command {
+        Command::State { .. } => None,
         Command::CompatProbe { .. } => None,
         Command::KillSwitch { command } => Some(meta(
             "ibkr_kill_switch_control",

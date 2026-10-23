@@ -72,6 +72,9 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
         order: &ValidatedOrder,
         idempotency_key: &IdempotencyKey,
     ) -> Result<LiveSubmitReceipt, GatewayError> {
+        if let Some(store) = &self.ticket_store {
+            store.ensure_workflow_writes_allowed().await?;
+        }
         let body = build_submit_body(order, idempotency_key)?;
         let path = ["iserver", "account", order.account_id.as_str(), "orders"];
         let mut response: Value = self.client.post_json(&path, &body).await?;
@@ -115,6 +118,9 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
         broker_order_id: &BrokerOrderId,
         _idempotency_key: &IdempotencyKey,
     ) -> Result<LiveCancelReceipt, GatewayError> {
+        if let Some(store) = &self.ticket_store {
+            store.ensure_workflow_writes_allowed().await?;
+        }
         validate_single_order_target(broker_order_id)?;
         let path = [
             "iserver",
@@ -147,6 +153,9 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
         changes: &OrderModifyFields,
         _idempotency_key: &IdempotencyKey,
     ) -> Result<LiveModifyReceipt, GatewayError> {
+        if let Some(store) = &self.ticket_store {
+            store.ensure_workflow_writes_allowed().await?;
+        }
         let (accepted, broker_status) = modify_ticket(
             &self.client,
             self.ticket_store.as_ref(),

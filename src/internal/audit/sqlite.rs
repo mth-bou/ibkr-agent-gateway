@@ -37,7 +37,7 @@ use tracing::{error, warn};
 #[derive(Clone)]
 pub struct SqliteAuditWriter {
     pub(super) pool: SqlitePool,
-    audit_hmac_key: Arc<AuditHmacKey>,
+    pub(super) audit_hmac_key: Arc<AuditHmacKey>,
     last_chain_hash: Arc<Mutex<String>>,
 }
 
@@ -137,6 +137,13 @@ pub struct OrderIdempotencyRecoveryContext {
 }
 
 impl SqliteAuditWriter {
+    pub(super) fn snapshot_reader(pool: SqlitePool, audit_hmac_key: Arc<AuditHmacKey>) -> Self {
+        Self {
+            pool,
+            audit_hmac_key,
+            last_chain_hash: Arc::new(Mutex::new(String::new())),
+        }
+    }
     /// Derives the audit-safe account identity without exposing key material.
     pub fn compute_account_id_hash(
         &self,
@@ -181,6 +188,9 @@ impl SqliteAuditWriter {
         &self,
         value: &crate::internal::orders::KillSwitch,
     ) -> Result<(), GatewayError> {
+        if value.is_open() {
+            self.ensure_workflow_writes_allowed().await?;
+        }
         let payload = serialize_audit_payload(value, "serialize live kill switch")?;
         query("INSERT INTO gateway_controls (control_name, payload_json) VALUES ('live_kill_switch', ?1) ON CONFLICT(control_name) DO UPDATE SET payload_json = excluded.payload_json")
             .bind(payload).execute(&self.pool).await.map_err(|err| map_audit_error(err, "set live kill switch"))?;
@@ -418,45 +428,54 @@ impl SqliteAuditWriter {
 
     /// Verifies the entire audit HMAC chain without returning event payloads.
     pub async fn verify_chain(&self) -> Result<AuditChainVerifyReport, GatewayError> {
-        let rows = query(
-            "SELECT sequence_id, event_id, payload_json, chain_hash FROM audit_events ORDER BY sequence_id ASC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|err| map_audit_error(err, "load audit events for chain verification"))?;
-
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_audit_error(err, "begin audit verification"))?;
+        let mut after: Option<i64> = None;
         let mut prev = String::new();
         let mut events_scanned = 0usize;
-        for row in rows {
-            events_scanned += 1;
-            let sequence_id = row
-                .try_get::<i64, _>("sequence_id")
-                .map_err(|err| map_audit_error(err, "decode audit sequence_id"))?;
-            let event_id = row
-                .try_get::<String, _>("event_id")
-                .map_err(|err| map_audit_error(err, "decode audit event_id"))?;
-            let payload_json = row
-                .try_get::<String, _>("payload_json")
-                .map_err(|err| map_audit_error(err, "decode audit payload_json"))?;
-            let stored_chain_hash = row
-                .try_get::<String, _>("chain_hash")
-                .map_err(|err| map_audit_error(err, "decode audit chain_hash"))?;
-            let expected =
-                compute_chain_hash(&self.audit_hmac_key, &prev, &event_id, &payload_json)?;
-            if expected != stored_chain_hash {
-                warn!(
-                    target: "audit",
-                    sequence_id,
-                    "audit chain hash mismatch detected during verification"
-                );
-                return Ok(AuditChainVerifyReport {
-                    events_scanned,
-                    chain_valid: false,
-                    first_break_at_sequence: Some(sequence_id),
-                    first_break_event_id: Some(event_id),
-                });
+        loop {
+            // A fixed read snapshot and bounded keyset batches avoid loading the
+            // entire retained audit history into memory.
+            let rows = query("SELECT sequence_id, event_id, payload_json, chain_hash FROM audit_events WHERE (?1 IS NULL OR sequence_id > ?1) ORDER BY sequence_id ASC LIMIT 256")
+                .bind(after).fetch_all(&mut *tx).await.map_err(|err| map_audit_error(err, "read audit verification batch"))?;
+            if rows.is_empty() {
+                break;
             }
-            prev = stored_chain_hash;
+            for row in rows {
+                events_scanned += 1;
+                let sequence_id = row
+                    .try_get::<i64, _>("sequence_id")
+                    .map_err(|err| map_audit_error(err, "decode audit sequence_id"))?;
+                let event_id = row
+                    .try_get::<String, _>("event_id")
+                    .map_err(|err| map_audit_error(err, "decode audit event_id"))?;
+                let payload_json = row
+                    .try_get::<String, _>("payload_json")
+                    .map_err(|err| map_audit_error(err, "decode audit payload_json"))?;
+                let stored_chain_hash = row
+                    .try_get::<String, _>("chain_hash")
+                    .map_err(|err| map_audit_error(err, "decode audit chain_hash"))?;
+                let expected =
+                    compute_chain_hash(&self.audit_hmac_key, &prev, &event_id, &payload_json)?;
+                if expected != stored_chain_hash {
+                    warn!(
+                        target: "audit",
+                        sequence_id,
+                        "audit chain hash mismatch detected during verification"
+                    );
+                    return Ok(AuditChainVerifyReport {
+                        events_scanned,
+                        chain_valid: false,
+                        first_break_at_sequence: Some(sequence_id),
+                        first_break_event_id: Some(event_id),
+                    });
+                }
+                prev = stored_chain_hash;
+                after = Some(sequence_id);
+            }
         }
 
         Ok(AuditChainVerifyReport {
@@ -836,6 +855,14 @@ impl SqliteAuditWriter {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|err| map_audit_error(err, "begin approval reservation"))?;
+        if query("SELECT 1 FROM gateway_controls WHERE control_name = 'restoration_quarantine'")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| map_audit_error(err, "read restoration quarantine"))?
+            .is_some()
+        {
+            return Err(super::state_backup::quarantine_error());
+        }
         for approval in approvals {
             let row = query("SELECT status, expires_at, account_id_hash FROM approval_records WHERE approval_id = ?1")
                 .bind(approval.approval_id.as_uuid().to_string()).fetch_optional(&mut *tx).await

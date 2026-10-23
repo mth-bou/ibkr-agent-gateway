@@ -131,6 +131,9 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
         order: &ValidatedOrder,
         idempotency_key: &IdempotencyKey,
     ) -> Result<PaperSubmitReceipt, GatewayError> {
+        if let Some(store) = &self.ticket_store {
+            store.ensure_workflow_writes_allowed().await?;
+        }
         self.validate_account(&order.account_id)?;
         let body = build_submit_body(order, idempotency_key)?;
         let path = ["iserver", "account", order.account_id.as_str(), "orders"];
@@ -175,6 +178,9 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
         broker_order_id: &BrokerOrderId,
         _idempotency_key: &IdempotencyKey,
     ) -> Result<PaperCancelReceipt, GatewayError> {
+        if let Some(store) = &self.ticket_store {
+            store.ensure_workflow_writes_allowed().await?;
+        }
         self.validate_account(account_id)?;
         validate_single_order_target(broker_order_id)?;
         let path = [
@@ -208,6 +214,9 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
         changes: &OrderModifyFields,
         _idempotency_key: &IdempotencyKey,
     ) -> Result<PaperModifyReceipt, GatewayError> {
+        if let Some(store) = &self.ticket_store {
+            store.ensure_workflow_writes_allowed().await?;
+        }
         self.validate_account(account_id)?;
         let (accepted, broker_status) = modify_ticket(
             &self.client,
