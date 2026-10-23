@@ -439,8 +439,11 @@ impl SqliteAuditWriter {
         loop {
             // A fixed read snapshot and bounded keyset batches avoid loading the
             // entire retained audit history into memory.
-            let rows = query("SELECT sequence_id, event_id, payload_json, chain_hash FROM audit_events WHERE (?1 IS NULL OR sequence_id > ?1) ORDER BY sequence_id ASC LIMIT 256")
-                .bind(after).fetch_all(&mut *tx).await.map_err(|err| map_audit_error(err, "read audit verification batch"))?;
+            let rows = query(verification_page_sql(after))
+                .bind(after)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|err| map_audit_error(err, "read audit verification batch"))?;
             if rows.is_empty() {
                 break;
             }
@@ -1672,6 +1675,14 @@ fn scrub_event_for_persistence(event: &AuditEvent) -> AuditEvent {
     cloned
 }
 
+fn verification_page_sql(after: Option<i64>) -> &'static str {
+    if after.is_some() {
+        "SELECT sequence_id, event_id, payload_json, chain_hash FROM audit_events WHERE sequence_id > ?1 ORDER BY sequence_id ASC LIMIT 256"
+    } else {
+        "SELECT sequence_id, event_id, payload_json, chain_hash FROM audit_events WHERE ?1 IS NULL ORDER BY sequence_id ASC LIMIT 256"
+    }
+}
+
 fn serialize_audit_payload<T: serde::Serialize>(
     value: &T,
     operation: &str,
@@ -1790,6 +1801,57 @@ mod serialization_failure_tests {
 
 #[cfg(test)]
 mod durability_tests {
+    #[tokio::test]
+    async fn retained_audit_pages_use_an_index_range_instead_of_repeated_full_scans()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sqlx_core::row::Row;
+        let writer = super::SqliteAuditWriter::connect(
+            "sqlite::memory:",
+            std::sync::Arc::new(super::AuditHmacKey::ephemeral()?),
+        )
+        .await?;
+        let rows = sqlx_core::query::query(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::verification_page_sql(Some(100))
+        ))
+        .bind(100_i64)
+        .fetch_all(&writer.pool)
+        .await?;
+        assert!(rows.iter().any(|row| {
+            row.try_get::<String, _>("detail")
+                .is_ok_and(|plan| plan.contains("SEARCH"))
+        }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unavailable_storage_refuses_writes_without_partial_workflow_records()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let writer = super::SqliteAuditWriter::connect(
+            "sqlite::memory:",
+            std::sync::Arc::new(super::AuditHmacKey::ephemeral()?),
+        )
+        .await?;
+        sqlx_core::query::query("PRAGMA query_only = ON")
+            .execute(&writer.pool)
+            .await?;
+        let key = crate::internal::orders::IdempotencyKey::new("failed-storage")?;
+        assert!(writer.insert_order_pending(&key, "request").await.is_err());
+        let event = crate::internal::mcp::build_mcp_tool_event(
+            "ibkr_health",
+            "ibkr:health:read",
+            super::super::AuditResultStatus::Completed,
+        );
+        assert!(writer.append(&event).await.is_err());
+        sqlx_core::query::query("PRAGMA query_only = OFF")
+            .execute(&writer.pool)
+            .await?;
+        assert!(writer.pending_order_idempotency_records().await?.is_empty());
+        assert_eq!(writer.verify_chain().await?.events_scanned, 0);
+        writer.insert_order_pending(&key, "request").await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn workflow_connections_require_full_commit_durability()
     -> Result<(), Box<dyn std::error::Error>> {
