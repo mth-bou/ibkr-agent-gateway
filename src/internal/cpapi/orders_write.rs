@@ -136,7 +136,7 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
         let path = ["iserver", "account", order.account_id.as_str(), "orders"];
         let mut response: Value = self.client.post_json(&path, &body).await?;
 
-        for _ in 0..=self.max_reply_rounds {
+        for confirmations in 0..=self.max_reply_rounds {
             match interpret_submit_response(&response)? {
                 SubmitOutcome::Placed {
                     broker_order_id,
@@ -157,6 +157,9 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
                     });
                 }
                 SubmitOutcome::Reply { reply_id } => {
+                    if confirmations == self.max_reply_rounds {
+                        return Err(too_many_replies());
+                    }
                     let reply_path = ["iserver", "reply", &reply_id];
                     let confirm = serde_json::json!({ "confirmed": true });
                     response = self.client.post_json(&reply_path, &confirm).await?;
