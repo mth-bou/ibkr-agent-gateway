@@ -119,3 +119,139 @@ async fn restoration_preserves_approval_reservations_tickets_and_closes_live_con
     let _ = std::fs::remove_dir_all(directory);
     Ok(())
 }
+
+#[tokio::test]
+async fn concurrent_cli_processes_share_one_approval_and_a_verifiable_audit_chain() -> TestResult {
+    use tokio::{
+        process::Command,
+        time::{Duration, timeout},
+    };
+    let directory = std::env::temp_dir().join(format!("ibkr-process-ops-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory)?;
+    let path = directory.join("state.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", path.display());
+    let secret = "synthetic-ops-multiprocess-key-000001";
+    let key = Arc::new(AuditHmacKey::new(secret.as_bytes().to_vec())?);
+    let writer = SqliteAuditWriter::connect(&url, key.clone()).await?;
+    let account = ibkr_agent_gateway::testing::domain::AccountId::from_static("DU1234567");
+    let order = live::validated_order(account.clone())?;
+    let preview = ibkr_agent_gateway::testing::orders::create_order_preview(
+        &order,
+        ibkr_agent_gateway::testing::domain::AuditEventId::new(),
+        None,
+        None,
+    )?;
+    writer.append_order_preview(&preview, &order).await?;
+    let approval = live::approval_for_order(account, &order);
+    writer.append_approval(&approval).await?;
+    let config = directory.join("config.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "broker:\n  backend: fake\n  fixture_root: {}\nauth:\n  enabled_scopes: [ibkr:health:read, ibkr:orders:paper:submit, ibkr:orders:live:cancel]\naudit:\n  sqlite_path: {}\n  hmac_secret_env: IBKR_OPS_TEST_KEY\npaper_trading:\n  enabled: true\n  allowed_accounts: [DU1234567]\n",
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/cpapi")
+                .display(),
+            path.display()
+        ),
+    )?;
+    let mut workers = Vec::new();
+    for index in 0..8 {
+        let config = config.clone();
+        let approval_id = approval.approval_id.as_uuid().to_string();
+        workers.push(tokio::spawn(async move {
+            let start = std::time::Instant::now();
+            let result = timeout(
+                Duration::from_secs(20),
+                Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+                    .arg("--config")
+                    .arg(config)
+                    .args([
+                        "--json",
+                        "orders",
+                        "submit",
+                        "--account",
+                        "DU1234567",
+                        "--approval-id",
+                        &approval_id,
+                        "--idempotency-key",
+                        &format!("process-{index}"),
+                        "--enable-paper",
+                    ])
+                    .env("IBKR_OPS_TEST_KEY", secret)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await;
+            (result, start.elapsed().as_millis())
+        }));
+    }
+    let backup_path = directory.join("concurrent.ibkr");
+    let (backup, outcomes) = tokio::join!(
+        ibkr_agent_gateway::audit::backup_state_file(&path, &backup_path, key),
+        async {
+            let mut values = Vec::new();
+            for worker in workers {
+                values.push(worker.await);
+            }
+            values
+        }
+    );
+    backup?;
+    let mut successes = 0;
+    let mut latencies = Vec::new();
+    for outcome in outcomes {
+        let (result, elapsed) = outcome?;
+        let output = result??;
+        successes += usize::from(output.status.success());
+        latencies.push(elapsed);
+    }
+    assert_eq!(successes, 1);
+    assert!(writer.verify_chain().await?.chain_valid);
+    assert!(writer.verify_chain().await?.events_scanned >= 8);
+    assert_eq!(
+        writer
+            .load_approval(&approval.approval_id)
+            .await?
+            .ok_or("approval")?
+            .status,
+        ibkr_agent_gateway::testing::approval::ApprovalStatus::Consumed
+    );
+    let pool = sqlx_sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    let row = query("SELECT COUNT(*) FROM order_idempotency_records WHERE status='submitted'")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(row.try_get::<i64, _>(0)?, 1);
+    let closed = Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "--json",
+            "kill-switch",
+            "close",
+            "--reason",
+            "isolated recovery exercise",
+        ])
+        .env("IBKR_OPS_TEST_KEY", secret)
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    assert!(
+        closed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&closed.stderr)
+    );
+    assert!(!writer.live_kill_switch().await?.is_open());
+    latencies.sort_unstable();
+    eprintln!(
+        "R056 local contention: attempts=8 accepted=1 p50_ms={} p95_ms={}",
+        latencies[3], latencies[7]
+    );
+    pool.close().await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(directory);
+    Ok(())
+}
