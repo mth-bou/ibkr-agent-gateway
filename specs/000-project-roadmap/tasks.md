@@ -1,8 +1,8 @@
 # Tasks: IBKR Agent Gateway Roadmap
 
 **Updated**: 2026-10-23
-**Latest local implementation**: [012 provider qualification preparation](../012-provider-qualification/tasks.md),
-following [011 sidecar network daemon](../011-sidecar-network-daemon/tasks.md),
+**Latest local implementation**: [013 broker and paper qualification preparation](../013-broker-paper-qualification/tasks.md),
+following [012 provider qualification preparation](../012-provider-qualification/tasks.md) and [011 sidecar network daemon](../011-sidecar-network-daemon/tasks.md),
 building on [010 correctness and readiness](../010-correctness-readiness/tasks.md)
 
 A checked historical task means its repository implementation exists. It does
@@ -81,15 +81,17 @@ feature task lists retain their original paths and acceptance history; the
 ## Remaining Operational Work
 
 - [ ] R054 [006/012] **Client/transport qualification**: local profiles, OAuth corrections, independent SDK tests and diagnostic are delivered in [spec 012](../012-provider-qualification/tasks.md). Record actual Cursor/Continue stdio sessions and remote connector sessions with HTTPS/OAuth test infrastructure separately. Cursor CLI discovery is recorded; full application/provider sessions remain unverified. See [provider compatibility](../../docs/provider-compatibility.md).
-- [ ] R055 [001/003/007] Exercise authenticated IBKR reads, paper submit/status/modify/cancel, restart recovery and failure cases described in `docs/production-readiness.md`.
+- [ ] R055 [001/003/007/013] **Broker/paper qualification**: local correctness fixes and automated CLI/stdio lifecycle, restart and failure contracts are delivered in [spec 013](../013-broker-paper-qualification/tasks.md). Record authenticated IBKR reads and paper submit/status/modify/cancel, restart recovery and failure evidence using the [qualification procedure](../../docs/broker-qualification.md). Actual broker evidence remains open.
 - [ ] R056 [008] Verify target-host deployment, external OAuth/JWKS, audit export/restore, kill-switch incident procedure and concurrency/load behavior in `docs/production-readiness.md`.
 - [ ] R057 [009] Implement documented, entitlement-aware CPAPI contextual operations and broker-native linked brackets before enabling those real broker workflows; preserve refusal in `src/internal/cpapi/` until then.
 
 ## Execution Rules
 
-Use [spec 012](../012-provider-qualification/tasks.md) and its validation record
-as the latest local preparation, following [spec 011](../011-sidecar-network-daemon/tasks.md), with [spec 010](../010-correctness-readiness/tasks.md)
-as the corrected baseline. Require >=90% global workspace line coverage without
+Use [spec 013](../013-broker-paper-qualification/tasks.md) and its validation record
+as the latest broker preparation, [spec 012](../012-provider-qualification/tasks.md)
+for provider preparation, [spec 011](../011-sidecar-network-daemon/tasks.md) for
+networking, and [spec 010](../010-correctness-readiness/tasks.md) as the corrected
+baseline. Require >=90% global workspace line coverage without
 source exclusions. Before taking an open operational task, preserve one conventional
 commit per corrected problem, with an automated regression test that reproduced
 the failure. Do not enable broker writes, publish, deploy or mark the operational

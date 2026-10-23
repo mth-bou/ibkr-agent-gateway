@@ -50,6 +50,9 @@ round trip.
 
 ## Broker Read Qualification
 
+Use the [broker and paper procedure](broker-qualification.md) to record reads,
+paper lifecycle and failure/restart evidence separately.
+
 Run Client Portal Gateway within the intended private/local boundary and log
 in manually outside this project. Use explicit CLI YAML configuration for the
 real backend. `verify_tls=false` is accepted only for localhost URLs. Confirm

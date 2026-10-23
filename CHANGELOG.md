@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Broker/paper qualification procedure and actual CLI/stdio process contracts
+  against stateful mock CPAPI, including persisted tickets, replay and recovery.
 - Independent official Rust MCP SDK contracts against the real stdio process
   and production HTTP listener, including RS256, schema and scope checks.
 - Native Continue YAML/JSON-import profiles and a public-client Cursor OAuth
@@ -30,6 +32,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Preserve complete CPAPI modification tickets and their original client IDs
+  across restarts; refuse unknown, incompatible or uncertain modifications.
+- Reject foreign paper receipts and invalid financial changes, enforce exact
+  reply confirmation limits and strictly validate cancellation acknowledgements.
+- Refuse bulk/nonpositive/ambiguous CPAPI targets in single-order writes.
 - Accept case-insensitive Bearer schemes and multiple SP separators without
   changing token signature or claim checks.
 - Forward audit secrets explicitly in Cursor/Continue stdio profiles instead

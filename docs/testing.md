@@ -46,10 +46,10 @@ cargo llvm-cov report --html --output-dir target/coverage/html
 cargo llvm-cov report --json --output-path target/coverage/coverage.json
 ```
 
-The 2026-10-23 (Europe/Paris) local refresh measured 18,824 of 20,595 source lines
-covered (**91.40%**), with 491 instrumented tests and none ignored. The commands,
+The 2026-10-23 (Europe/Paris) local refresh measured 19,198 of 20,904 source lines
+covered (**91.84%**), with 511 instrumented tests and none ignored. The commands,
 toolchain and evidence limits are recorded in
-the source checkout's `specs/012-provider-qualification/validation.md`.
+the source checkout's `specs/013-broker-paper-qualification/validation.md`.
 A local measured threshold is separate from a remotely executed CI job and
 from broker or deployment qualification.
 
@@ -58,8 +58,9 @@ from broker or deployment qualification.
 - CPAPI wiremock and mapper tests check documented request methods, paths,
   account scoping, query fields, payloads and response normalization. They
   cover real wire formats for session/portfolio/contracts/market/orders/trades
-  and supported contextual reads. A served stdio paper test verifies the selected
-  real adapter sends a single mock DELETE, and real paper bracket refusal is
+  and supported contextual reads. CLI/stdio process tests exercise a full paper
+  cycle with stateful mock CPAPI, durable replay and uncertain-outcome recovery.
+  A served stdio test also verifies real paper bracket refusal is
   checked before any network request. Unsupported contextual operations are tested
   for refusal before any network call.
 - MCP schemas are validated with a JSON Schema validator against accepted and

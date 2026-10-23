@@ -3,8 +3,9 @@ Read the current architecture and operational limits first:
 `specs/000-project-roadmap/plan.md`
 
 Then read the latest implementation task list and verification evidence:
-`specs/012-provider-qualification/tasks.md`
-and `specs/012-provider-qualification/validation.md`. The network baseline is
+`specs/013-broker-paper-qualification/tasks.md`
+and `specs/013-broker-paper-qualification/validation.md`. Provider preparation is
+`specs/012-provider-qualification/tasks.md`. The network baseline is
 `specs/011-sidecar-network-daemon/tasks.md`. The correctness baseline is
 `specs/010-correctness-readiness/tasks.md`.
 
