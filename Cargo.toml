@@ -387,3 +387,8 @@ required-features = ["unstable-internal-test-support"]
 name = "integration_broker_paper_qualification"
 path = "tests/integration_broker_paper_qualification.rs"
 required-features = ["unstable-internal-test-support"]
+
+[[test]]
+name = "integration_state_restore"
+path = "tests/integration_state_restore.rs"
+required-features = ["unstable-internal-test-support"]
