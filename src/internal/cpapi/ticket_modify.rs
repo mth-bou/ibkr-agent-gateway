@@ -36,7 +36,8 @@ pub(super) async fn remember_submit(
                 },
                 status.is_some_and(is_confirmed_status),
             )
-            .await?;
+            .await
+            .map_err(|_| uncertain_ticket_write())?;
     }
     Ok(())
 }
@@ -110,7 +111,8 @@ pub(super) async fn modify_ticket(
     if status.as_deref().is_some_and(is_confirmed_status) {
         store
             .finish_broker_ticket(client.ticket_namespace(), broker_order_id, &updated)
-            .await?;
+            .await
+            .map_err(|_| uncertain_ticket_write())?;
     }
     // PendingModify, refusals, warnings, malformed and network failures retain
     // the durable reservation; none proves which ticket the broker now has.
@@ -200,5 +202,14 @@ fn invalid_change() -> GatewayError {
         "Modification must preserve the recorded order type and currency with positive bounded values",
         false,
         Some("Use changes compatible with the complete original ticket".to_string()),
+    )
+}
+
+fn uncertain_ticket_write() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::BrokerResponseInvalid,
+        "Broker acknowledged the write but its complete ticket could not be persisted",
+        false,
+        Some("Keep idempotency and approval reserved; reconcile the broker outcome".to_string()),
     )
 }

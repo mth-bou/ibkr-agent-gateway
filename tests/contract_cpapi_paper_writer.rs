@@ -863,3 +863,88 @@ async fn stopped_and_trailing_modifications_preserve_original_fields()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn ticket_storage_failure_after_broker_acceptance_keeps_submission_reserved()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{
+        approval::ApprovalService,
+        audit::{AuditHmacKey, SqliteAuditWriter},
+        auth::{ORDERS_PAPER_SUBMIT, ScopeSet},
+        backend::{FakeBackend, FakeFixtureStore},
+        domain::{AuditEventId, LocalUserId},
+        mcp::order_workflows::{
+            McpOrderWorkflowContext, McpPaperOrderRuntime, handle_paper_submit_with_runtime,
+        },
+        orders::create_order_preview,
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/iserver/account/DU1234567/orders"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"order_id":"8123456","order_status":"Submitted"}])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let database =
+        std::env::temp_dir().join(format!("ibkr-ticket-failure-{}.db", uuid::Uuid::new_v4()));
+    let url = format!("sqlite://{}?mode=rwc", database.display());
+    let audit =
+        SqliteAuditWriter::connect(&url, std::sync::Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let order = limit_order()?;
+    let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
+    audit.append_order_preview(&preview, &order).await?;
+    let approval = ApprovalService::default().create_approval(
+        order.preview_id,
+        order.account_id,
+        LocalUserId::from_static("operator"),
+        300,
+    );
+    audit.append_approval(&approval).await?;
+    let pool = sqlx_sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    sqlx_core::query::query("DROP TABLE broker_order_tickets")
+        .execute(&pool)
+        .await?;
+    let broker = ClientPortalPaperWriter::with_config(client(&server)?, paper_config())
+        .with_ticket_store(audit.clone());
+    let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi"));
+    let context = McpOrderWorkflowContext {
+        backend: &backend,
+        audit_writer: &audit,
+    };
+    let config = paper_config();
+    let runtime = McpPaperOrderRuntime {
+        config: &config,
+        writer: &broker,
+    };
+    let scopes = ScopeSet::local_with_paper([ORDERS_PAPER_SUBMIT])?;
+    let args = json!({"account_id":"DU1234567","approval_id":approval.approval_id.as_uuid().to_string(),"idempotency_key":"accepted-but-not-stored"});
+    let error = handle_paper_submit_with_runtime(&context, &runtime, &scopes, &args)
+        .await
+        .err()
+        .ok_or("storage failure hidden")?;
+    assert_eq!(error.code, ErrorCode::BrokerResponseInvalid);
+    assert_eq!(audit.pending_order_idempotency_records().await?.len(), 1);
+    assert_eq!(
+        audit
+            .reserved_approvals(&IdempotencyKey::new("accepted-but-not-stored")?)
+            .await?
+            .len(),
+        1
+    );
+    assert!(
+        handle_paper_submit_with_runtime(&context, &runtime, &scopes, &args)
+            .await
+            .is_err()
+    );
+    pool.close().await;
+    drop(broker);
+    drop(audit);
+    let _ = std::fs::remove_file(database);
+    Ok(())
+}
