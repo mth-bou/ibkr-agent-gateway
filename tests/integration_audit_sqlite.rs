@@ -652,3 +652,25 @@ async fn bounded_session_refuses_unknown_or_incompatible_historical_live_notiona
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn audit_append_does_not_lend_its_transaction_to_workflow_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let writer =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let event = ibkr_agent_gateway::testing::mcp::build_mcp_tool_event(
+        "ibkr_health",
+        "ibkr:health:read",
+        AuditResultStatus::Completed,
+    );
+    let key = IdempotencyKey::new("concurrent-audit-workflow")?;
+    let (audit, workflow) = tokio::join!(
+        writer.append(&event),
+        writer.insert_order_pending(&key, "request")
+    );
+    audit?;
+    workflow?;
+    assert!(writer.verify_chain().await?.chain_valid);
+    assert_eq!(writer.pending_order_idempotency_records().await?.len(), 1);
+    Ok(())
+}

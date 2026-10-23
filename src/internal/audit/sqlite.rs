@@ -280,50 +280,28 @@ impl SqliteAuditWriter {
         })?;
 
         let mut last_chain_hash = self.last_chain_hash.lock().await;
-        query("BEGIN IMMEDIATE")
-            .execute(&self.pool)
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|err| map_audit_error(err, "begin audit append transaction"))?;
-
-        let current_chain_hash = match load_last_chain_hash(&self.pool).await {
-            Ok(value) => value,
-            Err(error) => {
-                rollback_audit_transaction(&self.pool).await;
-                return Err(error);
-            }
-        };
-        let chain_hash = match compute_chain_hash(
+        let current_chain_hash = load_last_chain_hash(&mut *tx).await?;
+        let chain_hash = compute_chain_hash(
             &self.audit_hmac_key,
             &current_chain_hash,
             event.event_id.as_uuid().to_string().as_str(),
             &payload,
-        ) {
-            Ok(value) => value,
-            Err(error) => {
-                rollback_audit_transaction(&self.pool).await;
-                return Err(error);
-            }
-        };
-
-        if let Err(error) = query(
-            "INSERT INTO audit_events (event_id, event_type, timestamp, payload_json, chain_hash) VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .bind(event.event_id.as_uuid().to_string())
-        .bind(event.event_type.as_str())
-        .bind(event.timestamp.unix_timestamp())
-        .bind(payload)
-        .bind(&chain_hash)
-        .execute(&self.pool)
-        .await
-        {
-            rollback_audit_transaction(&self.pool).await;
-            return Err(map_audit_error(error, "insert audit event"));
-        }
-
-        if let Err(error) = query("COMMIT").execute(&self.pool).await {
-            rollback_audit_transaction(&self.pool).await;
-            return Err(map_audit_error(error, "commit audit append transaction"));
-        }
+        )?;
+        query("INSERT INTO audit_events (event_id, event_type, timestamp, payload_json, chain_hash) VALUES (?1, ?2, ?3, ?4, ?5)")
+            .bind(event.event_id.as_uuid().to_string())
+            .bind(event.event_type.as_str())
+            .bind(event.timestamp.unix_timestamp())
+            .bind(payload).bind(&chain_hash)
+            .execute(&mut *tx).await
+            .map_err(|err| map_audit_error(err, "insert audit event"))?;
+        tx.commit()
+            .await
+            .map_err(|err| map_audit_error(err, "commit audit append transaction"))?;
 
         *last_chain_hash = chain_hash;
 
@@ -1545,16 +1523,6 @@ fn add_session_notional(counts: &mut LiveRateCounts, notional: Money) -> Result<
     Ok(())
 }
 
-async fn rollback_audit_transaction(pool: &SqlitePool) {
-    if let Err(error) = query("ROLLBACK").execute(pool).await {
-        warn!(
-            target: "audit",
-            error = %error,
-            "failed to roll back audit append transaction"
-        );
-    }
-}
-
 fn decode_recovery_context(
     payload_json: &str,
 ) -> Result<Option<OrderIdempotencyRecoveryContext>, GatewayError> {
@@ -1581,9 +1549,11 @@ fn decode_recovery_context(
 /// Reads the most recent `chain_hash` from `audit_events`, returning empty when
 /// the table is empty. Used to seed the writer at construction so chained
 /// appends survive process restarts on existing databases.
-async fn load_last_chain_hash(pool: &SqlitePool) -> Result<String, GatewayError> {
+async fn load_last_chain_hash<'e>(
+    executor: impl sqlx_core::executor::Executor<'e, Database = sqlx_sqlite::Sqlite>,
+) -> Result<String, GatewayError> {
     let row = query("SELECT chain_hash FROM audit_events ORDER BY sequence_id DESC LIMIT 1")
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await
         .map_err(|err| map_audit_error(err, "load last chain_hash"))?;
 
