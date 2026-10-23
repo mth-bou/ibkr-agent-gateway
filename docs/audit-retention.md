@@ -16,6 +16,11 @@ write workflows, and exportable without raw broker secrets.
 
 ## Backup
 
+JSONL export is audit evidence, not a workflow database backup. Use the
+authenticated [complete-state backup](package-operations.md) for the bundled
+SQLite runtime. Restoration preserves receipts, reservations and tickets and
+quarantines broker writes; it does not automatically resume trading.
+
 For SQLite deployments:
 
 1. Stop writers or use a consistent SQLite backup mechanism.

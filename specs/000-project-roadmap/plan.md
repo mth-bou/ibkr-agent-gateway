@@ -1,7 +1,8 @@
 # Implementation Plan: IBKR Agent Gateway Roadmap
 
 **Updated**: 2026-10-23 | **Spec**: [spec.md](spec.md)
-**Latest local delivery**: [013 broker and paper qualification preparation](../013-broker-paper-qualification/tasks.md),
+**Latest local delivery**: [014 package operations](../014-package-operations/tasks.md),
+following [013 broker and paper qualification preparation](../013-broker-paper-qualification/tasks.md),
 following [012 provider qualification preparation](../012-provider-qualification/tasks.md) and [011 sidecar network daemon](../011-sidecar-network-daemon/tasks.md),
 building on [010 correctness and readiness](../010-correctness-readiness/tasks.md).
 Operational qualification remains open in [tasks.md](tasks.md).
@@ -28,6 +29,11 @@ Spec 013 corrects paper receipt and financial validation, CPAPI full-ticket
 modifications, reply limits and single-order cancellation targets. Complete
 tickets persist across restarts; uncertain operations remain blocked. Actual
 CLI/stdio process tests use mock CPAPI, not an authenticated broker.
+
+Spec 014 separates package guarantees from installation qualification. It
+provides durable isolated SQLite transactions, authenticated complete-state
+backup, quarantined restoration, offline maintenance, process contention tests
+and packaged SDK/CLI checks. External installations remain qualified per mode.
 
 ## Technical Context
 
@@ -112,6 +118,7 @@ stable downstream API.
 | [011](../011-sidecar-network-daemon/tasks.md) | Authenticated network daemon/relay, pooled reverse HTTP, session renewal/reconnect, durable revocation and local process tests | Target-host TLS, broker/provider sessions, restore/load and operational qualification |
 | [012](../012-provider-qualification/tasks.md) | Corrected local client profiles and OAuth discovery, independent MCP SDK contracts, bounded optional deployment diagnostic | Actual client sessions per transport: local stdio applications and remote connectors with HTTPS/OAuth test infrastructure |
 | [013](../013-broker-paper-qualification/tasks.md) | Durable complete-ticket CPAPI modification, strict paper receipts/values, bounded replies, single-order targeting and CLI/stdio lifecycle/restart contracts | Authenticated IBKR reads, paper cycle and failure/recovery qualification |
+| [014](../014-package-operations/tasks.md) | Durable isolated state, authenticated backup/restore, offline maintenance and process/distribution checks | Application/installation evidence per mode; Windows and remote CI require executed results |
 
 ## Supported and Planned Topologies
 

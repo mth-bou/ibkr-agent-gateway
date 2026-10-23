@@ -46,10 +46,10 @@ cargo llvm-cov report --html --output-dir target/coverage/html
 cargo llvm-cov report --json --output-path target/coverage/coverage.json
 ```
 
-The 2026-10-23 (Europe/Paris) local refresh measured 19,198 of 20,904 source lines
-covered (**91.84%**), with 511 instrumented tests and none ignored. The commands,
+The 2026-10-23 (Europe/Paris) local refresh measured 19,641 of 21,361 source lines
+covered (**91.95%**), with 522 instrumented tests and none ignored. The commands,
 toolchain and evidence limits are recorded in
-the source checkout's `specs/013-broker-paper-qualification/validation.md`.
+the source checkout's `specs/014-package-operations/validation.md`.
 A local measured threshold is separate from a remotely executed CI job and
 from broker or deployment qualification.
 
@@ -95,6 +95,10 @@ from broker or deployment qualification.
 - `compat-probe` tests check trusted discovery before credentials, invalid
   signatures, health-only access, size bounds and safe failure/reporting. The
   optional deployment command requires HTTPS; mocks never qualify deployment.
+- Complete-state backup contracts check authenticated payloads, wrong keys,
+  tampering, private files, no overwrite, offline CLI use and quarantined restore.
+  `integration_state_restore` exercises retained reservations/tickets, 600-event
+  audit verification and eight independent CLI processes sharing one approval.
 - `tests/contract_active_documentation.rs` checks local links in active guides
   and roadmap artifacts.
 

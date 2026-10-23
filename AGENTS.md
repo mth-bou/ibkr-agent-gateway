@@ -3,8 +3,9 @@ Read the current architecture and operational limits first:
 `specs/000-project-roadmap/plan.md`
 
 Then read the latest implementation task list and verification evidence:
-`specs/013-broker-paper-qualification/tasks.md`
-and `specs/013-broker-paper-qualification/validation.md`. Provider preparation is
+`specs/014-package-operations/tasks.md`
+and `specs/014-package-operations/validation.md`. Broker preparation is
+`specs/013-broker-paper-qualification/tasks.md`. Provider preparation is
 `specs/012-provider-qualification/tasks.md`. The network baseline is
 `specs/011-sidecar-network-daemon/tasks.md`. The correctness baseline is
 `specs/010-correctness-readiness/tasks.md`.
@@ -21,7 +22,9 @@ target deployment. Provider SDK protocol tests and the optional compat-probe
 are local evidence. Supported modes include embedded SDK, local CLI/stdio,
 secured remote HTTP/OAuth and optional sidecar reads. Track qualification per
 client/transport. Local stdio does not require OAuth. Keep R054–R057 open until
-their required operational evidence exists.
+their required operational evidence exists. R056A package guarantees are
+separate from R056B installation qualification. SDK/local use requires no hosted
+OAuth service; restored runtime state remains quarantined against broker writes.
 
 Versioned documentation must be concise, factual, impersonal and neutral.
 Describe behavior, configuration, requirements and known limits; omit

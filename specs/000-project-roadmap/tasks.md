@@ -1,7 +1,8 @@
 # Tasks: IBKR Agent Gateway Roadmap
 
 **Updated**: 2026-10-23
-**Latest local implementation**: [013 broker and paper qualification preparation](../013-broker-paper-qualification/tasks.md),
+**Latest local implementation**: [014 package operations](../014-package-operations/tasks.md),
+following [013 broker and paper qualification preparation](../013-broker-paper-qualification/tasks.md),
 following [012 provider qualification preparation](../012-provider-qualification/tasks.md) and [011 sidecar network daemon](../011-sidecar-network-daemon/tasks.md),
 building on [010 correctness and readiness](../010-correctness-readiness/tasks.md)
 
@@ -83,12 +84,14 @@ feature task lists retain their original paths and acceptance history; the
 - [ ] R054 [006/012] **Client/transport qualification**: local profiles, OAuth corrections, independent SDK tests and diagnostic are delivered in [spec 012](../012-provider-qualification/tasks.md). Record actual Cursor/Continue stdio sessions and remote connector sessions with HTTPS/OAuth test infrastructure separately. Cursor CLI discovery is recorded; full application/provider sessions remain unverified. See [provider compatibility](../../docs/provider-compatibility.md).
 - [ ] R055 [001/003/007/013] **Broker/paper qualification**: local correctness fixes and automated CLI/stdio lifecycle, restart and failure contracts are delivered in [spec 013](../013-broker-paper-qualification/tasks.md). Record authenticated IBKR reads and paper submit/status/modify/cancel, restart recovery and failure evidence using the [qualification procedure](../../docs/broker-qualification.md). Actual broker evidence remains open.
 - [ ] R056 [008/014] **Package operations and installation qualification**: deliver [R056A package guarantees](../014-package-operations/tasks.md) for durable storage, authenticated backup/restore, incident/concurrency/resource behavior and standalone distribution. Track R056B installation evidence separately by SDK, local CLI/stdio, optional HTTP/OAuth and sidecar mode. A hosted service is not required for SDK/local use; local tests do not certify external installations.
+  - [X] R056A Package guarantees implemented and locally verified; see [validation](../014-package-operations/validation.md).
+  - [ ] R056B Applicable installation qualification remains unrecorded.
 - [ ] R057 [009] Implement documented, entitlement-aware CPAPI contextual operations and broker-native linked brackets before enabling those real broker workflows; preserve refusal in `src/internal/cpapi/` until then.
 
 ## Execution Rules
 
-Use [spec 013](../013-broker-paper-qualification/tasks.md) and its validation record
-as the latest broker preparation, [spec 012](../012-provider-qualification/tasks.md)
+Use [spec 014](../014-package-operations/tasks.md) for package operations and its
+validation record, [spec 013](../013-broker-paper-qualification/tasks.md) for broker preparation, [spec 012](../012-provider-qualification/tasks.md)
 for provider preparation, [spec 011](../011-sidecar-network-daemon/tasks.md) for
 networking, and [spec 010](../010-correctness-readiness/tasks.md) as the corrected
 baseline. Require >=90% global workspace line coverage without

@@ -16,13 +16,18 @@ layers independently before enabling broker writes.
 | Live gates | Explicit config, scopes, allowlist, approval, idempotency, limits and audit | Operator qualification, current broker state and emergency procedure |
 | Sidecar | Authenticated read-only relay/daemon, renewal/reconnect, durable revocation; local network and CLI process tests with mock CPAPI | Target-host TLS/proxy, deployment/restart/restore/load and authenticated IBKR qualification |
 | Providers | Local schemas/scenarios/snapshots and sample client configs | Actual OpenAI/Anthropic/Cursor/Continue sessions |
-| Operations | Audit HMAC verification/export, SQLite state, local metrics and runbooks | Target-host storage, export/restore, deployment/load and incident drills |
+| Operations | Durable SQLite workflow state, authenticated full-state backups, quarantined restore, audit verification/export and runbooks | Target-host storage, export/restore, deployment/load and incident drills |
 
 A tool schema or fake fixture does not establish a real broker capability.
 A green mock HTTP contract verifies our adapter expectations, not the availability
 of an endpoint or entitlement on a user's gateway.
 
 ## Local Acceptance Before Deployment
+
+Package durability, full-state backup/restore and standalone installation
+checks are described in [package operations](package-operations.md).
+Installation qualification is separate and applies only to selected modes;
+SDK/local use requires no hosted OAuth service.
 
 Run the checks in [testing.md](testing.md), inspect the package inventory and
 record the exact Git revision and artifact used. Keep default tests, internal

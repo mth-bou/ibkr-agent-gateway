@@ -4,16 +4,17 @@
 
 **Created**: 2026-05-14
 
-**Status**: Active roadmap; historical implementation 001–009, current phase 010
+**Status**: Active roadmap; historical implementation 001–009, current phase 014
 
-**Reviewed**: 2026-10-22
+**Reviewed**: 2026-10-23
 
 ## Implementation Snapshot
 
 The code now lives in one Rust package under `src/`, with a stable facade in
 `src/public/` and implementation modules under `src/internal/`. The current
 architecture and verified capability limits are in [plan.md](plan.md); current
-correctness work is in [spec 010](../010-correctness-readiness/tasks.md).
+package operations work is in [spec 014](../014-package-operations/tasks.md),
+building on [spec 010](../010-correctness-readiness/tasks.md).
 
 The user stories and success criteria below preserve the original product
 intent and phase boundaries. Historical checkmarks are local implementation

@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Authenticated complete-state backup and guarded restoration through public
+  audit APIs and offline `state backup|restore` commands. Restored state blocks
+  new broker writes and closes the live kill switch.
+- Multi-process contention/recovery contracts and packaged SDK/CLI CI checks
+  configured for Linux and Windows. Installation evidence remains separate.
 - Broker/paper qualification procedure and actual CLI/stdio process contracts
   against stateful mock CPAPI, including persisted tickets, replay and recovery.
 - Independent official Rust MCP SDK contracts against the real stdio process
@@ -32,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Require FULL/WAL SQLite settings on each pooled connection and keep audit
+  transactions on their reserved connection. Verify retained audit history in
+  bounded indexed batches instead of loading it completely.
 - Preserve complete CPAPI modification tickets and their original client IDs
   across restarts; refuse unknown, incompatible or uncertain modifications.
 - Reject foreign paper receipts and invalid financial changes, enforce exact

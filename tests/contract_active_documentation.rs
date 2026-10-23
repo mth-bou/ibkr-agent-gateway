@@ -9,6 +9,7 @@ fn shipped_guide_links_resolve() -> Result<(), Box<dyn std::error::Error>> {
         "docs/testing.md",
         "docs/production-readiness.md",
         "docs/broker-qualification.md",
+        "docs/package-operations.md",
         "docs/scopes.md",
         "docs/paper-orders.md",
         "docs/paper-to-live.md",
@@ -60,6 +61,10 @@ fn roadmap_links_resolve_in_the_checkout() -> Result<(), Box<dyn std::error::Err
         "specs/013-broker-paper-qualification/plan.md",
         "specs/013-broker-paper-qualification/tasks.md",
         "specs/013-broker-paper-qualification/validation.md",
+        "specs/014-package-operations/spec.md",
+        "specs/014-package-operations/plan.md",
+        "specs/014-package-operations/tasks.md",
+        "specs/014-package-operations/validation.md",
         "specs/000-project-roadmap/contracts/provider-compatibility.md",
     ] {
         check_links(document)?;

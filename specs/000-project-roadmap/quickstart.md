@@ -2,7 +2,8 @@
 
 Read [plan.md](plan.md) for the current single-package architecture and
 [tasks.md](tasks.md) for historical delivery and open operational work.
-The current local phase is [013 broker and paper qualification preparation](../013-broker-paper-qualification/tasks.md),
+The current local phase is [014 package operations](../014-package-operations/tasks.md),
+following [013 broker and paper qualification preparation](../013-broker-paper-qualification/tasks.md),
 following [012 provider qualification preparation](../012-provider-qualification/tasks.md),
 after [011 sidecar network daemon](../011-sidecar-network-daemon/tasks.md)
 and [010 correctness and readiness](../010-correctness-readiness/tasks.md).

@@ -192,3 +192,12 @@ Provider client examples:
 - `examples/mcp-clients/generic-inspector.json`
 - `examples/mcp-clients/cursor.json`
 - `examples/mcp-clients/continue.json`
+
+## Complete-State Maintenance
+
+`audit` provides `AuditHmacKey`, `SqliteAuditWriter::backup_state`,
+`backup_state_file` and `restore_state` without constructing a broker backend.
+The versioned complete-state backup is authenticated and requires a persistent
+file-backed database. Restoration targets a new database and quarantines broker
+writes. Custom SDK writers must enforce `ensure_workflow_writes_allowed()` when
+using restored bundled state. See [package operations](package-operations.md).

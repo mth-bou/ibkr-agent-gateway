@@ -2,13 +2,13 @@
 
 ## R056A — Package Guarantees
 
-- [ ] O001 Enforce durable SQLite connections and isolate concurrent audit writes.
-- [ ] O002 Implement authenticated streaming full-state backup and guarded restore.
-- [ ] O003 Expose offline maintenance through the public API and CLI.
-- [ ] O004 Exercise multi-process reservations, kill-switch persistence, storage
+- [X] O001 Enforce durable SQLite connections and isolate concurrent audit writes.
+- [X] O002 Implement authenticated streaming full-state backup and guarded restore.
+- [X] O003 Expose offline maintenance through the public API and CLI.
+- [X] O004 Exercise multi-process reservations, kill-switch persistence, storage
   failures, restart and bounded admission/load with automated tests.
-- [ ] O005 Verify package/install/SDK usage and configure platform CI checks.
-- [ ] O006 Update guides and measure >=90% global workspace line coverage.
+- [X] O005 Verify package/install/SDK usage and configure platform CI checks.
+- [X] O006 Update guides and measure >=90% global workspace line coverage.
 
 ## R056B — Installation Evidence
 

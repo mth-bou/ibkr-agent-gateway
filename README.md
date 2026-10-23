@@ -81,7 +81,8 @@ qualification remain open. Provider snapshots are local contract tests, not auth
 with the external clients. Real linked broker brackets remain unavailable.
 See [production readiness](docs/production-readiness.md) for exact boundaries.
 
-The current phase is [013 broker and paper qualification preparation](specs/013-broker-paper-qualification/tasks.md),
+The current phase is [014 package operations](specs/014-package-operations/tasks.md),
+following [013 broker and paper qualification preparation](specs/013-broker-paper-qualification/tasks.md),
 following [012 provider qualification preparation](specs/012-provider-qualification/tasks.md),
 building on [011 sidecar network daemon](specs/011-sidecar-network-daemon/tasks.md)
 and [010 correctness and readiness](specs/010-correctness-readiness/tasks.md).
