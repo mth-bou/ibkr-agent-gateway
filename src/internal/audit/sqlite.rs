@@ -15,7 +15,9 @@ use crate::internal::domain::{
 use crate::internal::orders::{IdempotencyKey, LiveOrderLifecycleRecord, LiveOrderLifecycleStatus};
 use serde::{Deserialize, Serialize};
 use sqlx_core::{Error as SqlxError, query::query, row::Row};
-use sqlx_sqlite::{SqlitePool, SqlitePoolOptions};
+use sqlx_sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
 use std::mem;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -187,29 +189,23 @@ impl SqliteAuditWriter {
 
     /// Opens a SQLite audit writer and ensures the schema exists.
     ///
-    /// The connection is configured for WAL journalling and `NORMAL`
-    /// synchronous mode to reduce per-write fsync latency. WAL is durable
-    /// across OS crashes; the trade-off versus `FULL` is that a hardware
-    /// power-cut can cost the last in-flight transaction, which is
-    /// acceptable for a local audit log.
+    /// Every pooled connection uses WAL and FULL commit synchronization for
+    /// durable approval, idempotency and control state. In-memory databases
+    /// remain nonpersistent. Filesystem and hardware durability are external.
     pub async fn connect(
         database_url: &str,
         audit_hmac_key: Arc<AuditHmacKey>,
     ) -> Result<Self, GatewayError> {
+        let options = database_url
+            .parse::<SqliteConnectOptions>()
+            .map_err(|err| map_audit_error(err, "parse audit SQLite options"))?
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Full);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect(database_url)
+            .connect_with(options)
             .await
             .map_err(|err| map_audit_error(err, "open audit sqlite pool"))?;
-
-        query("PRAGMA journal_mode = WAL")
-            .execute(&pool)
-            .await
-            .map_err(|err| map_audit_error(err, "set journal_mode=WAL"))?;
-        query("PRAGMA synchronous = NORMAL")
-            .execute(&pool)
-            .await
-            .map_err(|err| map_audit_error(err, "set synchronous=NORMAL"))?;
 
         query(include_str!("migrations/0001_audit_events.sql"))
             .execute(&pool)
@@ -1792,5 +1788,24 @@ mod serialization_failure_tests {
         assert!(
             matches!(result, Err(error) if error.code == ErrorCode::AuditWriteFailed && error.retryable)
         );
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    #[tokio::test]
+    async fn workflow_connections_require_full_commit_durability()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sqlx_core::row::Row;
+        let writer = super::SqliteAuditWriter::connect(
+            "sqlite::memory:",
+            std::sync::Arc::new(super::AuditHmacKey::ephemeral()?),
+        )
+        .await?;
+        let row = sqlx_core::query::query("PRAGMA synchronous")
+            .fetch_one(&writer.pool)
+            .await?;
+        assert_eq!(row.try_get::<i64, _>(0)?, 2);
+        Ok(())
     }
 }
