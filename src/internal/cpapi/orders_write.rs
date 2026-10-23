@@ -8,7 +8,7 @@
 use super::client::ClientPortalClient;
 use super::live_writer::{
     SubmitOutcome, build_submit_body, interpret_cancel_response, interpret_submit_response,
-    too_many_replies,
+    too_many_replies, validate_single_order_target,
 };
 use super::ticket_modify::{block_ticket, modify_ticket, remember_submit};
 use crate::internal::audit::SqliteAuditWriter;
@@ -176,6 +176,7 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
         _idempotency_key: &IdempotencyKey,
     ) -> Result<PaperCancelReceipt, GatewayError> {
         self.validate_account(account_id)?;
+        validate_single_order_target(broker_order_id)?;
         let path = [
             "iserver",
             "account",

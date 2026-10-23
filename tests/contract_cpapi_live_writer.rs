@@ -567,3 +567,57 @@ async fn cancel_does_not_accept_arbitrary_messages_or_invalid_echoed_identifiers
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn cpapi_cancel_refuses_bulk_sentinel_and_nonpositive_or_ambiguous_targets()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{
+        config::PaperTradingConfig, cpapi::ClientPortalPaperWriter, orders::PaperOrderWriter,
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE")).respond_with(|request: &wiremock::Request| {
+        ResponseTemplate::new(200).set_body_json(json!({"order_id":request.url.path_segments().and_then(|mut parts| parts.next_back()),"order_status":"Cancelled"}))
+    }).mount(&server).await;
+    let live = ClientPortalLiveWriter::new(client(&server)?);
+    let paper = ClientPortalPaperWriter::with_config(
+        client(&server)?,
+        PaperTradingConfig {
+            enabled: true,
+            allowed_accounts: vec![AccountId::from_static("DU1234567")],
+        },
+    );
+    for id in [
+        "-1",
+        "0",
+        "000",
+        "-2",
+        "-01",
+        " 1",
+        "1.0",
+        "1e2",
+        "abc",
+        "18446744073709551615",
+    ] {
+        let id = BrokerOrderId::new(id).ok_or("id")?;
+        let key = IdempotencyKey::new("single-cancel-only")?;
+        assert!(
+            live.cancel_live(&AccountId::from_static("DU1234567"), &id, &key)
+                .await
+                .is_err()
+        );
+        assert!(
+            paper
+                .cancel_paper(&AccountId::from_static("DU1234567"), &id, &key)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        server
+            .received_requests()
+            .await
+            .ok_or("requests")?
+            .is_empty()
+    );
+    Ok(())
+}

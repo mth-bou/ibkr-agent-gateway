@@ -187,19 +187,17 @@ async fn cli_paper_client_portal_submit_cancel_and_replay_use_real_selected_writ
     Mock::given(method("POST"))
         .and(path("/iserver/account/DU1234567/orders"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(
-                json!([{"order_id":"paper-real-receipt","order_status":"Submitted"}]),
-            ),
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"order_id":"1234567893","order_status":"Submitted"}])),
         )
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("DELETE"))
-        .and(path("/iserver/account/DU1234567/order/paper-real-receipt"))
+        .and(path("/iserver/account/DU1234567/order/1234567893"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(
-                json!({"order_id":"paper-real-receipt","order_status":"PendingCancel"}),
-            ),
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"order_id":"1234567893","order_status":"PendingCancel"})),
         )
         .expect(1)
         .mount(&server)
@@ -257,7 +255,7 @@ async fn cli_paper_client_portal_submit_cancel_and_replay_use_real_selected_writ
             String::from_utf8_lossy(&output.stderr)
         );
         let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-        assert_eq!(value["broker_order_id"], "paper-real-receipt");
+        assert_eq!(value["broker_order_id"], "1234567893");
     }
     let cancel_args = |key: &str| {
         [
@@ -266,7 +264,7 @@ async fn cli_paper_client_portal_submit_cancel_and_replay_use_real_selected_writ
             "--account",
             "DU1234567",
             "--broker-order-id",
-            "paper-real-receipt",
+            "1234567893",
             "--idempotency-key",
             key,
             "--enable-paper",
@@ -321,10 +319,12 @@ async fn stdio_uses_the_selected_real_paper_writer_and_refuses_simulated_bracket
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let server = MockServer::start().await;
     Mock::given(method("DELETE"))
-        .and(path("/iserver/account/DU1234567/order/paper-transport"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(
-            serde_json::json!({"order_id":"paper-transport","order_status":"Cancelled"}),
-        ))
+        .and(path("/iserver/account/DU1234567/order/1234567894"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"order_id":"1234567894","order_status":"Cancelled"}),
+            ),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -340,7 +340,7 @@ async fn stdio_uses_the_selected_real_paper_writer_and_refuses_simulated_bracket
         ),
     )?;
     let requests = [
-        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ibkr_paper_order_cancel","arguments":{"account_id":"DU1234567","broker_order_id":"paper-transport","idempotency_key":"stdio-real-paper"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ibkr_paper_order_cancel","arguments":{"account_id":"DU1234567","broker_order_id":"1234567894","idempotency_key":"stdio-real-paper"}}}),
         serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ibkr_paper_bracket_order_submit","arguments":{"account_id":"DU1234567","parent_approval_id":uuid::Uuid::new_v4().to_string(),"take_profit_approval_id":uuid::Uuid::new_v4().to_string(),"stop_loss_approval_id":uuid::Uuid::new_v4().to_string(),"idempotency_key":"no-simulated-group"}}}),
     ];
     let input = requests
@@ -392,7 +392,7 @@ async fn stdio_uses_the_selected_real_paper_writer_and_refuses_simulated_bracket
             .as_str()
             .ok_or("MCP text")?,
     )?;
-    assert_eq!(first["broker_order_id"], "paper-transport");
+    assert_eq!(first["broker_order_id"], "1234567894");
     assert_eq!(responses[1]["result"]["isError"], true);
     assert!(
         responses[1]["result"]["content"][0]["text"]

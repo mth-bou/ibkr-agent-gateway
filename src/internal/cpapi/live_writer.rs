@@ -115,6 +115,7 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
         broker_order_id: &BrokerOrderId,
         _idempotency_key: &IdempotencyKey,
     ) -> Result<LiveCancelReceipt, GatewayError> {
+        validate_single_order_target(broker_order_id)?;
         let path = [
             "iserver",
             "account",
@@ -236,6 +237,22 @@ pub(super) fn interpret_cancel_response(
         None => object.get("msg").and_then(Value::as_str) == Some("Request was submitted"),
     };
     Ok((accepted, broker_status))
+}
+
+pub(super) fn validate_single_order_target(id: &BrokerOrderId) -> Result<(), GatewayError> {
+    let bytes = id.as_str().as_bytes();
+    if bytes.is_empty()
+        || !bytes.iter().all(u8::is_ascii_digit)
+        || !id.as_str().parse::<i64>().is_ok_and(|value| value > 0)
+    {
+        return Err(GatewayError::new(
+            ErrorCode::OrderValidationFailed,
+            "Client Portal order writes require a positive numeric single-order identifier",
+            false,
+            Some("Use the broker-generated order ID; bulk selectors are refused".to_string()),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn is_cancel_accepted_status(status: &str) -> bool {

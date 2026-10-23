@@ -4,6 +4,7 @@ use super::{
     ClientPortalClient,
     live_writer::{
         build_submit_body, invalid_response, is_modify_accepted_status, read_broker_order_id,
+        validate_single_order_target,
     },
 };
 use crate::internal::{
@@ -61,6 +62,7 @@ pub(super) async fn modify_ticket(
     broker_order_id: &BrokerOrderId,
     changes: &OrderModifyFields,
 ) -> Result<(bool, Option<String>), GatewayError> {
+    validate_single_order_target(broker_order_id)?;
     changes.validate()?;
     let store = store.ok_or_else(ticket_unavailable)?;
     let ticket = store

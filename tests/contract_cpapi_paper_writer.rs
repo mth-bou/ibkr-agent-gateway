@@ -71,7 +71,7 @@ async fn paper_submit_returns_broker_order_id_on_happy_path()
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
             {
-                "order_id": "paper-1234567890",
+                "order_id": "1234567890",
                 "order_status": "Submitted"
             }
         ])))
@@ -89,7 +89,7 @@ async fn paper_submit_returns_broker_order_id_on_happy_path()
     let order = limit_order()?;
     let key = IdempotencyKey::new("paper-idem-key-1")?;
     let receipt = writer.submit_paper(&order, &key).await?;
-    assert_eq!(receipt.broker_order_id.as_str(), "paper-1234567890");
+    assert_eq!(receipt.broker_order_id.as_str(), "1234567890");
     assert_eq!(receipt.broker_status.as_deref(), Some("Submitted"));
     Ok(())
 }
@@ -99,10 +99,10 @@ async fn paper_cancel_returns_receipt_for_pending_cancel() -> Result<(), Box<dyn
 {
     let server = MockServer::start().await;
     Mock::given(method("DELETE"))
-        .and(path("/iserver/account/DU1234567/order/paper-1234567890"))
+        .and(path("/iserver/account/DU1234567/order/1234567890"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "msg": "Request was submitted",
-            "order_id": "paper-1234567890",
+            "order_id": "1234567890",
             "order_status": "PendingCancel"
         })))
         .expect(1)
@@ -120,11 +120,11 @@ async fn paper_cancel_returns_receipt_for_pending_cancel() -> Result<(), Box<dyn
     let receipt = writer
         .cancel_paper(
             &AccountId::from_static("DU1234567"),
-            &BrokerOrderId::from_static("paper-1234567890"),
+            &BrokerOrderId::from_static("1234567890"),
             &key,
         )
         .await?;
-    assert_eq!(receipt.broker_order_id.as_str(), "paper-1234567890");
+    assert_eq!(receipt.broker_order_id.as_str(), "1234567890");
     assert!(receipt.accepted);
     assert_eq!(receipt.broker_status.as_deref(), Some("PendingCancel"));
     Ok(())
@@ -134,7 +134,7 @@ async fn paper_cancel_returns_receipt_for_pending_cancel() -> Result<(), Box<dyn
 async fn paper_modify_posts_bounded_changes() -> Result<(), Box<dyn std::error::Error>> {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/iserver/account/DU1234567/order/paper-1234567890"))
+        .and(path("/iserver/account/DU1234567/order/1234567890"))
         .and(wiremock::matchers::body_json(json!({
                 "acctId": "DU1234567",
                 "cOID": "submit-before-modify",
@@ -143,7 +143,7 @@ async fn paper_modify_posts_bounded_changes() -> Result<(), Box<dyn std::error::
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
             "msg": "Request was submitted",
-            "order_id": "paper-1234567890",
+            "order_id": "1234567890",
             "order_status": "PreSubmitted"
         }])))
         .expect(1)
@@ -170,7 +170,7 @@ async fn paper_modify_posts_bounded_changes() -> Result<(), Box<dyn std::error::
         .and(path("/iserver/account/DU1234567/orders"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(json!([{"order_id":"paper-1234567890","order_status":"Submitted"}])),
+                .set_body_json(json!([{"order_id":"1234567890","order_status":"Submitted"}])),
         )
         .expect(1)
         .mount(&server)
@@ -185,7 +185,7 @@ async fn paper_modify_posts_bounded_changes() -> Result<(), Box<dyn std::error::
     let receipt = writer
         .modify_paper(
             &AccountId::from_static("DU1234567"),
-            &BrokerOrderId::from_static("paper-1234567890"),
+            &BrokerOrderId::from_static("1234567890"),
             &OrderModifyFields {
                 quantity: None,
                 limit_price: Some(Money {
@@ -201,7 +201,7 @@ async fn paper_modify_posts_bounded_changes() -> Result<(), Box<dyn std::error::
         )
         .await?;
 
-    assert_eq!(receipt.broker_order_id.as_str(), "paper-1234567890");
+    assert_eq!(receipt.broker_order_id.as_str(), "1234567890");
     assert!(receipt.accepted);
     assert_eq!(receipt.broker_status.as_deref(), Some("PreSubmitted"));
     Ok(())
@@ -312,25 +312,25 @@ async fn mcp_paper_runtime_honors_deployment_config_and_injected_broker_writer()
         .and(path("/iserver/account/DU1234567/orders"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(json!([{"order_id":"mcp-paper-real","order_status":"Submitted"}])),
+                .set_body_json(json!([{"order_id":"1234567891","order_status":"Submitted"}])),
         )
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("DELETE"))
-        .and(path("/iserver/account/DU1234567/order/mcp-paper-real"))
+        .and(path("/iserver/account/DU1234567/order/1234567891"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(json!({"order_id":"mcp-paper-real","order_status":"PendingCancel"})),
+                .set_body_json(json!({"order_id":"1234567891","order_status":"PendingCancel"})),
         )
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .and(path("/iserver/account/DU1234567/order/mcp-paper-real"))
+        .and(path("/iserver/account/DU1234567/order/1234567891"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(json!({"order_id":"mcp-paper-real","order_status":"PreSubmitted"})),
+                .set_body_json(json!({"order_id":"1234567891","order_status":"PreSubmitted"})),
         )
         .expect(1)
         .mount(&server)
@@ -421,13 +421,13 @@ async fn mcp_paper_runtime_honors_deployment_config_and_injected_broker_writer()
         writer: &broker,
     };
     let first = handle_paper_submit_with_runtime(&context, &runtime, &scopes, &args).await?;
-    assert_eq!(first["broker_order_id"], "mcp-paper-real");
+    assert_eq!(first["broker_order_id"], "1234567891");
     assert_eq!(
         handle_paper_submit_with_runtime(&context, &runtime, &scopes, &args).await?,
         first
     );
-    handle_paper_modify_with_runtime(&context,&runtime,&scopes,&json!({"account_id":"DU1234567","broker_order_id":"mcp-paper-real","quantity":"3","idempotency_key":"mcp-injected-modify"})).await?;
-    handle_paper_cancel_with_runtime(&context,&runtime,&scopes,&json!({"account_id":"DU1234567","broker_order_id":"mcp-paper-real","idempotency_key":"mcp-injected-cancel"})).await?;
+    handle_paper_modify_with_runtime(&context,&runtime,&scopes,&json!({"account_id":"DU1234567","broker_order_id":"1234567891","quantity":"3","idempotency_key":"mcp-injected-modify"})).await?;
+    handle_paper_cancel_with_runtime(&context,&runtime,&scopes,&json!({"account_id":"DU1234567","broker_order_id":"1234567891","idempotency_key":"mcp-injected-cancel"})).await?;
     assert_eq!(server.received_requests().await.ok_or("requests")?.len(), 3);
     Ok(())
 }
@@ -446,7 +446,7 @@ async fn unknown_paper_ticket_refuses_modification_before_network()
     let error = writer
         .modify_paper(
             &AccountId::from_static("DU1234567"),
-            &BrokerOrderId::from_static("external"),
+            &BrokerOrderId::from_static("999999"),
             &OrderModifyFields {
                 quantity: Some(Quantity::new(Decimal::ONE)),
                 limit_price: None,
@@ -509,7 +509,7 @@ async fn recorded_writer(
         .and(path("/iserver/account/DU1234567/orders"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(json!([{"order_id":"recorded", "order_status":"Submitted"}])),
+                .set_body_json(json!([{"order_id":"1234567892", "order_status":"Submitted"}])),
         )
         .expect(1)
         .mount(server)
@@ -526,17 +526,17 @@ async fn uncertain_modifications_remain_blocked_across_writer_reconstruction()
     for response in [
         json!([{"order_id":"foreign", "order_status":"Submitted"}]),
         json!([{"id":"warning-id", "message":["confirm"]}]),
-        json!([{"order_id":"recorded", "order_status":"PendingModify"}]),
-        json!([{"order_id":"recorded", "order_status":"Rejected"}]),
-        json!([{"order_id":"recorded", "order_status":"Submitted", "error":"refused"}]),
-        json!([{"order_id":"recorded"}]),
+        json!([{"order_id":"1234567892", "order_status":"PendingModify"}]),
+        json!([{"order_id":"1234567892", "order_status":"Rejected"}]),
+        json!([{"order_id":"1234567892", "order_status":"Submitted", "error":"refused"}]),
+        json!([{"order_id":"1234567892"}]),
         json!([]),
         json!([{}, {}]),
     ] {
         let server = MockServer::start().await;
         let (writer, audit) = recorded_writer(&server).await?;
         Mock::given(method("POST"))
-            .and(path("/iserver/account/DU1234567/order/recorded"))
+            .and(path("/iserver/account/DU1234567/order/1234567892"))
             .respond_with(ResponseTemplate::new(200).set_body_json(response))
             .expect(1)
             .mount(&server)
@@ -544,7 +544,7 @@ async fn uncertain_modifications_remain_blocked_across_writer_reconstruction()
         let _outcome = writer
             .modify_paper(
                 &AccountId::from_static("DU1234567"),
-                &BrokerOrderId::from_static("recorded"),
+                &BrokerOrderId::from_static("1234567892"),
                 &quantity_change(),
                 &IdempotencyKey::new("first-change")?,
             )
@@ -554,7 +554,7 @@ async fn uncertain_modifications_remain_blocked_across_writer_reconstruction()
         let error = reconstructed
             .modify_paper(
                 &AccountId::from_static("DU1234567"),
-                &BrokerOrderId::from_static("recorded"),
+                &BrokerOrderId::from_static("1234567892"),
                 &quantity_change(),
                 &IdempotencyKey::new("second-change")?,
             )
@@ -595,7 +595,7 @@ async fn invalid_changes_restore_original_ticket_and_preserve_currency_and_shape
         let error = writer
             .modify_paper(
                 &AccountId::from_static("DU1234567"),
-                &BrokerOrderId::from_static("recorded"),
+                &BrokerOrderId::from_static("1234567892"),
                 &changes,
                 &IdempotencyKey::new("invalid-change")?,
             )
@@ -604,14 +604,14 @@ async fn invalid_changes_restore_original_ticket_and_preserve_currency_and_shape
             .ok_or("invalid change accepted")?;
         assert_eq!(error.code, ErrorCode::OrderValidationFailed);
     }
-    Mock::given(method("POST")).and(path("/iserver/account/DU1234567/order/recorded"))
+    Mock::given(method("POST")).and(path("/iserver/account/DU1234567/order/1234567892"))
         .and(wiremock::matchers::body_json(json!({"acctId":"DU1234567", "cOID":"original-client-id", "conid":265598, "orderType":"LMT", "side":"BUY", "quantity":5, "price":123.45, "tif":"DAY"})))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"order_id":"recorded","order_status":"Submitted"}]))).expect(1).mount(&server).await;
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"order_id":"1234567892","order_status":"Submitted"}]))).expect(1).mount(&server).await;
     assert!(
         writer
             .modify_paper(
                 &AccountId::from_static("DU1234567"),
-                &BrokerOrderId::from_static("recorded"),
+                &BrokerOrderId::from_static("1234567892"),
                 &quantity_change(),
                 &IdempotencyKey::new("valid-change")?
             )
@@ -634,7 +634,7 @@ async fn stored_tickets_are_bound_to_gateway_and_account() -> Result<(), Box<dyn
         writer
             .modify_paper(
                 &AccountId::from_static("DU1234567"),
-                &BrokerOrderId::from_static("recorded"),
+                &BrokerOrderId::from_static("1234567892"),
                 &quantity_change(),
                 &IdempotencyKey::new("foreign-gateway")?
             )
@@ -657,7 +657,7 @@ async fn cancellation_invalidates_ticket_even_if_broker_response_is_uncertain()
     let server = MockServer::start().await;
     let (writer, _) = recorded_writer(&server).await?;
     Mock::given(method("DELETE"))
-        .and(path("/iserver/account/DU1234567/order/recorded"))
+        .and(path("/iserver/account/DU1234567/order/1234567892"))
         .respond_with(ResponseTemplate::new(401))
         .expect(1)
         .mount(&server)
@@ -666,7 +666,7 @@ async fn cancellation_invalidates_ticket_even_if_broker_response_is_uncertain()
         writer
             .cancel_paper(
                 &AccountId::from_static("DU1234567"),
-                &BrokerOrderId::from_static("recorded"),
+                &BrokerOrderId::from_static("1234567892"),
                 &IdempotencyKey::new("cancel")?
             )
             .await
@@ -676,7 +676,7 @@ async fn cancellation_invalidates_ticket_even_if_broker_response_is_uncertain()
         writer
             .modify_paper(
                 &AccountId::from_static("DU1234567"),
-                &BrokerOrderId::from_static("recorded"),
+                &BrokerOrderId::from_static("1234567892"),
                 &quantity_change(),
                 &IdempotencyKey::new("after-cancel")?
             )
@@ -693,20 +693,20 @@ async fn concurrent_modify_and_cancel_cannot_restore_a_stale_ticket()
     let server = MockServer::start().await;
     let (writer, audit) = recorded_writer(&server).await?;
     Mock::given(method("POST"))
-        .and(path("/iserver/account/DU1234567/order/recorded"))
+        .and(path("/iserver/account/DU1234567/order/1234567892"))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_delay(std::time::Duration::from_millis(200))
-                .set_body_json(json!([{"order_id":"recorded", "order_status":"Submitted"}])),
+                .set_body_json(json!([{"order_id":"1234567892", "order_status":"Submitted"}])),
         )
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("DELETE"))
-        .and(path("/iserver/account/DU1234567/order/recorded"))
+        .and(path("/iserver/account/DU1234567/order/1234567892"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(json!({"order_id":"recorded", "order_status":"PendingCancel"})),
+                .set_body_json(json!({"order_id":"1234567892", "order_status":"PendingCancel"})),
         )
         .expect(1)
         .mount(&server)
@@ -716,7 +716,7 @@ async fn concurrent_modify_and_cancel_cannot_restore_a_stale_ticket()
         first_writer
             .modify_paper(
                 &AccountId::from_static("DU1234567"),
-                &BrokerOrderId::from_static("recorded"),
+                &BrokerOrderId::from_static("1234567892"),
                 &quantity_change(),
                 &IdempotencyKey::new("concurrent-first")?,
             )
@@ -741,7 +741,7 @@ async fn concurrent_modify_and_cancel_cannot_restore_a_stale_ticket()
         second_writer
             .modify_paper(
                 &AccountId::from_static("DU1234567"),
-                &BrokerOrderId::from_static("recorded"),
+                &BrokerOrderId::from_static("1234567892"),
                 &quantity_change(),
                 &IdempotencyKey::new("concurrent-second")?
             )
@@ -752,7 +752,7 @@ async fn concurrent_modify_and_cancel_cannot_restore_a_stale_ticket()
         writer
             .cancel_paper(
                 &AccountId::from_static("DU1234567"),
-                &BrokerOrderId::from_static("recorded"),
+                &BrokerOrderId::from_static("1234567892"),
                 &IdempotencyKey::new("concurrent-cancel")?
             )
             .await?
@@ -763,7 +763,7 @@ async fn concurrent_modify_and_cancel_cannot_restore_a_stale_ticket()
         second_writer
             .modify_paper(
                 &AccountId::from_static("DU1234567"),
-                &BrokerOrderId::from_static("recorded"),
+                &BrokerOrderId::from_static("1234567892"),
                 &quantity_change(),
                 &IdempotencyKey::new("after-race")?
             )
@@ -831,7 +831,7 @@ async fn stopped_and_trailing_modifications_preserve_original_fields()
             .and(path("/iserver/account/DU1234567/orders"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_json(json!([{"order_id":"recorded", "order_status":"Submitted"}])),
+                    .set_body_json(json!([{"order_id":"1234567892", "order_status":"Submitted"}])),
             )
             .expect(1)
             .mount(&server)
@@ -840,11 +840,11 @@ async fn stopped_and_trailing_modifications_preserve_original_fields()
             .submit_paper(&order, &IdempotencyKey::new("original-stop")?)
             .await?;
         Mock::given(method("POST"))
-            .and(path("/iserver/account/DU1234567/order/recorded"))
+            .and(path("/iserver/account/DU1234567/order/1234567892"))
             .and(wiremock::matchers::body_json(expected))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_json(json!([{"order_id":"recorded", "order_status":"Submitted"}])),
+                    .set_body_json(json!([{"order_id":"1234567892", "order_status":"Submitted"}])),
             )
             .expect(1)
             .mount(&server)
@@ -853,7 +853,7 @@ async fn stopped_and_trailing_modifications_preserve_original_fields()
             writer
                 .modify_paper(
                     &order.account_id,
-                    &BrokerOrderId::from_static("recorded"),
+                    &BrokerOrderId::from_static("1234567892"),
                     &changes,
                     &IdempotencyKey::new("stop-change")?
                 )
