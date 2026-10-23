@@ -382,3 +382,8 @@ required-features = ["unstable-internal-test-support"]
 name = "schema_drift"
 path = "tests/schema_drift.rs"
 required-features = ["unstable-internal-test-support"]
+
+[[test]]
+name = "integration_broker_paper_qualification"
+path = "tests/integration_broker_paper_qualification.rs"
+required-features = ["unstable-internal-test-support"]
