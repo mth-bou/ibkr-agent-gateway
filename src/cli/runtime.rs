@@ -125,10 +125,13 @@ impl CliRuntime {
                         Some("Configure broker.base_url".to_string()),
                     )
                 })?;
-                Ok(Box::new(ClientPortalPaperWriter::with_config(
-                    ClientPortalClient::new(base_url, self.verify_tls)?,
-                    self.paper_trading_config.clone(),
-                )))
+                Ok(Box::new(
+                    ClientPortalPaperWriter::with_config(
+                        ClientPortalClient::new(base_url, self.verify_tls)?,
+                        self.paper_trading_config.clone(),
+                    )
+                    .with_ticket_store(self.audit_writer.clone()),
+                ))
             }
         }
     }
@@ -158,9 +161,13 @@ impl CliRuntime {
                         Some("Configure broker.base_url".to_string()),
                     ));
                 };
-                Ok(Box::new(ClientPortalLiveWriter::new(
-                    ClientPortalClient::new(base_url, self.verify_tls)?,
-                )))
+                Ok(Box::new(
+                    ClientPortalLiveWriter::new(ClientPortalClient::new(
+                        base_url,
+                        self.verify_tls,
+                    )?)
+                    .with_ticket_store(self.audit_writer.clone()),
+                ))
             }
         }
     }

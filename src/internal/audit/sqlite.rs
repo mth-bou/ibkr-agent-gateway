@@ -34,7 +34,7 @@ use tracing::{error, warn};
 /// [`tail`](Self::tail) verification call (see [`tail_verified`](Self::tail_verified)).
 #[derive(Clone)]
 pub struct SqliteAuditWriter {
-    pool: SqlitePool,
+    pub(super) pool: SqlitePool,
     audit_hmac_key: Arc<AuditHmacKey>,
     last_chain_hash: Arc<Mutex<String>>,
 }
@@ -243,6 +243,10 @@ impl SqliteAuditWriter {
         .execute(&pool)
         .await
         .map_err(|err| map_audit_error(err, "apply live execution reservation migration"))?;
+        query(include_str!("migrations/0008_broker_order_tickets.sql"))
+            .execute(&pool)
+            .await
+            .map_err(|err| map_audit_error(err, "apply broker ticket migration"))?;
         ensure_order_idempotency_columns(&pool).await?;
 
         let last_chain_hash = load_last_chain_hash(&pool).await?;
@@ -1743,7 +1747,7 @@ const fn counts_as_live_submit(status: LiveOrderLifecycleStatus) -> bool {
     )
 }
 
-fn map_audit_error(error: SqlxError, operation: &str) -> GatewayError {
+pub(super) fn map_audit_error(error: SqlxError, operation: &str) -> GatewayError {
     // The sqlx variant carries diagnostic detail (e.g. SQLITE_FULL, BUSY,
     // constraint violations) that is essential for production debugging. We
     // emit it via `tracing` before erasing it from the public error so the

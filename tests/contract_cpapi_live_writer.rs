@@ -215,19 +215,18 @@ async fn modify_posts_bounded_changes() -> Result<(), Box<dyn std::error::Error>
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/iserver/account/DU1234567/order/1234567890"))
-        .and(body_partial_json(json!({
-            "orders": [{
+        .and(wiremock::matchers::body_json(json!({
                 "acctId": "DU1234567",
-                "cOID": "modify-key-1",
+                "cOID": "submit-before-modify",
+                "conid": 265598, "orderType": "LMT", "side": "BUY",
                 "quantity": 5,
                 "price": 125,
                 "tif": "GTC"
-            }]
         })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
             "order_id": "1234567890",
             "order_status": "Submitted"
-        })))
+        }])))
         .expect(1)
         .mount(&server)
         .await;
@@ -236,6 +235,27 @@ async fn modify_posts_bounded_changes() -> Result<(), Box<dyn std::error::Error>
         return Err("USD should be valid".into());
     };
     let writer = ClientPortalLiveWriter::new(client(&server)?);
+    let audit = ibkr_agent_gateway::testing::audit::SqliteAuditWriter::connect(
+        "sqlite::memory:",
+        std::sync::Arc::new(ibkr_agent_gateway::testing::audit::AuditHmacKey::ephemeral()?),
+    )
+    .await?;
+    let writer = writer.with_ticket_store(audit);
+    Mock::given(method("POST"))
+        .and(path("/iserver/account/DU1234567/orders"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"order_id":"1234567890","order_status":"Submitted"}])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    writer
+        .submit_live(
+            &limit_order()?,
+            &IdempotencyKey::new("submit-before-modify")?,
+        )
+        .await?;
     let key = IdempotencyKey::new("modify-key-1")?;
     let receipt = writer
         .modify_live(

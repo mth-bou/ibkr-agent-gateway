@@ -66,6 +66,10 @@ impl ClientPortalClient {
         })
     }
 
+    pub(super) fn ticket_namespace(&self) -> &str {
+        self.base_url.as_str()
+    }
+
     /// Calls the session status endpoint family.
     pub async fn session_status(&self) -> Result<CpapiSessionResponse, GatewayError> {
         self.post_json(&["iserver", "auth", "status"], &serde_json::json!({}))

@@ -130,6 +130,28 @@ paper cancel scope. Paper modify requires `account_id`, `broker_order_id`,
 Generic `ibkr_order_submit`, `ibkr_order_cancel`, `ibkr_order_modify`, and
 `ibkr_order_approve` remain forbidden.
 
+### Client Portal Modification
+
+CLI/MCP Client Portal writers persist complete successfully submitted tickets
+in the workflow SQLite database, bound to the gateway URL and account. A
+modification sends a flat complete ticket, preserves the original `cOID`,
+contract, side, order type and currency, and applies only compatible positive
+bounded changes. The operation idempotency key remains local to the workflow.
+
+Only recorded, confirmed tickets can be modified. Orders submitted outside the
+gateway, historical orders without a ticket and uncertain recovered submits
+refuse modification. Use one gateway workflow database and avoid editing the
+same order externally: the stored ticket does not detect external changes.
+Keep the gateway URL and audit HMAC key stable across restarts.
+
+A durable per-ticket reservation prevents concurrent modifications. Confirmed
+`Submitted`, `PreSubmitted` or `Modified` responses update the stored ticket.
+Pending modifications, warnings requiring confirmation, malformed responses,
+broker refusals and transport failures keep it reserved. Modification warnings
+are not automatically confirmed. Cancellation blocks further modification,
+including when its response is lost. Reconcile these cases at IBKR; no automatic
+unlock or blind retry is performed. Status reads remain available.
+
 ## Idempotency
 
 Paper submit/cancel/modify requests must include idempotency keys. Replaying the same

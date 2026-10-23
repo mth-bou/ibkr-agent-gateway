@@ -6,6 +6,7 @@ pub mod mapper;
 pub mod models;
 pub mod orders_write;
 pub mod preview;
+mod ticket_modify;
 
 pub use client::ClientPortalClient;
 pub use live_writer::ClientPortalLiveWriter;

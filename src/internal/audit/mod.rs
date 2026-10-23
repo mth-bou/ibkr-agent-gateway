@@ -1,6 +1,7 @@
 //! Append-only audit models, redaction, HMAC identifiers, and persistence.
 
 pub mod account_hash;
+pub(crate) mod broker_ticket;
 pub mod event;
 pub mod export;
 pub mod query;

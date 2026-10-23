@@ -7,9 +7,11 @@
 
 use super::client::ClientPortalClient;
 use super::live_writer::{
-    SubmitOutcome, build_modify_body, build_submit_body, interpret_submit_response,
-    is_cancel_accepted_status, is_modify_accepted_status, read_broker_order_id, too_many_replies,
+    SubmitOutcome, build_submit_body, interpret_submit_response, is_cancel_accepted_status,
+    read_broker_order_id, too_many_replies,
 };
+use super::ticket_modify::{block_ticket, modify_ticket, remember_submit};
+use crate::internal::audit::SqliteAuditWriter;
 use crate::internal::config::PaperTradingConfig;
 use crate::internal::domain::{AccountId, BrokerOrderId, ErrorCode, GatewayError, ValidatedOrder};
 use crate::internal::orders::{
@@ -42,17 +44,26 @@ pub struct ClientPortalPaperCancelResponse {
 #[derive(Clone)]
 pub struct ClientPortalPaperWriter {
     client: ClientPortalClient,
+    ticket_store: Option<SqliteAuditWriter>,
     max_reply_rounds: usize,
     paper_config: PaperTradingConfig,
 }
 
 impl ClientPortalPaperWriter {
+    /// Enables complete-ticket persistence for safe modification across restarts.
+    #[must_use]
+    pub fn with_ticket_store(mut self, store: SqliteAuditWriter) -> Self {
+        self.ticket_store = Some(store);
+        self
+    }
+
     /// Creates a fail-closed writer with paper trading disabled.
     /// Use [`Self::with_config`] to authorize deployment-owned paper accounts.
     #[must_use]
     pub fn new(client: ClientPortalClient) -> Self {
         Self {
             client,
+            ticket_store: None,
             max_reply_rounds: DEFAULT_MAX_REPLY_ROUNDS,
             paper_config: PaperTradingConfig::default(),
         }
@@ -64,6 +75,7 @@ impl ClientPortalPaperWriter {
     pub fn with_max_reply_rounds(client: ClientPortalClient, max_reply_rounds: usize) -> Self {
         Self {
             client,
+            ticket_store: None,
             max_reply_rounds,
             paper_config: PaperTradingConfig::default(),
         }
@@ -74,6 +86,7 @@ impl ClientPortalPaperWriter {
     pub fn with_config(client: ClientPortalClient, paper_config: PaperTradingConfig) -> Self {
         Self {
             client,
+            ticket_store: None,
             max_reply_rounds: DEFAULT_MAX_REPLY_ROUNDS,
             paper_config,
         }
@@ -129,6 +142,15 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
                     broker_order_id,
                     broker_status,
                 } => {
+                    remember_submit(
+                        &self.client,
+                        self.ticket_store.as_ref(),
+                        order,
+                        idempotency_key,
+                        &broker_order_id,
+                        broker_status.as_deref(),
+                    )
+                    .await?;
                     return Ok(PaperSubmitReceipt {
                         broker_order_id,
                         broker_status,
@@ -158,11 +180,21 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
             "order",
             broker_order_id.as_str(),
         ];
+        block_ticket(
+            &self.client,
+            self.ticket_store.as_ref(),
+            account_id,
+            broker_order_id,
+        )
+        .await?;
         let response: Value = self.client.delete_json(&path).await?;
         let object = response
             .as_object()
             .ok_or_else(super::live_writer::invalid_response)?;
         let echoed = read_broker_order_id(object).unwrap_or_else(|| broker_order_id.clone());
+        if echoed != *broker_order_id || object.contains_key("error") {
+            return Err(super::live_writer::invalid_response());
+        }
         let broker_status = object
             .get("order_status")
             .and_then(Value::as_str)
@@ -183,32 +215,19 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
         account_id: &AccountId,
         broker_order_id: &BrokerOrderId,
         changes: &OrderModifyFields,
-        idempotency_key: &IdempotencyKey,
+        _idempotency_key: &IdempotencyKey,
     ) -> Result<PaperModifyReceipt, GatewayError> {
         self.validate_account(account_id)?;
-        let body = build_modify_body(account_id, changes, idempotency_key)?;
-        let path = [
-            "iserver",
-            "account",
-            account_id.as_str(),
-            "order",
-            broker_order_id.as_str(),
-        ];
-        let response: Value = self.client.post_json(&path, &body).await?;
-        let object = response
-            .as_object()
-            .ok_or_else(super::live_writer::invalid_response)?;
-        let echoed = read_broker_order_id(object).unwrap_or_else(|| broker_order_id.clone());
-        let broker_status = object
-            .get("order_status")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let accepted = match broker_status.as_deref() {
-            Some(status) => is_modify_accepted_status(status),
-            None => object.contains_key("msg") || read_broker_order_id(object).is_some(),
-        };
+        let (accepted, broker_status) = modify_ticket(
+            &self.client,
+            self.ticket_store.as_ref(),
+            account_id,
+            broker_order_id,
+            changes,
+        )
+        .await?;
         Ok(PaperModifyReceipt {
-            broker_order_id: echoed,
+            broker_order_id: broker_order_id.clone(),
             accepted,
             broker_status,
         })

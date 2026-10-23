@@ -9,6 +9,8 @@
 //! order id.
 
 use super::client::ClientPortalClient;
+use super::ticket_modify::{block_ticket, modify_ticket, remember_submit};
+use crate::internal::audit::SqliteAuditWriter;
 use crate::internal::domain::{
     AccountId, BrokerOrderId, ErrorCode, GatewayError, Money, OrderSide, PreviewOrderType,
     TimeInForce, ValidatedOrder,
@@ -27,15 +29,24 @@ const DEFAULT_MAX_REPLY_ROUNDS: usize = 5;
 #[derive(Clone)]
 pub struct ClientPortalLiveWriter {
     client: ClientPortalClient,
+    ticket_store: Option<SqliteAuditWriter>,
     max_reply_rounds: usize,
 }
 
 impl ClientPortalLiveWriter {
+    /// Enables complete-ticket persistence for safe modification across restarts.
+    #[must_use]
+    pub fn with_ticket_store(mut self, store: SqliteAuditWriter) -> Self {
+        self.ticket_store = Some(store);
+        self
+    }
+
     /// Creates a writer with the default reply-chain depth.
     #[must_use]
     pub const fn new(client: ClientPortalClient) -> Self {
         Self {
             client,
+            ticket_store: None,
             max_reply_rounds: DEFAULT_MAX_REPLY_ROUNDS,
         }
     }
@@ -48,6 +59,7 @@ impl ClientPortalLiveWriter {
     ) -> Self {
         Self {
             client,
+            ticket_store: None,
             max_reply_rounds,
         }
     }
@@ -70,6 +82,15 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
                     broker_order_id,
                     broker_status,
                 } => {
+                    remember_submit(
+                        &self.client,
+                        self.ticket_store.as_ref(),
+                        order,
+                        idempotency_key,
+                        &broker_order_id,
+                        broker_status.as_deref(),
+                    )
+                    .await?;
                     return Ok(LiveSubmitReceipt {
                         broker_order_id,
                         broker_status,
@@ -98,9 +119,19 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
             "order",
             broker_order_id.as_str(),
         ];
+        block_ticket(
+            &self.client,
+            self.ticket_store.as_ref(),
+            account_id,
+            broker_order_id,
+        )
+        .await?;
         let response: Value = self.client.delete_json(&path).await?;
         let object = response.as_object().ok_or_else(invalid_response)?;
         let echoed = read_broker_order_id(object).unwrap_or_else(|| broker_order_id.clone());
+        if echoed != *broker_order_id || object.contains_key("error") {
+            return Err(super::live_writer::invalid_response());
+        }
         let broker_status = object
             .get("order_status")
             .and_then(Value::as_str)
@@ -121,29 +152,18 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
         account_id: &AccountId,
         broker_order_id: &BrokerOrderId,
         changes: &OrderModifyFields,
-        idempotency_key: &IdempotencyKey,
+        _idempotency_key: &IdempotencyKey,
     ) -> Result<LiveModifyReceipt, GatewayError> {
-        let body = build_modify_body(account_id, changes, idempotency_key)?;
-        let path = [
-            "iserver",
-            "account",
-            account_id.as_str(),
-            "order",
-            broker_order_id.as_str(),
-        ];
-        let response: Value = self.client.post_json(&path, &body).await?;
-        let object = response.as_object().ok_or_else(invalid_response)?;
-        let echoed = read_broker_order_id(object).unwrap_or_else(|| broker_order_id.clone());
-        let broker_status = object
-            .get("order_status")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let accepted = match broker_status.as_deref() {
-            Some(status) => is_modify_accepted_status(status),
-            None => object.contains_key("msg") || read_broker_order_id(object).is_some(),
-        };
+        let (accepted, broker_status) = modify_ticket(
+            &self.client,
+            self.ticket_store.as_ref(),
+            account_id,
+            broker_order_id,
+            changes,
+        )
+        .await?;
         Ok(LiveModifyReceipt {
-            broker_order_id: echoed,
+            broker_order_id: broker_order_id.clone(),
             accepted,
             broker_status,
         })
@@ -317,69 +337,6 @@ fn insert_order_prices(
         PreviewOrderType::Market => unreachable!("market orders are refused before price mapping"),
     }
     Ok(())
-}
-
-pub(super) fn build_modify_body(
-    account_id: &AccountId,
-    changes: &OrderModifyFields,
-    idempotency_key: &IdempotencyKey,
-) -> Result<Value, GatewayError> {
-    changes.validate()?;
-    if !changes.has_changes() {
-        return Err(GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Broker modify requires at least one changed field",
-            false,
-            Some("Provide quantity, price, time-in-force, or trailing changes".to_string()),
-        ));
-    }
-
-    let mut order_object = Map::new();
-    order_object.insert(
-        "acctId".to_string(),
-        Value::String(account_id.as_str().to_string()),
-    );
-    order_object.insert(
-        "cOID".to_string(),
-        Value::String(idempotency_key.as_str().to_string()),
-    );
-    if let Some(quantity) = &changes.quantity {
-        order_object.insert("quantity".to_string(), decimal_to_json(quantity.value));
-    }
-    if let Some(limit_price) = &changes.limit_price {
-        order_object.insert("price".to_string(), decimal_to_json(limit_price.amount));
-    }
-    if let Some(stop_price) = &changes.stop_price {
-        order_object.insert("auxPrice".to_string(), decimal_to_json(stop_price.amount));
-    }
-    if let Some(time_in_force) = changes.time_in_force {
-        let tif = match time_in_force {
-            TimeInForce::Day => "DAY",
-            TimeInForce::GoodTillCancelled => "GTC",
-        };
-        order_object.insert("tif".to_string(), Value::String(tif.to_string()));
-    }
-    if let Some(trailing_amount) = &changes.trailing_amount {
-        order_object.insert(
-            "auxPrice".to_string(),
-            decimal_to_json(trailing_amount.amount),
-        );
-    }
-    if let Some(trailing_percent) = changes.trailing_percent {
-        order_object.insert(
-            "trailingPercent".to_string(),
-            decimal_to_json(trailing_percent),
-        );
-    }
-
-    Ok(Value::Object({
-        let mut map = Map::new();
-        map.insert(
-            "orders".to_string(),
-            Value::Array(vec![Value::Object(order_object)]),
-        );
-        map
-    }))
 }
 
 fn required_money<'a>(value: Option<&'a Money>, field: &str) -> Result<&'a Money, GatewayError> {
