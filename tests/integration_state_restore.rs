@@ -101,6 +101,7 @@ async fn restoration_preserves_approval_reservations_tickets_and_closes_live_con
         .await?;
     assert_eq!(row.try_get::<String, _>(0)?, "{\"complete\":true}");
     assert_eq!(restored.verify_chain().await?.events_scanned, 600);
+    assert_restored_broker_writers_refuse_network(&restored).await?;
     query("UPDATE audit_events SET payload_json='{}' WHERE sequence_id=600")
         .execute(&read_pool)
         .await?;
@@ -117,6 +118,69 @@ async fn restoration_preserves_approval_reservations_tickets_and_closes_live_con
     drop(restored);
     drop(writer);
     let _ = std::fs::remove_dir_all(directory);
+    Ok(())
+}
+
+async fn assert_restored_broker_writers_refuse_network(store: &SqliteAuditWriter) -> TestResult {
+    use ibkr_agent_gateway::testing::{
+        config::PaperTradingConfig,
+        cpapi::{ClientPortalClient, ClientPortalLiveWriter, ClientPortalPaperWriter},
+        domain::{BrokerOrderId, TimeInForce},
+        orders::{LiveOrderWriter, OrderModifyFields, PaperOrderWriter},
+    };
+    let server = wiremock::MockServer::start().await;
+    let client = ClientPortalClient::new(url::Url::parse(&format!("{}/", server.uri()))?, false)?;
+    let order = live::validated_order(live::account_id())?;
+    let paper = ClientPortalPaperWriter::with_config(
+        client.clone(),
+        PaperTradingConfig {
+            enabled: true,
+            allowed_accounts: vec![order.account_id.clone()],
+        },
+    )
+    .with_ticket_store(store.clone());
+    let live = ClientPortalLiveWriter::new(client).with_ticket_store(store.clone());
+    let broker_id = BrokerOrderId::from_static("123");
+    let key = IdempotencyKey::new("quarantined")?;
+    let changes = OrderModifyFields {
+        quantity: None,
+        limit_price: None,
+        stop_price: None,
+        time_in_force: Some(TimeInForce::Day),
+        trailing_amount: None,
+        trailing_percent: None,
+    };
+    let errors = [
+        paper.submit_paper(&order, &key).await.err(),
+        paper
+            .cancel_paper(&order.account_id, &broker_id, &key)
+            .await
+            .err(),
+        paper
+            .modify_paper(&order.account_id, &broker_id, &changes, &key)
+            .await
+            .err(),
+        live.submit_live(&order, &key).await.err(),
+        live.cancel_live(&order.account_id, &broker_id, &key)
+            .await
+            .err(),
+        live.modify_live(&order.account_id, &broker_id, &changes, &key)
+            .await
+            .err(),
+    ];
+    assert!(
+        errors.iter().all(|error| error
+            .as_ref()
+            .is_some_and(|error| error.code == ErrorCode::ReadonlyWriteForbidden)),
+        "{errors:?}"
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .ok_or("missing request log")?
+            .is_empty()
+    );
     Ok(())
 }
 
