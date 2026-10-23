@@ -204,6 +204,10 @@ async fn concurrent_cli_processes_share_one_approval_and_a_verifiable_audit_chai
         let (result, elapsed) = outcome?;
         let output = result??;
         successes += usize::from(output.status.success());
+        if !output.status.success() {
+            let refusal: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(refusal["code"], "APPROVAL_CONSUMED", "{refusal}");
+        }
         latencies.push(elapsed);
     }
     assert_eq!(successes, 1);
