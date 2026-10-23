@@ -531,3 +531,67 @@ async fn broker_login_expiry_and_selected_account_mismatch_refuse_reads() -> Tes
     assert!(requests.iter().all(|request| request.method == "GET"));
     Ok(())
 }
+
+#[tokio::test]
+async fn terminated_submit_process_is_recovered_without_sending_another_order() -> TestResult {
+    let harness = Harness::new().await?;
+    let received = Arc::new(tokio::sync::Notify::new());
+    let signal = received.clone();
+    Mock::given(method("POST"))
+        .and(path("/iserver/account/DU1234567/orders"))
+        .respond_with(move |_: &wiremock::Request| {
+            signal.notify_one();
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(3))
+                .set_body_json(json!([{"order_id":"123456","order_status":"Submitted"}]))
+        })
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+    Mock::given(method("GET")).and(path("/iserver/account/orders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"snapshot":true,"orders":[{"acct":ACCOUNT,"orderId":123456,"order_ref":"terminated-submit","status":"Submitted"}]}))).expect(1).mount(&harness.server).await;
+    let approval = harness.approval().await?;
+    let mut child = harness
+        .command()
+        .args([
+            "--json",
+            "orders",
+            "submit",
+            "--account",
+            ACCOUNT,
+            "--approval-id",
+            &approval,
+            "--idempotency-key",
+            "terminated-submit",
+            "--enable-paper",
+            "--paper-broker",
+            "client-portal",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    timeout(Duration::from_secs(5), received.notified()).await?;
+    let audit = harness.audit().await?;
+    assert_eq!(audit.pending_order_idempotency_records().await?.len(), 1);
+    child.kill().await?;
+    assert_eq!(audit.pending_order_idempotency_records().await?.len(), 1);
+    let replay = harness.submit(&approval, "terminated-submit").await?;
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&replay.stdout)?["broker_order_id"],
+        "123456"
+    );
+    assert!(audit.pending_order_idempotency_records().await?.is_empty());
+    assert!(
+        !harness
+            .submit(&approval, "new-key-after-recovered-submit")
+            .await?
+            .status
+            .success()
+    );
+    Ok(())
+}
