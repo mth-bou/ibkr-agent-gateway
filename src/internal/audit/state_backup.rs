@@ -189,7 +189,9 @@ pub async fn restore_state(
     let audit_events = inspect_snapshot(&snapshot, key, true).await?;
     let destination = destination.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        File::open(&snapshot)
+        OpenOptions::new()
+            .write(true)
+            .open(&snapshot)
             .and_then(|file| file.sync_all())
             .map_err(|_| backup_error())?;
         publish(&snapshot, &destination)?;

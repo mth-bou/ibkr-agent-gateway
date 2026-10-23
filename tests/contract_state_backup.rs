@@ -223,3 +223,49 @@ async fn offline_cli_backups_restore_without_broker_configuration() -> TestResul
     assert!(String::from_utf8_lossy(&configured.stderr).contains("does not accept --config"));
     Ok(())
 }
+
+#[tokio::test]
+async fn maintenance_refuses_invalid_key_references_and_authenticated_non_database_payloads()
+-> TestResult {
+    use hmac::Mac;
+    let temp = Temp::new()?;
+    for (name, value) in [
+        ("BAD=NAME", None),
+        ("", None),
+        ("IBKR_STATE_TEST_SHORT", Some("short")),
+    ] {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ibkr-agent"));
+        command
+            .args(["--json", "state", "backup", "--database"])
+            .arg(temp.file("absent.sqlite"))
+            .arg("--output")
+            .arg(temp.file("refused.ibkr"))
+            .arg("--hmac-secret-env")
+            .arg(name)
+            .kill_on_drop(true);
+        if let Some(value) = value {
+            command.env(name, value);
+        }
+        let result = command.output().await?;
+        assert!(!result.status.success());
+        assert!(!temp.file("refused.ibkr").exists());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("CONFIG_INVALID"));
+    }
+    let key = Arc::new(AuditHmacKey::new(vec![42; 32])?);
+    let mut payload = b"IBKR_STATE_V1\nnot a SQLite database".to_vec();
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&[42; 32])?;
+    mac.update(&payload);
+    payload.extend_from_slice(&mac.finalize().into_bytes());
+    std::fs::write(temp.file("authenticated-invalid.ibkr"), payload)?;
+    assert!(
+        restore_state(
+            &temp.file("authenticated-invalid.ibkr"),
+            &temp.file("invalid.sqlite"),
+            key
+        )
+        .await
+        .is_err()
+    );
+    assert!(!temp.file("invalid.sqlite").exists());
+    Ok(())
+}
