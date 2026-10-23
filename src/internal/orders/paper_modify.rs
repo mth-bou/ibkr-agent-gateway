@@ -60,6 +60,7 @@ pub async fn modify_paper_order(
             Some("Use an allowlisted paper account".to_string()),
         ));
     }
+    request.changes.validate()?;
     if !request.changes.has_changes() {
         return Err(GatewayError::new(
             ErrorCode::OrderValidationFailed,

@@ -192,3 +192,80 @@ async fn paper_services_reject_foreign_receipts_and_keep_replays_blocked()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn paper_modify_validates_changes_before_calling_custom_writers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{
+        config::PaperTradingConfig,
+        domain::{AccountId, BrokerOrderId, CurrencyCode, Money, Quantity},
+        orders::{
+            IdempotencyKey, IdempotencyStore, OrderModifyFields, PaperModifyRequest,
+            modify_paper_order,
+        },
+    };
+    use rust_decimal::Decimal;
+    let currency = CurrencyCode::new("USD").ok_or("currency")?;
+    let base = OrderModifyFields {
+        quantity: Some(Quantity::new(Decimal::ONE)),
+        limit_price: None,
+        stop_price: None,
+        time_in_force: None,
+        trailing_amount: None,
+        trailing_percent: None,
+    };
+    let mut zero_quantity = base.clone();
+    zero_quantity.quantity = Some(Quantity::new(Decimal::ZERO));
+    let mut negative_price = base.clone();
+    negative_price.limit_price = Some(Money {
+        amount: -Decimal::ONE,
+        currency: currency.clone(),
+    });
+    let mut zero_stop = base.clone();
+    zero_stop.stop_price = Some(Money {
+        amount: Decimal::ZERO,
+        currency: currency.clone(),
+    });
+    let mut bad_percent = base.clone();
+    bad_percent.trailing_percent = Some(Decimal::ONE_HUNDRED);
+    let mut mixed_currency = base.clone();
+    mixed_currency.limit_price = Some(Money {
+        amount: Decimal::ONE,
+        currency: currency.clone(),
+    });
+    mixed_currency.stop_price = Some(Money {
+        amount: Decimal::ONE,
+        currency: CurrencyCode::new("EUR").ok_or("currency")?,
+    });
+    let mut ambiguous = base;
+    ambiguous.stop_price = Some(Money {
+        amount: Decimal::ONE,
+        currency,
+    });
+    ambiguous.trailing_percent = Some(Decimal::ONE);
+    for changes in [
+        zero_quantity,
+        negative_price,
+        zero_stop,
+        bad_percent,
+        mixed_currency,
+        ambiguous,
+    ] {
+        let request = PaperModifyRequest {
+            account_id: AccountId::from_static("DU1234567"),
+            broker_order_id: BrokerOrderId::from_static("expected"),
+            changes,
+            idempotency_key: IdempotencyKey::new("invalid-custom-change")?,
+            paper_config: PaperTradingConfig {
+                enabled: true,
+                allowed_accounts: vec![AccountId::from_static("DU1234567")],
+            },
+        };
+        let error = modify_paper_order(request, &ForeignWriter, &mut IdempotencyStore::default())
+            .await
+            .err()
+            .ok_or("invalid changes accepted")?;
+        assert_eq!(error.code, ErrorCode::OrderValidationFailed);
+    }
+    Ok(())
+}
