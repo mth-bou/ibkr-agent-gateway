@@ -69,3 +69,126 @@ async fn mcp_paper_modify_refuses_empty_change_set() -> Result<(), Box<dyn std::
     assert_eq!(error.code, ErrorCode::OrderValidationFailed);
     Ok(())
 }
+
+struct ForeignWriter;
+
+#[async_trait::async_trait]
+impl ibkr_agent_gateway::testing::orders::PaperOrderWriter for ForeignWriter {
+    async fn submit_paper(
+        &self,
+        _: &ibkr_agent_gateway::testing::domain::ValidatedOrder,
+        _: &ibkr_agent_gateway::testing::orders::IdempotencyKey,
+    ) -> Result<
+        ibkr_agent_gateway::testing::orders::PaperSubmitReceipt,
+        ibkr_agent_gateway::testing::domain::GatewayError,
+    > {
+        unreachable!("submit is outside this regression")
+    }
+    async fn cancel_paper(
+        &self,
+        _: &ibkr_agent_gateway::testing::domain::AccountId,
+        _: &ibkr_agent_gateway::testing::domain::BrokerOrderId,
+        _: &ibkr_agent_gateway::testing::orders::IdempotencyKey,
+    ) -> Result<
+        ibkr_agent_gateway::testing::orders::PaperCancelReceipt,
+        ibkr_agent_gateway::testing::domain::GatewayError,
+    > {
+        Ok(ibkr_agent_gateway::testing::orders::PaperCancelReceipt {
+            broker_order_id: ibkr_agent_gateway::testing::domain::BrokerOrderId::from_static(
+                "foreign",
+            ),
+            accepted: true,
+            broker_status: Some("Cancelled".into()),
+        })
+    }
+    async fn modify_paper(
+        &self,
+        _: &ibkr_agent_gateway::testing::domain::AccountId,
+        _: &ibkr_agent_gateway::testing::domain::BrokerOrderId,
+        _: &ibkr_agent_gateway::testing::orders::OrderModifyFields,
+        _: &ibkr_agent_gateway::testing::orders::IdempotencyKey,
+    ) -> Result<
+        ibkr_agent_gateway::testing::orders::PaperModifyReceipt,
+        ibkr_agent_gateway::testing::domain::GatewayError,
+    > {
+        Ok(ibkr_agent_gateway::testing::orders::PaperModifyReceipt {
+            broker_order_id: ibkr_agent_gateway::testing::domain::BrokerOrderId::from_static(
+                "foreign",
+            ),
+            accepted: true,
+            broker_status: Some("Submitted".into()),
+        })
+    }
+}
+
+#[tokio::test]
+async fn paper_services_reject_foreign_receipts_and_keep_replays_blocked()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{
+        config::PaperTradingConfig,
+        domain::{AccountId, BrokerOrderId, Quantity},
+        orders::{
+            IdempotencyKey, IdempotencyStore, OrderModifyFields, PaperCancelRequest,
+            PaperModifyRequest, cancel_paper_order, modify_paper_order,
+        },
+    };
+    let account_id = AccountId::from_static("DU1234567");
+    let config = PaperTradingConfig {
+        enabled: true,
+        allowed_accounts: vec![account_id.clone()],
+    };
+    let mut store = IdempotencyStore::default();
+    let cancel = PaperCancelRequest {
+        account_id: account_id.clone(),
+        broker_order_id: BrokerOrderId::from_static("expected"),
+        idempotency_key: IdempotencyKey::new("foreign-cancel")?,
+        paper_config: config.clone(),
+    };
+    assert_eq!(
+        cancel_paper_order(cancel.clone(), &ForeignWriter, &mut store)
+            .await
+            .err()
+            .ok_or("foreign cancel accepted")?
+            .code,
+        ErrorCode::BrokerResponseInvalid
+    );
+    assert_eq!(
+        cancel_paper_order(cancel, &ForeignWriter, &mut store)
+            .await
+            .err()
+            .ok_or("uncertain cancel replayed")?
+            .code,
+        ErrorCode::PaperIdempotencyConflict
+    );
+    let modify = PaperModifyRequest {
+        account_id,
+        broker_order_id: BrokerOrderId::from_static("expected"),
+        changes: OrderModifyFields {
+            quantity: Some(Quantity::new(rust_decimal::Decimal::ONE)),
+            limit_price: None,
+            stop_price: None,
+            time_in_force: None,
+            trailing_amount: None,
+            trailing_percent: None,
+        },
+        idempotency_key: IdempotencyKey::new("foreign-modify")?,
+        paper_config: config,
+    };
+    assert_eq!(
+        modify_paper_order(modify.clone(), &ForeignWriter, &mut store)
+            .await
+            .err()
+            .ok_or("foreign modify accepted")?
+            .code,
+        ErrorCode::BrokerResponseInvalid
+    );
+    assert_eq!(
+        modify_paper_order(modify, &ForeignWriter, &mut store)
+            .await
+            .err()
+            .ok_or("uncertain modify replayed")?
+            .code,
+        ErrorCode::PaperIdempotencyConflict
+    );
+    Ok(())
+}

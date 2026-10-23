@@ -92,6 +92,15 @@ pub async fn modify_paper_order(
         )
         .await?;
 
+    if receipt.broker_order_id != request.broker_order_id {
+        return Err(GatewayError::new(
+            ErrorCode::BrokerResponseInvalid,
+            "Broker paper modify receipt identifies a different order",
+            false,
+            Some("Reconcile the requested order before retrying".to_string()),
+        ));
+    }
+
     let status = PaperOrderLifecycleStatus::from_modify_receipt_status(
         receipt.broker_status.as_deref(),
         receipt.accepted,
