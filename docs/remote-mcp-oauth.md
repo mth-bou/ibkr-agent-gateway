@@ -18,8 +18,10 @@ Minimum configuration fields:
 - `remote_mcp.allowed_scopes`: gateway scopes that may be granted remotely
 - `remote_mcp.token_id_hmac_secret_env`: environment variable containing the
   deployment secret used to hash token ids for audit correlation (at least 32 random bytes)
-- `remote_mcp.rate_limit_max_requests`: per-client authorization attempts per
-  window
+- `remote_mcp.rate_limit_max_requests`: requests per TCP peer and per verified
+  principal per window. Forwarding and session headers do not select quotas.
+  Clients behind the same proxy share its peer budget. The in-memory table
+  accepts up to 4096 keys per process and refuses new keys at capacity.
 - `remote_mcp.rate_limit_window_seconds`: rate-limit window duration
 - `remote_mcp.max_connections`: concurrent HTTP connections accepted by the
   transport before returning `503`

@@ -270,10 +270,20 @@ struct HttpServeRuntime<'a> {
     rate_limiter: crate::internal::mcp::http_server::HttpMcpRateLimiter,
 }
 
+#[cfg(test)]
 async fn handle_http_request(
     runtime: &HttpServeRuntime<'_>,
     jwks_cache: &tokio::sync::Mutex<crate::internal::oauth::JwksCache>,
     request: ParsedHttpRequest,
+) -> HttpResponse {
+    handle_peer_request(runtime, jwks_cache, request, None).await
+}
+
+async fn handle_peer_request(
+    runtime: &HttpServeRuntime<'_>,
+    jwks_cache: &tokio::sync::Mutex<crate::internal::oauth::JwksCache>,
+    request: ParsedHttpRequest,
+    peer: Option<std::net::IpAddr>,
 ) -> HttpResponse {
     if !http_origin_allowed(runtime.config, &request.headers) {
         return http_json_response(
@@ -322,7 +332,7 @@ async fn handle_http_request(
             json!({"error":"unsupported_protocol_version", "supported":SUPPORTED_PROTOCOL_VERSIONS}),
         );
     }
-    if !runtime.rate_limiter.allows(&request.headers) {
+    if !runtime.rate_limiter.allows_peer(peer) {
         return http_json_response(
             429,
             json!({
@@ -402,6 +412,15 @@ async fn handle_http_request(
         Ok(context) => context,
         Err(response) => return response,
     };
+    if !runtime
+        .rate_limiter
+        .allows_user(auth_context.user_id.as_str())
+    {
+        return http_json_response(
+            429,
+            json!({"error":"rate_limited","message":"Too many authenticated requests"}),
+        );
+    }
     let tool_runtime = StdioToolRuntime {
         backend: runtime.backend,
         audit_writer: runtime.audit_writer,
@@ -433,7 +452,15 @@ async fn handle_http_connection(
     timeouts: HttpConnectionTimeouts,
 ) -> Result<(), GatewayError> {
     let response = match tokio::time::timeout(timeouts.read, read_http_request(&mut stream)).await {
-        Ok(Ok(request)) => handle_http_request(runtime, jwks_cache, request).await,
+        Ok(Ok(request)) => {
+            handle_peer_request(
+                runtime,
+                jwks_cache,
+                request,
+                stream.peer_addr().ok().map(|addr| addr.ip()),
+            )
+            .await
+        }
         Err(_) => http_json_response(
             408,
             json!({"error":"request_timeout", "message":"HTTP request deadline expired"}),

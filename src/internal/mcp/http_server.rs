@@ -55,10 +55,27 @@ impl HttpMcpRateLimiter {
         }
     }
 
-    /// Returns whether the request headers are still within the remote MCP rate limit.
+    /// Header-only adapters share a conservative quota without trusted peer data.
     #[must_use]
-    pub fn allows(&self, headers: &BTreeMap<String, String>) -> bool {
-        rate_limit_allows(&self.rate_limiter, headers)
+    pub fn allows(&self, _headers: &BTreeMap<String, String>) -> bool {
+        self.allows_peer(None)
+    }
+
+    pub(crate) fn allows_peer(&self, peer: Option<std::net::IpAddr>) -> bool {
+        let key = peer.map_or_else(
+            || "anonymous".to_string(),
+            |ip| format!("peer:{}", ip.to_canonical()),
+        );
+        rate_limit_allows(&self.rate_limiter, key)
+    }
+    pub(crate) fn allows_user(&self, user: &str) -> bool {
+        rate_limit_allows(
+            &self.rate_limiter,
+            format!(
+                "user:{}",
+                crate::internal::audit::sha256_hex(user.as_bytes())
+            ),
+        )
     }
 }
 
@@ -93,24 +110,32 @@ struct RateLimitBucket {
 struct RateLimiter {
     buckets: BTreeMap<String, RateLimitBucket>,
     config: RateLimitConfig,
+    next_prune: i64,
 }
 
 impl RateLimiter {
     fn from_config(config: &RemoteMcpConfig) -> Self {
         Self {
             buckets: BTreeMap::new(),
+            next_prune: 0,
             config: RateLimitConfig::from_config(config),
         }
     }
 
     fn allow(&mut self, key: String, now_unix: i64) -> bool {
-        self.prune(now_unix);
+        if now_unix >= self.next_prune {
+            self.prune(now_unix);
+            self.next_prune = now_unix.saturating_add((self.config.window_seconds / 8).max(1));
+        }
+        if self.buckets.len() >= 4096 && !self.buckets.contains_key(&key) {
+            return false;
+        }
         let bucket = self.buckets.entry(key).or_insert(RateLimitBucket {
             window_started_at: now_unix,
             request_count: 0,
         });
 
-        if now_unix - bucket.window_started_at >= self.config.window_seconds {
+        if now_unix.saturating_sub(bucket.window_started_at) >= self.config.window_seconds {
             bucket.window_started_at = now_unix;
             bucket.request_count = 0;
         }
@@ -122,8 +147,9 @@ impl RateLimiter {
     }
 
     fn prune(&mut self, now_unix: i64) {
-        self.buckets
-            .retain(|_, bucket| now_unix - bucket.window_started_at < self.config.window_seconds);
+        self.buckets.retain(|_, bucket| {
+            now_unix.saturating_sub(bucket.window_started_at) < self.config.window_seconds
+        });
     }
 }
 
@@ -287,7 +313,7 @@ pub fn handle_http_mcp_request_with_runtime(
     if !has_structurally_valid_bearer_jwt(&request.headers) {
         return bearer_token_invalid_response(config);
     }
-    if !runtime_rate_limit_allows(runtime, &request.headers) {
+    if !rate_limit_allows(&runtime.rate_limiter, "anonymous".to_string()) {
         return HttpMcpResponse::json(
             429,
             json!({
@@ -342,15 +368,7 @@ fn bearer_token_invalid_response(config: &RemoteMcpConfig) -> HttpMcpResponse {
     with_resource_metadata_challenge(config, response)
 }
 
-fn runtime_rate_limit_allows(runtime: &HttpMcpRuntime, headers: &BTreeMap<String, String>) -> bool {
-    rate_limit_allows(&runtime.rate_limiter, headers)
-}
-
-fn rate_limit_allows(
-    rate_limiter: &Arc<Mutex<RateLimiter>>,
-    headers: &BTreeMap<String, String>,
-) -> bool {
-    let key = rate_limit_key(headers);
+fn rate_limit_allows(rate_limiter: &Arc<Mutex<RateLimiter>>, key: String) -> bool {
     let now_unix = OffsetDateTime::now_utc().unix_timestamp();
     let mut limiter = rate_limiter
         .lock()
@@ -358,19 +376,31 @@ fn rate_limit_allows(
     limiter.allow(key, now_unix)
 }
 
-fn rate_limit_key(headers: &BTreeMap<String, String>) -> String {
-    header_value(headers, "x-forwarded-for")
-        .and_then(|value| value.split(',').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .or_else(|| header_value(headers, "mcp-session-id"))
-        .unwrap_or("anonymous")
-        .to_string()
-}
-
-fn header_value<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(header_name, _)| header_name.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.as_str())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_quotas_ignore_forwarding_headers_and_expire() {
+        let config = RemoteMcpConfig {
+            rate_limit_max_requests: 1,
+            rate_limit_window_seconds: 60,
+            ..Default::default()
+        };
+        let limiter = HttpMcpRateLimiter::from_config(&config);
+        assert!(limiter.allows(&BTreeMap::new()));
+        assert!(!limiter.allows(&BTreeMap::from([
+            ("x-forwarded-for".into(), "other".into()),
+            ("mcp-session-id".into(), "new".into())
+        ])));
+        assert!(limiter.allows_peer(Some(std::net::Ipv4Addr::LOCALHOST.into())));
+        assert!(limiter.allows_user("operator"));
+        assert!(!limiter.allows_user("operator"));
+        let mut state = RateLimiter::from_config(&config);
+        for id in 0..4096 {
+            assert!(state.allow(id.to_string(), 100));
+        }
+        assert!(!state.allow("overflow".into(), 101));
+        assert!(state.allow("new".into(), 161));
+        assert_eq!(state.buckets.len(), 1);
+    }
 }
