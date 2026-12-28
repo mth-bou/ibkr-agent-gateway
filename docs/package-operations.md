@@ -58,8 +58,9 @@ ibkr-agent state restore \
   --json
 ```
 
-The destination must be new. Authentication precedes SQLite payload opening;
-SQLite integrity and the audit chain are checked before publication. A damaged
+The destination must be new and free of SQLite `-wal`, `-shm` and `-journal`
+siblings. Use an exclusive directory during restoration. Authentication
+precedes SQLite payload opening. SQLite integrity and the audit chain are checked before publication. A damaged
 backup, wrong key or failed verification produces no published database.
 
 Restoration preserves workflow evidence, closes the live kill switch and
@@ -86,11 +87,21 @@ CLI/MCP workflows and Client Portal writers bound to that state enforce the
 guard. Lower-level services using custom persistence remain the host's
 responsibility.
 
+## Storage upgrades
+
+Back up the database before upgrading. The schema update takes a SQLite writer
+lock. Avoid mixed-version writers. The first recovery pass removes tracking
+entries backed exclusively by typed paper receipts and imports identifiable
+legacy live receipts in batches. Review ambiguous historical entries manually.
+The first limits query indexes completed receipts in batches of 256. Allow
+extra time and disk space on long histories. See [session limits](live-runbook.md#session-budgets).
+
 ## Resources and Distribution
 
 Backup payload transfer uses fixed 64 KiB buffers on blocking worker threads.
 Audit verification reads a consistent transaction snapshot in indexed batches
-of 256 events. Work remains proportional to retained data; backups need
+of 256 events. A verified tail keeps only the requested events. Verification
+time remains proportional to retained data. Backups need
 maintenance time and disk space. Prefer the independent file-maintenance API
 when the application's writer connection must remain available.
 

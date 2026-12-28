@@ -128,6 +128,10 @@ Live tools are discoverable when live scopes are enabled:
 | `ibkr_live_order_modify` | `ibkr:orders:live:modify` |
 | `ibkr_live_bracket_order_submit` | `ibkr:orders:live:submit` |
 
+MCP approval creation authorizes paper only. Obtain live decisions through
+the [local approval command](live-runbook.md#approval-scope). A modification
+decision names one broker order and covers the complete resulting ticket.
+
 Live submit arguments are `account_id`, `approval_id`, `preview_id`, and
 `idempotency_key`. Live modify arguments are `account_id`, `broker_order_id`,
 `approval_id`, `preview_id`, `idempotency_key`, and at least one bounded

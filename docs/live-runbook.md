@@ -35,7 +35,7 @@ allowlisted account and exactly one explicit option. Use `--live-submit` for a n
 order or `--live-bracket` for a leg of a persisted group, both with
 `ibkr:orders:live:submit`. Use `--live-modify <broker-order-id>` with
 `ibkr:orders:live:modify` for an exact replacement preview. The CLI records
-the local operator identity. MCP-created and legacy approvals are paper only.
+the shared `local-user` identity. Restrict CLI and database access accordingly. MCP-created and legacy approvals are paper only.
 No broker warning is confirmed automatically. Reconcile uncertain outcomes
 before any new submission.
 
@@ -53,9 +53,11 @@ Status requires `ibkr:health:read`, opening requires
 `ibkr:orders:live:submit`, and closing requires `ibkr:orders:live:cancel`.
 Opening also requires live configuration to be enabled. Each live CLI/MCP call
 reads the shared SQLite state, so a close is observed by subsequent calls
-without restarting the server. A new database defaults closed. MCP startup preserves the gate. The deprecated
-`--open-live-kill-switch` flag is refused outside describe-only mode. Preserve the database across restarts and do not use another
-temporary development database for incident control.
+without restarting the server. A new database defaults closed. MCP startup
+preserves the gate. The deprecated `--open-live-kill-switch` flag is refused
+outside describe-only mode. Control commands skip order recovery and broker
+polling. Preserve the database across restarts. A close cannot recall a write
+already in flight.
 
 The former order-command `--open-kill-switch` flag is deprecated and refused
 with `CONFIG_INVALID`. Open the durable gate through `kill-switch open`

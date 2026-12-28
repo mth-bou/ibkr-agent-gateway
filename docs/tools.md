@@ -118,10 +118,13 @@ inputs is refused.
 
 MCP also exposes `ibkr_approvals_create` under
 `ibkr:approvals:create`. It creates a gateway approval record only for an
-existing, unexpired order preview stored by the server and does not represent a
-broker-side write.
+existing, unexpired order preview stored by the server. Its scope is paper only.
 
 ## Live-Gated Candidates
+
+Use an [operation-specific decision](live-runbook.md#approval-scope) from
+`approvals create --live-submit` on the same account and preview. The following
+examples select the offline candidate writer.
 
 ```bash
 ibkr-agent --config <live-config.yaml> orders live-submit \

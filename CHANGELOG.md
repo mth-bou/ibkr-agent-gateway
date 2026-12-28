@@ -42,8 +42,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bounded indexed batches instead of loading it completely.
 - Preserve complete CPAPI modification tickets and their original client IDs
   across restarts; refuse unknown, incompatible or uncertain modifications.
-- Reject foreign paper receipts and invalid financial changes, enforce exact
-  reply confirmation limits and strictly validate cancellation acknowledgements.
+- Reject foreign order receipts, invalid financial changes and contradictory
+  acknowledgements. Disable automated broker warning confirmations. Preserve
+  pending paper cancellations until a terminal status is known.
+- Require explicit live approval purposes. Legacy and MCP-created approvals
+  remain paper only. `LiveOrderWriter::modify_live` now takes the approved
+  order. The merged ticket must match it before transmission.
+- Reserve kill switch changes for operator commands. Skip broker recovery on
+  emergency controls and keep restored state quarantined from polling.
+- Preserve terminal reconciliation decisions across restarts. Index live
+  usage separately from cancellation receipts. Add an opt-in UTC daily
+  boundary to `LiveSessionLimit` with `reset_daily_utc`.
+- Share account snapshots within polling passes and bound contract lookup
+  concurrency and total time. Require HTTPS outside loopback and refuse
+  Client Portal redirects. Correct the example API prefix.
+- Limit HTTP authorization by peer and authenticated principal. Redact token
+  correlation keys and require at least 32 bytes.
+- Update the locked dependency graph, including SQLx 0.9 and bundled SQLite.
+  Gate publishing on test, package, documentation and security workflows.
 - Refuse bulk/nonpositive/ambiguous CPAPI targets in single-order writes.
 - Accept case-insensitive Bearer schemes and multiple SP separators without
   changing token signature or claim checks.
