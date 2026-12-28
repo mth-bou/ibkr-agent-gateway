@@ -902,7 +902,12 @@ impl SqliteAuditWriter {
                 OrderIdempotencyWorkflow::Paper => "paper",
                 OrderIdempotencyWorkflow::Live => "live",
             };
-            query("UPDATE order_idempotency_records SET workflow_kind = ?1 WHERE idempotency_key = ?2").bind(kind).bind(idempotency_key.as_str()).execute(&mut *tx).await.map_err(|err|map_audit_error(err,"classify order workflow"))?;
+            let operation = match context.operation {
+                OrderIdempotencyOperation::Submit => "submit",
+                OrderIdempotencyOperation::Modify => "modify",
+                OrderIdempotencyOperation::Cancel => "cancel",
+            };
+            query("UPDATE order_idempotency_records SET workflow_kind = ?1, operation = ?3 WHERE idempotency_key = ?2").bind(kind).bind(idempotency_key.as_str()).bind(operation).execute(&mut *tx).await.map_err(|err|map_audit_error(err,"classify order workflow"))?;
         }
         tx.commit()
             .await
@@ -1470,7 +1475,7 @@ impl SqliteAuditWriter {
         session_currency: Option<&CurrencyCode>,
     ) -> Result<LiveRateCounts, GatewayError> {
         let rows = query(
-            "SELECT created_at, payload_json, workflow_kind FROM order_idempotency_records WHERE status = ?1 ORDER BY created_at ASC",
+            "SELECT created_at, payload_json, workflow_kind,operation FROM order_idempotency_records WHERE status = ?1 ORDER BY created_at ASC",
         )
         .bind("submitted")
         .fetch_all(&self.pool)
@@ -1490,6 +1495,12 @@ impl SqliteAuditWriter {
             let kind: Option<String> = row
                 .try_get("workflow_kind")
                 .map_err(|err| map_audit_error(err, "decode workflow kind"))?;
+            let operation: Option<String> = row
+                .try_get("operation")
+                .map_err(|e| map_audit_error(e, "read operation"))?;
+            if operation.as_deref() == Some("cancel") {
+                continue;
+            }
             let payload: serde_json::Value = serde_json::from_str(&payload_json).map_err(|_| {
                 GatewayError::new(
                     ErrorCode::AuditWriteFailed,
@@ -1530,7 +1541,10 @@ impl SqliteAuditWriter {
             else {
                 continue;
             };
-            if lifecycle.account_id != *account_id || !counts_as_live_submit(lifecycle.status) {
+            if (operation.is_none() && lifecycle.status == LiveOrderLifecycleStatus::PendingCancel)
+                || lifecycle.account_id != *account_id
+                || !counts_as_live_submit(lifecycle.status)
+            {
                 continue;
             }
             counts.submitted_in_session = counts.submitted_in_session.saturating_add(1);
@@ -1632,6 +1646,10 @@ async fn ensure_order_idempotency_columns(pool: &SqlitePool) -> Result<(), Gatew
         (
             "tracking_indexed",
             "ALTER TABLE order_idempotency_records ADD COLUMN tracking_indexed INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "operation",
+            "ALTER TABLE order_idempotency_records ADD COLUMN operation TEXT",
         ),
         (
             "workflow_kind",

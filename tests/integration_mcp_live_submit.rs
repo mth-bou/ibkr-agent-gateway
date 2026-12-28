@@ -184,6 +184,13 @@ async fn mcp_live_cancel_keeps_pending_cancel_in_backlog() -> Result<(), Box<dyn
     let payload = handle_live_cancel(&context, &scopes, &args).await?;
 
     assert_eq!(payload["status"], "pending_cancel");
+    let usd = ibkr_agent_gateway::testing::domain::CurrencyCode::new("USD").ok_or("USD")?;
+    let counts = writer
+        .live_rate_counts_with_session_currency(&account, Some(300), Some(&usd))
+        .await?;
+    assert_eq!(counts.submitted_in_session, 0);
+    assert_eq!(counts.submitted_in_window, 0);
+    assert!(counts.session_notional.is_none());
     let pending_live_orders = writer.pending_live_orders().await?;
     assert_eq!(pending_live_orders.len(), 1);
     assert_eq!(

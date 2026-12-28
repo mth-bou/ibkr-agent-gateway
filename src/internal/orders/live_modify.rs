@@ -205,7 +205,10 @@ async fn modify_live_order_inner(
             Some("Inspect broker order status before retrying modify".to_string()),
         ));
     }
-    let notional = if status.is_terminal() {
+    let notional = if matches!(
+        status,
+        LiveOrderLifecycleStatus::Cancelled | LiveOrderLifecycleStatus::Refused
+    ) {
         None
     } else {
         live_order_notional(&request.approved_order)
