@@ -90,6 +90,33 @@ fn check_links(document: &str) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn ci_collects_all_test_binary_failures() -> Result<(), Box<dyn std::error::Error>> {
+    let workflow = Path::new(".github/workflows/ci.yml");
+    if !workflow.exists() {
+        return Ok(());
+    }
+    let contents = std::fs::read_to_string(workflow)?;
+    let commands = contents.lines().filter_map(|line| {
+        let line = line.trim();
+        line.strip_prefix("run: ")
+            .unwrap_or(line)
+            .strip_prefix("cargo test ")
+    });
+    let mut suites = 0;
+    for command in commands {
+        suites += 1;
+        assert!(
+            command
+                .split_whitespace()
+                .any(|arg| arg == "--no-fail-fast"),
+            "CI would stop at the first failing test binary: {command}"
+        );
+    }
+    assert!(suites >= 3, "expected internal, default and packaged tests");
+    Ok(())
+}
+
+#[test]
 fn coverage_exports_work_without_a_warm_cache() -> Result<(), Box<dyn std::error::Error>> {
     if !Path::new(".github/workflows").exists() {
         return Ok(());
