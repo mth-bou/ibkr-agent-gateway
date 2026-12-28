@@ -104,3 +104,29 @@ fn coverage_exports_work_without_a_warm_cache() -> Result<(), Box<dyn std::error
     }
     Ok(())
 }
+
+#[test]
+fn publication_depends_on_reusable_validation_workflows() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = Path::new(".github/workflows");
+    if !dir.exists() {
+        return Ok(());
+    }
+    let release = std::fs::read_to_string(dir.join("release.yml"))?;
+    let (checks, publish) = release
+        .split_once("  publish-crates-io:")
+        .ok_or("missing publish job")?;
+    for name in ["ci", "security", "docs"] {
+        assert!(checks.contains(&format!("uses: ./.github/workflows/{name}.yml")));
+        assert!(
+            std::fs::read_to_string(dir.join(format!("{name}.yml")))?.contains("  workflow_call:")
+        );
+    }
+    assert!(
+        publish
+            .trim_start()
+            .starts_with("needs: [checks, security, documentation]")
+    );
+    assert!(publish.contains("cargo publish --locked --dry-run"));
+    Ok(())
+}

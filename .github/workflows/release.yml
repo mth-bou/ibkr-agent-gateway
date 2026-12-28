@@ -9,7 +9,14 @@ permissions:
   contents: read
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+  security:
+    uses: ./.github/workflows/security.yml
+  documentation:
+    uses: ./.github/workflows/docs.yml
   publish-crates-io:
+    needs: [checks, security, documentation]
     runs-on: ubuntu-latest
     environment: crates-io   # ← requires manual approval if configured
     steps:
@@ -40,11 +47,10 @@ jobs:
             exit 1
           fi
 
-      - name: Run quality gates
+      - name: Verify release notes and packaged crate
         run: |
-          cargo fmt --check
-          cargo clippy --workspace --all-targets --features unstable-internal-test-support -- -D warnings
-          cargo test --workspace --features unstable-internal-test-support --locked
+          grep -Fq "## [${GITHUB_REF_NAME#v}]" CHANGELOG.md
+          cargo publish --locked --dry-run
 
       - name: Publish to crates.io
         env:

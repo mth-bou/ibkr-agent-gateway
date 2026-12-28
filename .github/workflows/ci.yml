@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   pull_request:
   push:
     branches:
@@ -32,13 +33,13 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --features unstable-internal-test-support -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --features unstable-internal-test-support -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --features unstable-internal-test-support
+        run: cargo test --locked --workspace --features unstable-internal-test-support
 
       - name: Docs
-        run: cargo doc --workspace --no-deps
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --features unstable-internal-test-support
 
   coverage:
     name: Global line coverage (90% minimum)
