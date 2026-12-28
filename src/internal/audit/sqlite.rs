@@ -135,6 +135,11 @@ pub struct OrderIdempotencyRecoveryContext {
 }
 
 impl SqliteAuditWriter {
+    #[cfg(test)]
+    pub(crate) fn test_pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     pub(super) fn snapshot_reader(pool: SqlitePool, audit_hmac_key: Arc<AuditHmacKey>) -> Self {
         Self {
             pool,

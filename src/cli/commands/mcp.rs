@@ -2064,18 +2064,10 @@ mod tests {
     #[tokio::test]
     async fn unavailable_audit_refuses_before_preview_side_effect()
     -> Result<(), Box<dyn std::error::Error>> {
-        let path = std::env::temp_dir().join(format!(
-            "ibkr-audit-unavailable-{}.sqlite3",
-            uuid::Uuid::new_v4()
-        ));
-        let url = format!("sqlite://{}?mode=rwc", path.display());
-        let writer = SqliteAuditWriter::connect(&url, Arc::new(AuditHmacKey::ephemeral()?)).await?;
-        let pool = sqlx_sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
+        let writer = test_writer().await?;
+        let pool = writer.test_pool();
         sqlx_core::query::query("DROP TABLE audit_events")
-            .execute(&pool)
+            .execute(pool)
             .await?;
         let backend = fake_backend();
         let scopes = ScopeSet::local_with_preview([ORDERS_PREVIEW])?;
@@ -2084,14 +2076,12 @@ mod tests {
         assert!(response.get("error").is_some());
         let (count,): (i64,) =
             sqlx_core::query_as::query_as("SELECT COUNT(*) FROM order_preview_records")
-                .fetch_one(&pool)
+                .fetch_one(pool)
                 .await?;
         assert_eq!(
             count, 0,
             "preview was persisted before the audit precondition"
         );
-        pool.close().await;
-        std::fs::remove_file(path)?;
         Ok(())
     }
 
@@ -4455,20 +4445,10 @@ mod runtime_regression_tests {
     #[tokio::test]
     async fn http_requests_are_refused_when_their_auth_audit_precondition_fails()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut harness = Harness::new().await?;
-        let path = std::env::temp_dir().join(format!(
-            "ibkr-mcp-audit-failure-{}.sqlite3",
-            uuid::Uuid::new_v4()
-        ));
-        let url = format!("sqlite://{}?mode=rwc", path.display());
-        harness.audit =
-            SqliteAuditWriter::connect(&url, Arc::new(AuditHmacKey::ephemeral()?)).await?;
-        let pool = sqlx_sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
+        let harness = Harness::new().await?;
+        let pool = harness.audit.test_pool();
         sqlx_core::query::query("DROP TABLE audit_events")
-            .execute(&pool)
+            .execute(pool)
             .await?;
         let response=handle_http_request(&harness.http()?,&cached_keys(&harness)?,http_request("/mcp",signed_headers(json!({}))?,
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ibkr_order_preview","arguments":single_preview_args("DU1234567")}}))?).await;
@@ -4493,12 +4473,9 @@ mod runtime_regression_tests {
         );
         let (count,): (i64,) =
             sqlx_core::query_as::query_as("SELECT COUNT(*) FROM order_preview_records")
-                .fetch_one(&pool)
+                .fetch_one(pool)
                 .await?;
         assert_eq!(count, 0, "preview executed before auth audit was durable");
-        pool.close().await;
-        drop(harness);
-        std::fs::remove_file(path)?;
         Ok(())
     }
 
