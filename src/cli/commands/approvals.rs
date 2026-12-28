@@ -1,7 +1,7 @@
 //! Approval commands.
 
 use crate::cli::{commands::account::parse_account_id, output::print_output};
-use crate::internal::approval::ApprovalService;
+use crate::internal::approval::{ApprovalPurpose, ApprovalService};
 use crate::internal::audit::SqliteAuditWriter;
 use crate::internal::domain::{ErrorCode, GatewayError, LocalUserId, OrderPreviewId};
 use time::OffsetDateTime;
@@ -12,6 +12,26 @@ pub async fn create(
     account: &str,
     preview_id: &str,
     ttl_seconds: i64,
+    json: bool,
+) -> Result<(), GatewayError> {
+    create_for(
+        audit_writer,
+        account,
+        preview_id,
+        ttl_seconds,
+        ApprovalPurpose::Paper,
+        json,
+    )
+    .await
+}
+
+/// Creates an approval after CLI authorization for the requested purpose.
+pub(crate) async fn create_for(
+    audit_writer: &SqliteAuditWriter,
+    account: &str,
+    preview_id: &str,
+    ttl_seconds: i64,
+    purpose: ApprovalPurpose,
     json: bool,
 ) -> Result<(), GatewayError> {
     let account_id = parse_account_id(account)?;
@@ -38,11 +58,12 @@ pub async fn create(
     }
 
     let mut service = ApprovalService::default();
-    let approval = service.create_approval(
+    let approval = service.create_for(
         preview_id,
         account_id,
         LocalUserId::from_static("local-user"),
         ttl_seconds,
+        purpose,
     );
     audit_writer.append_approval(&approval).await?;
     print_output(json, "approval created", &approval)

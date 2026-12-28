@@ -24,9 +24,29 @@ impl ApprovalService {
         approved_by: LocalUserId,
         ttl_seconds: i64,
     ) -> ApprovalRecord {
+        self.create_for(
+            preview_id,
+            account_id,
+            approved_by,
+            ttl_seconds,
+            super::ApprovalPurpose::Paper,
+        )
+    }
+
+    /// Records a decision for a specific operation.
+    #[must_use]
+    pub fn create_for(
+        &mut self,
+        preview_id: OrderPreviewId,
+        account_id: AccountId,
+        approved_by: LocalUserId,
+        ttl_seconds: i64,
+        purpose: super::ApprovalPurpose,
+    ) -> ApprovalRecord {
         let ttl_seconds = bounded_ttl_seconds(ttl_seconds);
         let approval = ApprovalRecord {
             approval_id: ApprovalId::new(),
+            purpose,
             preview_id,
             account_id,
             approved_by,

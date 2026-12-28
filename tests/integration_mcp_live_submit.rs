@@ -36,11 +36,12 @@ async fn mcp_live_submit_uses_server_side_state_and_replays_idempotency()
     let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
     writer.append_order_preview(&preview, &order).await?;
     let mut approval_service = ApprovalService::default();
-    let approval = approval_service.create_approval(
+    let approval = approval_service.create_for(
         order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
+        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveSubmit,
     );
     writer.append_approval(&approval).await?;
     let context = live_context(&writer, account.clone())?;
@@ -103,11 +104,12 @@ async fn mcp_live_submit_uses_preview_instrument_context_for_policy()
     let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
     writer.append_order_preview(&preview, &order).await?;
     let mut approval_service = ApprovalService::default();
-    let approval = approval_service.create_approval(
+    let approval = approval_service.create_for(
         order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
+        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveSubmit,
     );
     writer.append_approval(&approval).await?;
 
@@ -211,11 +213,14 @@ async fn mcp_live_modify_uses_live_gates_and_replays_idempotency()
         .append_order_preview(&preview, &replacement_order)
         .await?;
     let mut approval_service = ApprovalService::default();
-    let approval = approval_service.create_approval(
+    let approval = approval_service.create_for(
         replacement_order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
+        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveModify(
+            BrokerOrderId::from_static("live-order-1"),
+        ),
     );
     writer.append_approval(&approval).await?;
     let context = live_context(&writer, account.clone())?;
@@ -259,11 +264,14 @@ async fn mcp_live_modify_invalid_changes_do_not_poison_idempotency_key()
         .append_order_preview(&preview, &replacement_order)
         .await?;
     let mut approval_service = ApprovalService::default();
-    let approval = approval_service.create_approval(
+    let approval = approval_service.create_for(
         replacement_order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
+        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveModify(
+            BrokerOrderId::from_static("live-order-validate-first"),
+        ),
     );
     writer.append_approval(&approval).await?;
     let context = live_context(&writer, account.clone())?;
@@ -307,11 +315,12 @@ async fn mcp_live_submit_uses_audit_backed_rate_counters() -> Result<(), Box<dyn
     let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
     writer.append_order_preview(&preview, &order).await?;
     let mut approval_service = ApprovalService::default();
-    let approval = approval_service.create_approval(
+    let approval = approval_service.create_for(
         order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
+        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveSubmit,
     );
     writer.append_approval(&approval).await?;
     let prior_lifecycle = LiveOrderLifecycleRecord {
@@ -373,11 +382,12 @@ async fn mcp_live_submit_uses_audit_backed_session_notional()
     let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
     writer.append_order_preview(&preview, &order).await?;
     let mut approval_service = ApprovalService::default();
-    let approval = approval_service.create_approval(
+    let approval = approval_service.create_for(
         order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
+        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveSubmit,
     );
     writer.append_approval(&approval).await?;
     let Some(currency) = CurrencyCode::new("USD") else {

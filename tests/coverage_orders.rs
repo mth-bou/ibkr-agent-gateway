@@ -1109,6 +1109,16 @@ async fn mcp_live_dispatch_rejects_missing_state_and_cleans_up_refused_writer_at
     modify["quantity"] = json!("1");
     error(
         handle_live_modify(&context, &scopes, &modify).await,
+        ErrorCode::LiveGateMissing,
+    );
+    let mut replacement = live::approval_for_order(order.account_id.clone(), &order);
+    replacement.purpose = ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveModify(
+        ibkr_agent_gateway::testing::domain::BrokerOrderId::from_static("live-existing"),
+    );
+    db.append_approval(&replacement).await?;
+    modify["approval_id"] = json!(replacement.approval_id.as_uuid().to_string());
+    error(
+        handle_live_modify(&context, &scopes, &modify).await,
         ErrorCode::LiveTradingDisabled,
     );
     modify["approval_id"] = json!(ApprovalId::new().as_uuid().to_string());
@@ -1152,8 +1162,13 @@ async fn cli_paper_commands_replay_success_and_release_refused_approvals() -> Te
         approval::ApprovalId, config::PaperTradingConfig, orders::RefusingPaperWriter,
     };
     let db = audit_db().await?;
-    let (order, approval) =
-        persist_approved(&db, live::validated_order(live::account_id())?).await?;
+    let (order, approval) = persist_approved(
+        &db,
+        live::validated_order(ibkr_agent_gateway::testing::domain::AccountId::from_static(
+            "DU1234567",
+        ))?,
+    )
+    .await?;
     let owner = order.account_id.as_str();
     let approval_id = approval.approval_id.as_uuid().to_string();
     error(
@@ -1252,7 +1267,10 @@ fn live_modify_request()
         domain::BrokerOrderId,
         orders::{LiveModifyRequest, OrderModifyFields},
     };
-    let submit = live::live_submit_request()?;
+    let mut submit = live::live_submit_request()?;
+    submit.approval.purpose = ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveModify(
+        BrokerOrderId::from_static("existing-order"),
+    );
     Ok(LiveModifyRequest {
         account_id: submit.order.account_id.clone(),
         broker_order_id: BrokerOrderId::from_static("existing-order"),

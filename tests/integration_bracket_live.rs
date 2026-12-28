@@ -181,11 +181,12 @@ async fn approve_leg(
             .as_str()
             .ok_or("preview id should be serialized")?,
     )?;
-    let approval = service.create_approval(
+    let approval = service.create_for(
         preview_id,
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
+        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveBracket,
     );
     writer.append_approval(&approval).await?;
     Ok(approval.approval_id.as_uuid().to_string())

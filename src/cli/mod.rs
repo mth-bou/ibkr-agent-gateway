@@ -9,8 +9,8 @@ use crate::cli::runtime::CliRuntime;
 use crate::internal::audit::{AuditDecision, AuditEventType, AuditResultStatus};
 use crate::internal::auth::{
     ACCOUNTS_READ, AUDIT_READ, HEALTH_READ, MARKETDATA_READ, ORDERS_LIVE_CANCEL,
-    ORDERS_LIVE_SUBMIT, ORDERS_PAPER_CANCEL, ORDERS_PAPER_SUBMIT, ORDERS_PREVIEW, ORDERS_READ,
-    PORTFOLIO_READ, POSITIONS_READ,
+    ORDERS_LIVE_MODIFY, ORDERS_LIVE_SUBMIT, ORDERS_PAPER_CANCEL, ORDERS_PAPER_SUBMIT,
+    ORDERS_PREVIEW, ORDERS_READ, PORTFOLIO_READ, POSITIONS_READ,
 };
 use crate::internal::domain::{ErrorCode, GatewayError};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -223,7 +223,7 @@ pub enum AccountsCommand {
 /// Approval commands.
 #[derive(Debug, Subcommand)]
 pub enum ApprovalsCommand {
-    /// Create a local paper approval record.
+    /// Create an approval. Defaults to paper only.
     Create {
         /// Account id.
         #[arg(long)]
@@ -231,6 +231,15 @@ pub enum ApprovalsCommand {
         /// Preview id returned by `orders preview`.
         #[arg(long)]
         preview_id: String,
+        /// Approve one new live order.
+        #[arg(long,conflicts_with_all=["live_modify","live_bracket"])]
+        live_submit: bool,
+        /// Approve a replacement for this live broker order ID.
+        #[arg(long, conflicts_with = "live_bracket")]
+        live_modify: Option<String>,
+        /// Approve this leg of a live bracket.
+        #[arg(long)]
+        live_bracket: bool,
         /// Approval TTL in seconds.
         #[arg(long, default_value_t = 300)]
         ttl_seconds: i64,
@@ -767,13 +776,51 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
                     account,
                     preview_id,
                     ttl_seconds,
+                    live_submit,
+                    live_modify,
+                    live_bracket,
                 },
         } => {
-            commands::approvals::create(
+            use crate::internal::approval::ApprovalPurpose;
+            let purpose = if let Some(id) = live_modify {
+                ApprovalPurpose::LiveModify(
+                    crate::internal::domain::BrokerOrderId::new(id.clone()).ok_or_else(|| {
+                        GatewayError::new(
+                            ErrorCode::OrderValidationFailed,
+                            "Invalid broker order ID",
+                            false,
+                            None,
+                        )
+                    })?,
+                )
+            } else if *live_submit {
+                ApprovalPurpose::LiveSubmit
+            } else if *live_bracket {
+                ApprovalPurpose::LiveBracket
+            } else {
+                ApprovalPurpose::Paper
+            };
+            if purpose != ApprovalPurpose::Paper
+                && (!runtime.live_trading_config.enabled
+                    || !runtime
+                        .live_trading_config
+                        .allowed_accounts
+                        .iter()
+                        .any(|a| a.as_str() == account))
+            {
+                return Err(GatewayError::new(
+                    ErrorCode::LiveTradingDisabled,
+                    "Live approval requires an enabled allowlisted account",
+                    false,
+                    None,
+                ));
+            }
+            commands::approvals::create_for(
                 &runtime.audit_writer,
                 account,
                 preview_id,
                 *ttl_seconds,
+                purpose,
                 cli.json,
             )
             .await
@@ -1240,6 +1287,25 @@ fn command_audit_metadata(command: &Command) -> Option<CommandAuditMetadata<'_>>
             None,
         )),
         Command::Approvals {
+            command:
+                ApprovalsCommand::Create {
+                    account,
+                    live_submit,
+                    live_modify,
+                    live_bracket,
+                    ..
+                },
+        } if *live_submit || *live_bracket || live_modify.is_some() => Some(meta(
+            "ibkr_live_approval_create",
+            if live_modify.is_some() {
+                ORDERS_LIVE_MODIFY
+            } else {
+                ORDERS_LIVE_SUBMIT
+            },
+            AuditEventType::LiveApprovalRecorded,
+            Some(account),
+        )),
+        Command::Approvals {
             command: ApprovalsCommand::Create { account, .. },
         } => Some(meta(
             "ibkr_approval_create",
@@ -1573,6 +1639,39 @@ mod tests {
 #[cfg(test)]
 mod kill_switch_command_tests {
     use super::*;
+    #[test]
+    fn live_approvals_use_matching_operator_scopes() -> Result<(), Box<dyn std::error::Error>> {
+        let args = [
+            "ibkr-agent",
+            "approvals",
+            "create",
+            "--account",
+            "U1234567",
+            "--preview-id",
+            "preview",
+        ];
+        for (extra, scope) in [
+            (vec![], ORDERS_PAPER_SUBMIT),
+            (vec!["--live-submit"], ORDERS_LIVE_SUBMIT),
+            (vec!["--live-bracket"], ORDERS_LIVE_SUBMIT),
+            (vec!["--live-modify", "123"], ORDERS_LIVE_MODIFY),
+        ] {
+            let cli = Cli::try_parse_from(args.into_iter().chain(extra))?;
+            assert_eq!(
+                command_audit_metadata(&cli.command).ok_or("scope")?.scope,
+                scope
+            );
+        }
+        assert!(
+            Cli::try_parse_from(
+                args.into_iter()
+                    .chain(["--live-submit", "--live-modify", "123"])
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn operator_can_address_the_running_gate_through_durable_control_commands() {
         assert!(

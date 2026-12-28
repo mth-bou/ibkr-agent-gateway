@@ -55,7 +55,7 @@ impl Default for ApprovalId {
 pub enum ApprovalStatus {
     /// Approval exists but is not usable yet.
     Pending,
-    /// Approval can authorize one paper submit.
+    /// Approval can authorize one matching operation.
     Approved,
     /// Approval was consumed by a submit.
     Consumed,
@@ -65,6 +65,21 @@ pub enum ApprovalStatus {
     Revoked,
 }
 
+/// Operation authorized for exactly one preview.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPurpose {
+    /// Paper only, including legacy approvals without an explicit purpose.
+    #[default]
+    Paper,
+    /// New single live order.
+    LiveSubmit,
+    /// Replacement of this specific live order.
+    LiveModify(crate::internal::domain::BrokerOrderId),
+    /// Leg of the persisted live bracket.
+    LiveBracket,
+}
+
 /// Explicit approval record for a preview.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ApprovalRecord {
@@ -72,7 +87,10 @@ pub struct ApprovalRecord {
     pub approval_id: ApprovalId,
     /// Approved preview id.
     pub preview_id: OrderPreviewId,
-    /// Paper account id.
+    /// Authorized operation and target.
+    #[serde(default)]
+    pub purpose: ApprovalPurpose,
+    /// Approved account.
     pub account_id: AccountId,
     /// User who approved.
     pub approved_by: LocalUserId,

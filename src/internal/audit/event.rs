@@ -36,6 +36,8 @@ pub enum AuditEventType {
     OrderPreviewRefused,
     /// Paper approval was created or updated.
     PaperApprovalRecorded,
+    /// A live operation and target were approved.
+    LiveApprovalRecorded,
     /// Paper order submit was accepted or refused.
     PaperOrderSubmitted,
     /// Paper order cancel was accepted or refused.
@@ -70,6 +72,7 @@ impl AuditEventType {
             Self::OrderRiskChecked => "order_risk_checked",
             Self::OrderPreviewCreated => "order_preview_created",
             Self::OrderPreviewRefused => "order_preview_refused",
+            Self::LiveApprovalRecorded => "live_approval_recorded",
             Self::PaperApprovalRecorded => "paper_approval_recorded",
             Self::PaperOrderSubmitted => "paper_order_submitted",
             Self::PaperOrderCancelled => "paper_order_cancelled",

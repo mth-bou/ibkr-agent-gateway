@@ -225,6 +225,7 @@ fn paper_config(account_id: AccountId) -> PaperTradingConfig {
 fn approval(account_id: AccountId) -> ApprovalRecord {
     ApprovalRecord {
         approval_id: ApprovalId::new(),
+        purpose: Default::default(),
         preview_id: OrderPreviewId::new(),
         account_id,
         approved_by: LocalUserId::from_static("local-user"),

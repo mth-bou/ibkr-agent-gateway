@@ -5,7 +5,7 @@ use super::tools::order_groups::{
 };
 use crate::cli::commands::account::parse_account_id;
 use crate::internal::{
-    approval::{ApprovalId, ApprovalRecord, ApprovalStatus},
+    approval::{ApprovalId, ApprovalPurpose, ApprovalRecord, ApprovalStatus},
     audit::{
         OrderIdempotencyOperation, OrderIdempotencyRecoveryContext, OrderIdempotencyWorkflow,
         SqliteAuditWriter,
@@ -126,7 +126,13 @@ pub async fn handle_paper_bracket_submit(
     {
         return Ok(payload);
     }
-    let approved_group = load_group_from_approvals(context.audit_writer, &account_id, args).await?;
+    let approved_group = load_group_from_approvals(
+        context.audit_writer,
+        &account_id,
+        args,
+        ApprovalPurpose::Paper,
+    )
+    .await?;
     let request = PaperGroupSubmitRequest {
         group: approved_group.group,
         idempotency_key: idempotency_key.clone(),
@@ -208,7 +214,13 @@ pub async fn handle_live_bracket_submit(
     {
         return Ok(payload);
     }
-    let approved_group = load_group_from_approvals(context.audit_writer, &account_id, args).await?;
+    let approved_group = load_group_from_approvals(
+        context.audit_writer,
+        &account_id,
+        args,
+        ApprovalPurpose::LiveBracket,
+    )
+    .await?;
     let live_limit_contexts = group_limit_contexts(
         context.backend,
         context.audit_writer,
@@ -422,6 +434,7 @@ async fn load_group_from_approvals(
     audit_writer: &SqliteAuditWriter,
     account_id: &AccountId,
     args: &Value,
+    expected: ApprovalPurpose,
 ) -> Result<ApprovedOrderGroup, GatewayError> {
     let (parent, parent_approval) =
         load_approved_order(audit_writer, account_id, "parent_approval_id", args).await?;
@@ -429,6 +442,12 @@ async fn load_group_from_approvals(
         load_approved_order(audit_writer, account_id, "take_profit_approval_id", args).await?;
     let (stop_loss, stop_loss_approval) =
         load_approved_order(audit_writer, account_id, "stop_loss_approval_id", args).await?;
+    if [&parent_approval, &take_profit_approval, &stop_loss_approval]
+        .iter()
+        .any(|a| a.purpose != expected || a.approved_at.is_none())
+    {
+        return Err(missing_approval());
+    }
     let group_record = audit_writer
         .load_order_group_for_previews(
             &parent.preview_id,

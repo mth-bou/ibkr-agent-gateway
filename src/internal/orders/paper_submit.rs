@@ -65,6 +65,7 @@ pub async fn submit_paper_order(
     super::approval_gate::validate_approved_preview(
         &request.approval,
         &request.order,
+        crate::internal::approval::ApprovalPurpose::Paper,
         now,
         ErrorCode::PaperApprovalRequired,
         "A matching approved preview is required",

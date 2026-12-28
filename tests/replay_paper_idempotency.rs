@@ -48,7 +48,8 @@ mod live;
 async fn paper_receipt_replay_does_not_reach_the_broker_twice()
 -> Result<(), Box<dyn std::error::Error>> {
     use ibkr_agent_gateway::testing::{config::PaperTradingConfig, orders::*};
-    let live = live::live_submit_request()?;
+    let mut live = live::live_submit_request()?;
+    live.approval.purpose = ibkr_agent_gateway::testing::approval::ApprovalPurpose::Paper;
     let request = PaperSubmitRequest {
         paper_config: PaperTradingConfig {
             enabled: true,

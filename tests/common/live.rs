@@ -57,6 +57,11 @@ pub fn live_config(account_id: AccountId) -> LiveTradingConfig {
 pub fn approval(account_id: AccountId) -> ApprovalRecord {
     ApprovalRecord {
         approval_id: ApprovalId::new(),
+        purpose: if account_id.as_str().starts_with("DU") {
+            ibkr_agent_gateway::testing::approval::ApprovalPurpose::Paper
+        } else {
+            ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveSubmit
+        },
         preview_id: OrderPreviewId::new(),
         account_id,
         approved_by: LocalUserId::from_static("operator"),

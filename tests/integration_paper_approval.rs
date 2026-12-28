@@ -37,6 +37,7 @@ async fn paper_submit_requires_approved_record() -> Result<(), Box<dyn std::erro
         order: validated_order(account_id.clone())?,
         approval: ApprovalRecord {
             approval_id: ApprovalId::new(),
+            purpose: Default::default(),
             preview_id: OrderPreviewId::new(),
             account_id: account_id.clone(),
             approved_by: LocalUserId::from_static("local-user"),
@@ -68,6 +69,7 @@ async fn paper_submit_refuses_mismatched_preview_id() -> Result<(), Box<dyn std:
         order,
         approval: ApprovalRecord {
             approval_id: ApprovalId::new(),
+            purpose: Default::default(),
             preview_id: OrderPreviewId::new(),
             account_id: account_id.clone(),
             approved_by: LocalUserId::from_static("local-user"),
@@ -179,6 +181,7 @@ fn validated_order(account_id: AccountId) -> Result<ValidatedOrder, Box<dyn std:
 fn approval_for_order(account_id: AccountId, order: &ValidatedOrder) -> ApprovalRecord {
     ApprovalRecord {
         approval_id: ApprovalId::new(),
+        purpose: Default::default(),
         preview_id: order.preview_id.clone(),
         account_id,
         approved_by: LocalUserId::from_static("local-user"),

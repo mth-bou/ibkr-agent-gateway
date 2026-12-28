@@ -99,6 +99,7 @@ async fn submit_live_order_inner(
     let approval_record_result = super::approval_gate::validate_approved_preview(
         &request.approval,
         &request.order,
+        crate::internal::approval::ApprovalPurpose::LiveSubmit,
         now,
         ErrorCode::LiveGateMissing,
         "A matching approved preview is required for live submit",

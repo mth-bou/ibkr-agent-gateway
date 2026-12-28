@@ -245,6 +245,7 @@ async fn live_workflow_completion_consumes_approval_and_backlog_atomically()
     let account = AccountId::from_static("U1234567");
     let approval = ApprovalRecord {
         approval_id: ApprovalId::new(),
+        purpose: Default::default(),
         preview_id: OrderPreviewId::new(),
         account_id: account.clone(),
         approved_by: LocalUserId::from_static("operator"),
@@ -349,6 +350,7 @@ async fn concurrent_live_workflow_completion_keeps_transaction_connection()
 fn approval_record(account_id: AccountId) -> ApprovalRecord {
     ApprovalRecord {
         approval_id: ApprovalId::new(),
+        purpose: Default::default(),
         preview_id: OrderPreviewId::new(),
         account_id,
         approved_by: LocalUserId::from_static("operator"),

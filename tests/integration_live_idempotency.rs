@@ -15,6 +15,19 @@ async fn live_submit_replays_same_request_and_rejects_conflicts()
     let writer = CountingWriter(std::sync::atomic::AtomicUsize::new(0), None);
     let policy_registry = live::live_policy_registry()?;
 
+    let mut legacy = serde_json::to_value(&request.approval)?;
+    legacy
+        .as_object_mut()
+        .ok_or("approval object")?
+        .remove("purpose");
+    let mut wrong = request.clone();
+    wrong.approval = serde_json::from_value(legacy)?;
+    assert!(
+        submit_live_order(wrong, &writer, &policy_registry, &mut idempotency_store)
+            .await
+            .is_err()
+    );
+    assert_eq!(writer.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     let first = submit_live_order(
         request.clone(),
         &writer,

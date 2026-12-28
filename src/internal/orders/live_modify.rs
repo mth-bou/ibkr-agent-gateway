@@ -110,6 +110,7 @@ async fn modify_live_order_inner(
     let approval_record_result = super::approval_gate::validate_approved_preview(
         &request.approval,
         &request.approved_order,
+        crate::internal::approval::ApprovalPurpose::LiveModify(request.broker_order_id.clone()),
         now,
         ErrorCode::LiveGateMissing,
         "A matching approved preview is required for live modify",

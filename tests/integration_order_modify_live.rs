@@ -26,7 +26,10 @@ async fn live_modify_runs_gates_and_returns_open_lifecycle()
         amount: Decimal::new(101, 0),
         currency: currency.clone(),
     });
-    let approval = live::approval_for_order(account.clone(), &approved_order);
+    let mut approval = live::approval_for_order(account.clone(), &approved_order);
+    approval.purpose = ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveModify(
+        BrokerOrderId::from_static("live-order-1"),
+    );
     let request = LiveModifyRequest {
         account_id: account.clone(),
         broker_order_id: BrokerOrderId::from_static("live-order-1"),
@@ -54,6 +57,25 @@ async fn live_modify_runs_gates_and_returns_open_lifecycle()
     let mut idempotency_store = IdempotencyStore::default();
     let policy_registry = StaticPolicyRegistry::single(live::live_limit_policy()?);
 
+    for purpose in [
+        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveSubmit,
+        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveModify(
+            BrokerOrderId::from_static("wrong-target"),
+        ),
+    ] {
+        let mut wrong = request.clone();
+        wrong.approval.purpose = purpose;
+        assert!(
+            modify_live_order(
+                wrong,
+                &LocalCandidateLiveWriter,
+                &policy_registry,
+                &mut idempotency_store
+            )
+            .await
+            .is_err()
+        );
+    }
     let result = modify_live_order(
         request,
         &LocalCandidateLiveWriter,
@@ -73,7 +95,10 @@ async fn live_modify_refuses_closed_kill_switch() -> Result<(), Box<dyn std::err
     let account = live::account_id();
     let mut approved_order = live::validated_order(account.clone())?;
     approved_order.quantity = Quantity::new(Decimal::new(2, 0));
-    let approval = live::approval_for_order(account.clone(), &approved_order);
+    let mut approval = live::approval_for_order(account.clone(), &approved_order);
+    approval.purpose = ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveModify(
+        BrokerOrderId::from_static("live-order-1"),
+    );
     let request = LiveModifyRequest {
         account_id: account.clone(),
         broker_order_id: BrokerOrderId::from_static("live-order-1"),

@@ -19,6 +19,17 @@ must be reversible at runtime through the kill switch.
 7. Confirm audit retention keeps immutable live write events for at least 2555
    days and requires export before purge.
 
+## Approval scope
+
+Local `approvals create` defaults to paper. A live decision requires the enabled,
+allowlisted account and exactly one explicit option. Use `--live-submit` for a new
+order or `--live-bracket` for a leg of a persisted group, both with
+`ibkr:orders:live:submit`. Use `--live-modify <broker-order-id>` with
+`ibkr:orders:live:modify` for an exact replacement preview. The CLI records
+the local operator identity. MCP-created and legacy approvals are paper only.
+No broker warning is confirmed automatically. Reconcile uncertain outcomes
+before any new submission.
+
 ## Durable Kill Switch
 
 Use the same config/database and audit HMAC key as the running server:

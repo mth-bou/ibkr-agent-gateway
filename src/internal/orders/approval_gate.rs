@@ -7,6 +7,7 @@ use time::OffsetDateTime;
 pub(super) fn validate_approved_preview(
     approval: &ApprovalRecord,
     order: &ValidatedOrder,
+    expected: crate::internal::approval::ApprovalPurpose,
     now: OffsetDateTime,
     missing_code: ErrorCode,
     missing_message: &'static str,
@@ -22,6 +23,8 @@ pub(super) fn validate_approved_preview(
     }
 
     if approval.status != ApprovalStatus::Approved
+        || approval.purpose != expected
+        || approval.approved_at.is_none()
         || approval.account_id != order.account_id
         || approval.expires_at <= now
     {
