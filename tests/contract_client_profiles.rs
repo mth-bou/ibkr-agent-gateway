@@ -108,6 +108,13 @@ async fn selected_configuration_is_observable(profile_name: &str) -> TestResult 
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Winsock needs SystemRoot to locate its providers even for loopback.
+    // Keep the rest of the parent environment isolated from the profile.
+    #[cfg(windows)]
+    command.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").ok_or("missing Windows SystemRoot")?,
+    );
     if let Some(environment) = entry["env"].as_object() {
         for (name, value) in environment {
             let expected = if profile_name == "cursor.json" {
@@ -176,6 +183,10 @@ async fn selected_configuration_is_observable(profile_name: &str) -> TestResult 
         .iter()
         .find(|response| response["id"] == 3)
         .ok_or("missing account read response")?;
+    assert_eq!(
+        called["result"]["isError"], false,
+        "{profile_name}: ibkr_accounts_list failed: {called}"
+    );
     assert_eq!(
         called["result"]["structuredContent"]["data"][0]["account_id"], "DU-PROFILE-SELECTED",
         "{profile_name} silently selected the default fake backend"
