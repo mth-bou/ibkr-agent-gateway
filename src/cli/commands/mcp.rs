@@ -861,7 +861,7 @@ fn http_json_response(status: u16, body: Value) -> HttpResponse {
 }
 
 async fn write_http_response_with_timeout(
-    stream: &mut TcpStream,
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
     response: HttpResponse,
     duration: Duration,
 ) -> Result<(), GatewayError> {
@@ -871,7 +871,7 @@ async fn write_http_response_with_timeout(
 }
 
 async fn write_http_response(
-    stream: &mut TcpStream,
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
     mut response: HttpResponse,
 ) -> Result<(), GatewayError> {
     response.headers.insert(
@@ -2414,12 +2414,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn slow_http_reader_cannot_hold_a_response_write_forever()
     -> Result<(), Box<dyn std::error::Error>> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let client = TcpStream::connect(listener.local_addr()?).await?;
-        let (mut stream, _) = listener.accept().await?;
+        // Allow the header and part of the body through, then apply deterministic
+        // backpressure independent of the platform's TCP send buffer.
+        const CAPACITY: usize = 128;
+        let (mut client, mut stream) = tokio::io::duplex(CAPACITY);
+        let deadline = Duration::from_millis(25);
+        let start = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_millis(500),
             write_http_response_with_timeout(
@@ -2427,14 +2430,23 @@ mod tests {
                 HttpResponse {
                     status: 200,
                     headers: BTreeMap::new(),
-                    body: vec![b'x'; 16 * 1024 * 1024],
+                    body: vec![b'x'; CAPACITY * 2],
                 },
-                Duration::from_millis(25),
+                deadline,
             ),
         )
         .await?;
-        assert!(result.is_err());
-        drop(client);
+        assert_eq!(
+            result.err().map(|error| error.code),
+            Some(ErrorCode::BrokerBackendUnavailable)
+        );
+        assert!(start.elapsed() >= deadline);
+        drop(stream);
+        let mut partial = Vec::new();
+        client.read_to_end(&mut partial).await?;
+        assert_eq!(partial.len(), CAPACITY);
+        assert!(partial.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(partial.ends_with(b"xxx"));
         Ok(())
     }
 
