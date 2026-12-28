@@ -38,6 +38,9 @@ pub async fn recover_pending_order_idempotency(
     audit_writer: &SqliteAuditWriter,
     backend: &dyn IbkrBackend,
 ) -> Result<OrderIdempotencyRecoveryReport, GatewayError> {
+    if audit_writer.workflow_writes_blocked().await? {
+        return Ok(Default::default());
+    }
     let pending = audit_writer.pending_order_idempotency_records().await?;
     let mut report = OrderIdempotencyRecoveryReport {
         scanned: pending.len(),

@@ -68,6 +68,30 @@ async fn restoration_preserves_approval_reservations_tickets_and_closes_live_con
         restored.load_approval(&approval.approval_id).await?,
         Some(approval.clone())
     );
+    use ibkr_agent_gateway::testing::{
+        backend::{FakeBackend, FakeFixtureStore},
+        orders::{reconcile_live_orders_once, recover_pending_order_idempotency},
+    };
+    let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi"));
+    assert_eq!(
+        recover_pending_order_idempotency(&restored, &backend)
+            .await?
+            .scanned,
+        0
+    );
+    assert_eq!(restored.pending_order_idempotency_records().await?.len(), 1);
+    assert_eq!(
+        restored
+            .rebuild_live_order_pending_from_idempotency()
+            .await?,
+        0
+    );
+    assert_eq!(
+        reconcile_live_orders_once(&restored, &backend)
+            .await?
+            .scanned,
+        0
+    );
     assert!(!restored.live_kill_switch().await?.is_open());
     assert!(
         restored

@@ -38,6 +38,9 @@ pub async fn reconcile_live_orders_once(
     audit_writer: &SqliteAuditWriter,
     backend: &dyn IbkrBackend,
 ) -> Result<LiveOrderReconciliationReport, GatewayError> {
+    if audit_writer.workflow_writes_blocked().await? {
+        return Ok(Default::default());
+    }
     let pending = audit_writer.pending_live_orders().await?;
     let mut report = LiveOrderReconciliationReport {
         scanned: pending.len(),

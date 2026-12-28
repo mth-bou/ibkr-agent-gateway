@@ -1387,6 +1387,9 @@ impl SqliteAuditWriter {
     /// Rebuilds the live reconciliation backlog from completed live lifecycle
     /// idempotency records.
     pub async fn rebuild_live_order_pending_from_idempotency(&self) -> Result<usize, GatewayError> {
+        if self.workflow_writes_blocked().await? {
+            return Ok(0);
+        }
         let rows = query(
             "SELECT payload_json FROM order_idempotency_records WHERE status = ?1 ORDER BY created_at ASC, updated_at ASC",
         )
