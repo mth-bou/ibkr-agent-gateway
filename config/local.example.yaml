@@ -1,6 +1,6 @@
 broker:
   backend: client_portal_gateway
-  base_url: https://localhost:5000
+  base_url: https://localhost:5000/v1/api/
   allow_insecure_tls_for_localhost: true
 
 # Optional read snapshot policy (these are the defaults). Live execution uses
@@ -99,6 +99,6 @@ sidecar:
   # Legacy state/protocol configuration. Network serve/run use separate
   # relay-server.example.yaml and sidecar-daemon.example.yaml --settings files.
   # remote_relay_url: https://relay.example.com
-  # local_client_portal_base_url: https://localhost:5000
+  # local_client_portal_base_url: https://localhost:5000/v1/api/
   heartbeat_interval_seconds: 15
   heartbeat_timeout_seconds: 45

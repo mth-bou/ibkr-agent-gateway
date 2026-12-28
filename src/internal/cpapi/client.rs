@@ -1104,6 +1104,42 @@ mod read_failure_boundaries {
     }
 
     #[tokio::test]
+    async fn distributed_gateway_bases_preserve_the_standard_api_prefix() -> TestResult {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/api/iserver/auth/status"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"authenticated":true,"connected":true,"competing":false}),
+                ),
+            )
+            .expect(3)
+            .mount(&server)
+            .await;
+        for example in [
+            include_str!("../../../config/local.example.yaml"),
+            include_str!("../../../config/remote.example.yaml"),
+            include_str!("../../../config/sidecar-daemon.example.yaml"),
+        ] {
+            let base = example
+                .lines()
+                .find(|line| {
+                    line.trim_start().starts_with("base_url:")
+                        || line.starts_with("local_client_portal_base_url:")
+                })
+                .ok_or("gateway base")?
+                .split_once(": ")
+                .ok_or("url")?
+                .1;
+            let mock = base.replace("https://localhost:5000", &server.uri());
+            ClientPortalClient::new(Url::parse(&mock)?, true)?
+                .session_status()
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn malformed_tickle_and_http_failures_preserve_safe_error_codes() -> TestResult {
         let (server, client) = setup().await?;
         for value in [

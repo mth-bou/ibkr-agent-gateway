@@ -7,7 +7,7 @@ remote_instance_id: gateway-1
 relay_url: https://relay.example.com/
 sidecar_token_env: IBKR_RELAY_SIDECAR_TOKEN
 # The daemon permits only a local Client Portal Gateway and never logs in for you.
-local_client_portal_base_url: https://localhost:5000/
+local_client_portal_base_url: https://localhost:5000/v1/api/
 verify_broker_tls: true
 # Set false only for a locally reviewed self-signed Client Portal certificate.
 # Broker TLS bypass is restricted to localhost; relay TLS is always verified.
