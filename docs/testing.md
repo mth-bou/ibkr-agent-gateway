@@ -11,6 +11,7 @@ cargo fmt --check
 cargo clippy --workspace --all-targets --features unstable-internal-test-support -- -D warnings
 cargo test --workspace
 cargo test --workspace --features unstable-internal-test-support
+mkdir -p target/coverage
 cargo llvm-cov --locked --workspace --features unstable-internal-test-support --lcov --output-path target/coverage/lcov.info --fail-under-lines 90
 cargo doc --workspace --no-deps
 mdbook build

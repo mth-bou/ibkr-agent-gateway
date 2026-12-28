@@ -88,3 +88,19 @@ fn check_links(document: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+#[test]
+fn coverage_exports_work_without_a_warm_cache() -> Result<(), Box<dyn std::error::Error>> {
+    if !Path::new(".github/workflows").exists() {
+        return Ok(());
+    }
+    for file in [".github/workflows/ci.yml", "docs/testing.md"] {
+        let contents = std::fs::read_to_string(file)?;
+        let (setup, command) = contents
+            .split_once("cargo llvm-cov --locked")
+            .ok_or("coverage missing")?;
+        assert!(setup.contains("mkdir -p target/coverage"));
+        assert!(command.contains("--output-path target/coverage/lcov.info --fail-under-lines 90"));
+    }
+    Ok(())
+}

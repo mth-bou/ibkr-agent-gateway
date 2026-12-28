@@ -62,7 +62,9 @@ jobs:
         run: cargo install cargo-llvm-cov --version 0.9.1 --locked
 
       - name: Test and enforce global line coverage
-        run: cargo llvm-cov --locked --workspace --features unstable-internal-test-support --lcov --output-path target/coverage/lcov.info --fail-under-lines 90
+        run: |
+          mkdir -p target/coverage
+          cargo llvm-cov --locked --workspace --features unstable-internal-test-support --lcov --output-path target/coverage/lcov.info --fail-under-lines 90
 
       - name: Export HTML report
         if: always()
