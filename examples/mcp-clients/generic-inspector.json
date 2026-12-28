@@ -2,5 +2,12 @@
   "name": "ibkr-agent-gateway",
   "transport": "stdio",
   "command": "ibkr-agent",
-  "args": ["mcp", "serve", "--transport", "stdio"]
+  "args": [
+    "--config",
+    "/absolute/path/to/ibkr-gateway.yaml",
+    "mcp",
+    "serve",
+    "--transport",
+    "stdio"
+  ]
 }

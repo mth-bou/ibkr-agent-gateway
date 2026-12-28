@@ -5,7 +5,7 @@ use super::lifecycle::{PaperOrderLifecycleRecord, PaperOrderLifecycleStatus};
 use super::paper_writer::PaperOrderWriter;
 use crate::internal::config::PaperTradingConfig;
 use crate::internal::domain::{AccountId, BrokerOrderId, ErrorCode, GatewayError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 /// Paper cancel request.
@@ -22,7 +22,7 @@ pub struct PaperCancelRequest {
 }
 
 /// Paper cancel result.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PaperCancelResult {
     /// Lifecycle record.
     pub lifecycle: PaperOrderLifecycleRecord,
@@ -66,7 +66,11 @@ pub async fn cancel_paper_order(
         },
     )?;
     let idempotency_key = request.idempotency_key.clone();
-    idempotency_store.record_or_replay(idempotency_key.clone(), request_hash)?;
+    if let Some(result) =
+        idempotency_store.begin_or_replay(idempotency_key.clone(), request_hash)?
+    {
+        return Ok(result);
+    }
     let receipt = writer
         .cancel_paper(
             &request.account_id,
@@ -74,6 +78,15 @@ pub async fn cancel_paper_order(
             &idempotency_key,
         )
         .await?;
+
+    if receipt.broker_order_id != request.broker_order_id {
+        return Err(GatewayError::new(
+            ErrorCode::BrokerResponseInvalid,
+            "Broker paper cancel receipt identifies a different order",
+            false,
+            Some("Reconcile the requested order before retrying".to_string()),
+        ));
+    }
 
     let status = PaperOrderLifecycleStatus::from_cancel_receipt_status(
         receipt.broker_status.as_deref(),
@@ -88,7 +101,7 @@ pub async fn cancel_paper_order(
         ));
     }
 
-    Ok(PaperCancelResult {
+    let result = PaperCancelResult {
         lifecycle: PaperOrderLifecycleRecord {
             account_id: request.account_id,
             broker_order_id: receipt.broker_order_id,
@@ -96,7 +109,9 @@ pub async fn cancel_paper_order(
             updated_at: OffsetDateTime::now_utc(),
         },
         idempotency_key,
-    })
+    };
+    idempotency_store.complete(&result.idempotency_key, &result)?;
+    Ok(result)
 }
 
 #[derive(Serialize)]

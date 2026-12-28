@@ -27,6 +27,7 @@ pub mod pending;
 pub mod preview;
 pub mod reconciler;
 pub mod recovery;
+mod snapshot;
 pub mod validated_order;
 
 pub use crate::internal::domain::{OrderIntent, OrderPreview, ValidatedOrder};

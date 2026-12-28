@@ -215,6 +215,16 @@ async fn live_reconciliation_backlog_and_rate_counts_rebuild_from_idempotency()
     assert_eq!(counts.submitted_in_window, 1);
     assert_eq!(counts.submitted_in_session, 1);
 
+    writer
+        .remove_live_order_pending(&account, &lifecycle.broker_order_id)
+        .await?;
+    for _ in 0..2 {
+        assert_eq!(
+            writer.rebuild_live_order_pending_from_idempotency().await?,
+            0
+        );
+    }
+    writer.upsert_live_order_pending(&lifecycle).await?;
     let terminal_lifecycle = LiveOrderLifecycleRecord {
         status: LiveOrderLifecycleStatus::Cancelled,
         updated_at: OffsetDateTime::now_utc(),
@@ -245,6 +255,7 @@ async fn live_workflow_completion_consumes_approval_and_backlog_atomically()
     let account = AccountId::from_static("U1234567");
     let approval = ApprovalRecord {
         approval_id: ApprovalId::new(),
+        purpose: Default::default(),
         preview_id: OrderPreviewId::new(),
         account_id: account.clone(),
         approved_by: LocalUserId::from_static("operator"),
@@ -349,6 +360,7 @@ async fn concurrent_live_workflow_completion_keeps_transaction_connection()
 fn approval_record(account_id: AccountId) -> ApprovalRecord {
     ApprovalRecord {
         approval_id: ApprovalId::new(),
+        purpose: Default::default(),
         preview_id: OrderPreviewId::new(),
         account_id,
         approved_by: LocalUserId::from_static("operator"),
@@ -370,4 +382,366 @@ fn live_lifecycle(
         execution_correlation: None,
         updated_at: OffsetDateTime::now_utc(),
     }
+}
+
+#[tokio::test]
+async fn approval_reservations_are_atomic_and_pre_writer_refusals_release_them()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{
+        approval::ApprovalService,
+        domain::{AccountId, LocalUserId, OrderPreviewId},
+        orders::IdempotencyKey,
+    };
+    let writer = SqliteAuditWriter::connect(
+        "sqlite::memory:",
+        std::sync::Arc::new(AuditHmacKey::ephemeral()?),
+    )
+    .await?;
+    let mut service = ApprovalService::default();
+    let first = service.create_approval(
+        OrderPreviewId::new(),
+        AccountId::from_static("DU1234567"),
+        LocalUserId::from_static("operator"),
+        300,
+    );
+    let second = service.create_approval(
+        OrderPreviewId::new(),
+        first.account_id.clone(),
+        first.approved_by.clone(),
+        300,
+    );
+    writer.append_approval(&first).await?;
+    writer.append_approval(&second).await?;
+    let key = IdempotencyKey::new("approval-owner")?;
+    writer
+        .insert_order_pending_with_approvals(&key, "hash", None, std::slice::from_ref(&first))
+        .await?;
+    let competing = IdempotencyKey::new("competing")?;
+    let result = writer
+        .insert_order_pending_with_approvals(
+            &competing,
+            "other",
+            None,
+            &[second.clone(), first.clone()],
+        )
+        .await;
+    assert_eq!(
+        result.err().map(|error| error.code),
+        Some(ibkr_agent_gateway::prelude::ErrorCode::ApprovalConsumed)
+    );
+    assert!(
+        writer.reserved_approvals(&competing).await?.is_empty(),
+        "partial bracket reservations must roll back"
+    );
+    writer.delete_order_pending(&key, "wrong-hash").await?;
+    assert_eq!(
+        writer.reserved_approvals(&key).await?.len(),
+        1,
+        "wrong key/hash cannot release ownership"
+    );
+    writer.delete_order_pending(&key, "hash").await?;
+    assert!(writer.reserved_approvals(&key).await?.is_empty());
+    writer
+        .insert_order_pending_with_approvals(&competing, "other", None, &[first, second])
+        .await?;
+    assert_eq!(writer.reserved_approvals(&competing).await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ambiguous_writer_failures_keep_approvals_reserved()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{
+        approval::ApprovalService,
+        domain::{AccountId, ErrorCode, GatewayError, LocalUserId, OrderPreviewId},
+        orders::IdempotencyKey,
+    };
+    let writer = SqliteAuditWriter::connect(
+        "sqlite::memory:",
+        std::sync::Arc::new(AuditHmacKey::ephemeral()?),
+    )
+    .await?;
+    let approval = ApprovalService::default().create_approval(
+        OrderPreviewId::new(),
+        AccountId::from_static("DU1234567"),
+        LocalUserId::from_static("operator"),
+        300,
+    );
+    writer.append_approval(&approval).await?;
+    let key = IdempotencyKey::new("ambiguous")?;
+    writer
+        .insert_order_pending_with_approvals(&key, "hash", None, std::slice::from_ref(&approval))
+        .await?;
+    writer
+        .mark_order_failed_after_writer(
+            &key,
+            "hash",
+            &GatewayError::new(ErrorCode::BrokerBackendUnavailable, "timeout", true, None),
+        )
+        .await?;
+    assert_eq!(writer.reserved_approvals(&key).await?.len(), 1);
+    assert!(
+        writer
+            .insert_order_pending_with_approvals(
+                &IdempotencyKey::new("retry")?,
+                "retry",
+                None,
+                &[approval]
+            )
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_kill_switch_is_shared_with_an_existing_runtime_and_survives_reconnect()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{domain::LocalUserId, orders::KillSwitch};
+    let dir = std::env::temp_dir().join(format!("ibkr-control-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let url = format!("sqlite://{}?mode=rwc", dir.join("audit.db").display());
+    let key = Arc::new(AuditHmacKey::ephemeral()?);
+    let runtime = SqliteAuditWriter::connect(&url, key.clone()).await?;
+    assert!(!runtime.live_kill_switch().await?.is_open());
+    let operator = SqliteAuditWriter::connect(&url, key.clone()).await?;
+    operator
+        .set_live_kill_switch(&KillSwitch::open(
+            LocalUserId::from_static("operator"),
+            "paper validated",
+        ))
+        .await?;
+    assert!(runtime.live_kill_switch().await?.is_open());
+    operator
+        .set_live_kill_switch(&KillSwitch::closed(
+            LocalUserId::from_static("operator"),
+            "emergency",
+        ))
+        .await?;
+    assert!(!runtime.live_kill_switch().await?.is_open());
+    let restarted = SqliteAuditWriter::connect(&url, key).await?;
+    assert!(!restarted.live_kill_switch().await?.is_open());
+    drop((operator, runtime, restarted));
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn paper_receipts_never_consume_the_live_session_budget()
+-> Result<(), Box<dyn std::error::Error>> {
+    let writer =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let account = AccountId::from_static("DU1234567");
+    let payload = json!({"account_id":account.as_str(),"broker_order_id":"paper-1","status":"submitted","updated_at":"2026-05-01T00:00:00Z"});
+    writer
+        .insert_order_idempotency(&IdempotencyKey::new("paper-history")?, "hash", &payload)
+        .await?;
+    assert_eq!(
+        writer.rebuild_live_order_pending_from_idempotency().await?,
+        0
+    );
+    let counts = writer.live_rate_counts(&account, None).await?;
+    assert_eq!(counts.submitted_in_session, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn persisted_notional_overflow_is_a_refusal_instead_of_a_process_panic()
+-> Result<(), Box<dyn std::error::Error>> {
+    let writer =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let account = AccountId::from_static("U1234567");
+    for (key, amount) in [
+        ("large-one", rust_decimal::Decimal::MAX.to_string()),
+        ("large-two", "1".to_string()),
+    ] {
+        let payload = json!({"account_id":account.as_str(),"broker_order_id":key,"status":"submitted","notional":{"amount":amount,"currency":"USD"},"execution_correlation":null,"updated_at":"2026-05-01T00:00:00Z"});
+        writer
+            .insert_order_idempotency(&IdempotencyKey::new(key)?, "hash", &payload)
+            .await?;
+    }
+    let currency = ibkr_agent_gateway::prelude::CurrencyCode::new("USD").ok_or("currency")?;
+    assert!(
+        writer
+            .live_rate_counts_with_session_currency(&account, None, Some(&currency))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_session_refuses_unknown_or_incompatible_historical_live_notional()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{
+        domain::{AssetClass, CurrencyCode, Money},
+        risk::{LiveLimitContext, LiveLimitPolicy, LiveSessionLimit, apply_live_rate_counters},
+    };
+    use rust_decimal::Decimal;
+    let usd = CurrencyCode::new("USD").ok_or("currency")?;
+    let eur = CurrencyCode::new("EUR").ok_or("currency")?;
+    for historical_notional in [
+        None,
+        Some(Money {
+            amount: Decimal::ONE,
+            currency: eur,
+        }),
+        Some(Money {
+            amount: -Decimal::ONE,
+            currency: usd.clone(),
+        }),
+    ] {
+        let writer =
+            SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                .await?;
+        let account = AccountId::from_static("U1234567");
+        let lifecycle = LiveOrderLifecycleRecord {
+            account_id: account.clone(),
+            broker_order_id: BrokerOrderId::from_static("historical-recovered"),
+            status: LiveOrderLifecycleStatus::Open,
+            notional: historical_notional,
+            execution_correlation: None,
+            updated_at: OffsetDateTime::now_utc(),
+        };
+        writer
+            .complete_live_order_workflow(
+                &IdempotencyKey::new("historical-submit")?,
+                "hash",
+                &serde_json::to_value(&lifecycle)?,
+                &lifecycle,
+                &[],
+            )
+            .await?;
+        let error = writer
+            .live_rate_counts_with_session_currency(&account, Some(300), Some(&usd))
+            .await
+            .err()
+            .ok_or("unknown history was treated as zero")?;
+        assert_eq!(error.code, ErrorCode::LiveLimitRefused);
+        let mut policy = LiveLimitPolicy {
+            policy_id: "bounded-session".to_string(),
+            enabled: true,
+            session_limit: Some(LiveSessionLimit {
+                reset_daily_utc: false,
+                max_orders_per_session: 10,
+                max_session_notional: Some(Money {
+                    amount: Decimal::from(100),
+                    currency: usd.clone(),
+                }),
+            }),
+            ..Default::default()
+        };
+        let mut context = LiveLimitContext {
+            symbol: "AAPL".to_string(),
+            asset_class: AssetClass::Stock,
+            submitted_in_window: 0,
+            submitted_in_session: 0,
+            session_notional: Some(Money {
+                amount: Decimal::ZERO,
+                currency: usd.clone(),
+            }),
+            market_snapshot: None,
+        };
+        assert_eq!(
+            apply_live_rate_counters(&writer, &account, &policy, &mut context)
+                .await
+                .err()
+                .ok_or("bounded counter accepted unknown history")?
+                .code,
+            ErrorCode::LiveLimitRefused
+        );
+        // Operators can explicitly choose an order-count-only policy; it must
+        // not silently acquire a notional cap from the incoming order currency.
+        policy
+            .session_limit
+            .as_mut()
+            .ok_or("session policy")?
+            .max_session_notional = None;
+        apply_live_rate_counters(&writer, &account, &policy, &mut context).await?;
+        assert_eq!(context.submitted_in_session, 1);
+        assert_eq!(
+            writer
+                .live_rate_counts(&account, Some(300))
+                .await?
+                .submitted_in_session,
+            1
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_append_does_not_lend_its_transaction_to_workflow_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let writer =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let event = ibkr_agent_gateway::testing::mcp::build_mcp_tool_event(
+        "ibkr_health",
+        "ibkr:health:read",
+        AuditResultStatus::Completed,
+    );
+    let key = IdempotencyKey::new("concurrent-audit-workflow")?;
+    let (audit, workflow) = tokio::join!(
+        writer.append(&event),
+        writer.insert_order_pending(&key, "request")
+    );
+    audit?;
+    workflow?;
+    assert!(writer.verify_chain().await?.chain_valid);
+    assert_eq!(writer.pending_order_idempotency_records().await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_removes_only_paper_tracking_and_keeps_replay_evidence()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::audit::{
+        OrderIdempotencyOperation, OrderIdempotencyRecoveryContext, OrderIdempotencyWorkflow,
+    };
+    let writer =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let account = AccountId::from_static("DU1234567");
+    let context = OrderIdempotencyRecoveryContext {
+        workflow: OrderIdempotencyWorkflow::Paper,
+        operation: OrderIdempotencyOperation::Submit,
+        account_id: account.clone(),
+        broker_order_id: None,
+    };
+    let key = IdempotencyKey::new("paper-tracking")?;
+    let payload = json!({"account_id":account.as_str(),"broker_order_id":"123","status":"submitted","updated_at":"2026-05-01T00:00:00Z"});
+    writer
+        .insert_order_pending_with_context(&key, "hash", Some(&context))
+        .await?;
+    writer
+        .complete_order_workflow(&key, "hash", &payload, &[])
+        .await?;
+    for id in ["123", "456"] {
+        writer
+            .upsert_live_order_pending(&LiveOrderLifecycleRecord {
+                account_id: account.clone(),
+                broker_order_id: BrokerOrderId::from_static(id),
+                status: LiveOrderLifecycleStatus::Submitted,
+                notional: None,
+                execution_correlation: None,
+                updated_at: OffsetDateTime::now_utc(),
+            })
+            .await?;
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            writer.rebuild_live_order_pending_from_idempotency().await?,
+            1
+        );
+        assert_eq!(
+            writer.pending_live_orders().await?[0]
+                .broker_order_id
+                .as_str(),
+            "456"
+        );
+    }
+    assert_eq!(
+        writer.replay_order_idempotency(&key, "hash").await?,
+        Some(payload)
+    );
+    Ok(())
 }

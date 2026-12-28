@@ -1,0 +1,279 @@
+use ibkr_agent_gateway::{
+    audit::{AuditHmacKey, SqliteAuditWriter, restore_state},
+    orders::IdempotencyKey,
+};
+use std::{path::PathBuf, sync::Arc};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Result<Self, std::io::Error> {
+        let path = std::env::temp_dir().join(format!("ibkr-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn full_state_restores_receipts_and_uncertainty_without_enabling_writes() -> TestResult {
+    let temp = Temp::new()?;
+    let key = Arc::new(AuditHmacKey::new(vec![42; 32])?);
+    let writer = SqliteAuditWriter::connect(
+        &format!("sqlite://{}?mode=rwc", temp.file("source.sqlite").display()),
+        key.clone(),
+    )
+    .await?;
+    let complete = IdempotencyKey::new("complete")?;
+    writer.insert_order_pending(&complete, "hash").await?;
+    writer
+        .complete_order_idempotency(
+            &complete,
+            "hash",
+            &serde_json::json!({"broker_order_id":"123"}),
+        )
+        .await?;
+    writer
+        .insert_order_pending(&IdempotencyKey::new("uncertain")?, "pending")
+        .await?;
+    let report = writer.backup_state(&temp.file("backup.ibkr")).await?;
+    assert!(report.bytes > 0);
+    assert_eq!(report.sha256.len(), 64);
+    let restored = restore_state(
+        &temp.file("backup.ibkr"),
+        &temp.file("restored.sqlite"),
+        key.clone(),
+    )
+    .await?;
+    assert!(restored.writes_blocked);
+    assert_eq!(restored.backup, report);
+    let db = SqliteAuditWriter::connect(
+        &format!("sqlite://{}", temp.file("restored.sqlite").display()),
+        key,
+    )
+    .await?;
+    assert_eq!(
+        db.replay_order_idempotency(&complete, "hash")
+            .await?
+            .ok_or("receipt")?["broker_order_id"],
+        "123"
+    );
+    assert_eq!(db.pending_order_idempotency_records().await?.len(), 1);
+    assert!(db.workflow_writes_blocked().await?);
+    assert!(
+        db.insert_order_pending(&IdempotencyKey::new("new")?, "new")
+            .await
+            .is_err()
+    );
+    assert!(db.verify_chain().await?.chain_valid);
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_authentication_and_no_overwrite_are_enforced() -> TestResult {
+    let temp = Temp::new()?;
+    let key = Arc::new(AuditHmacKey::new(vec![1; 32])?);
+    let writer = SqliteAuditWriter::connect(
+        &format!("sqlite://{}?mode=rwc", temp.file("source.sqlite").display()),
+        key.clone(),
+    )
+    .await?;
+    let backup = temp.file("backup.ibkr");
+    writer.backup_state(&backup).await?;
+    let bytes = std::fs::read(&backup)?;
+    assert!(writer.backup_state(&backup).await.is_err());
+    assert_eq!(std::fs::read(&backup)?, bytes);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let target = temp.file(&format!("orphan{suffix}.sqlite"));
+        let orphan = temp.file(&format!("orphan{suffix}.sqlite{suffix}"));
+        std::fs::write(&orphan, b"existing")?;
+        assert!(restore_state(&backup, &target, key.clone()).await.is_err());
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(orphan)?, b"existing");
+    }
+    let target = temp.file("state.sqlite");
+    assert!(
+        restore_state(&backup, &target, Arc::new(AuditHmacKey::new(vec![2; 32])?))
+            .await
+            .is_err()
+    );
+    assert!(!target.exists());
+    let mut corrupt = bytes.clone();
+    let index = corrupt.len() / 2;
+    corrupt[index] ^= 1;
+    let bad = temp.file("corrupt.ibkr");
+    std::fs::write(&bad, corrupt)?;
+    assert!(restore_state(&bad, &target, key.clone()).await.is_err());
+    assert!(!target.exists());
+    std::fs::write(&target, b"existing")?;
+    assert!(restore_state(&backup, &target, key).await.is_err());
+    assert_eq!(std::fs::read(&target)?, b"existing");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&backup)?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_envelopes_and_ephemeral_databases_are_refused() -> TestResult {
+    let temp = Temp::new()?;
+    let key = Arc::new(AuditHmacKey::new(vec![42; 32])?);
+    let memory = SqliteAuditWriter::connect("sqlite::memory:", key.clone()).await?;
+    assert!(
+        memory
+            .backup_state(&temp.file("memory.ibkr"))
+            .await
+            .is_err()
+    );
+    for (index, data) in [
+        b"".as_slice(),
+        b"unrecognized state backup",
+        b"IBKR_STATE_V1\nshort",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let input = temp.file(&format!("bad-{index}"));
+        std::fs::write(&input, data)?;
+        let output = temp.file(&format!("out-{index}"));
+        assert!(restore_state(&input, &output, key.clone()).await.is_err());
+        assert!(!output.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_cli_backups_restore_without_broker_configuration() -> TestResult {
+    use tokio::{
+        process::Command,
+        time::{Duration, timeout},
+    };
+    let temp = Temp::new()?;
+    let secret = "synthetic-offline-state-test-key-000001";
+    let source = temp.file("source.sqlite");
+    let writer = SqliteAuditWriter::connect(
+        &format!("sqlite://{}?mode=rwc", source.display()),
+        Arc::new(AuditHmacKey::new(secret.as_bytes().to_vec())?),
+    )
+    .await?;
+    writer
+        .insert_order_pending(&IdempotencyKey::new("pending")?, "request")
+        .await?;
+    let backup = temp.file("backup.ibkr");
+    let restored = temp.file("restored.sqlite");
+    for (action, flag, input, output) in [
+        ("backup", "--database", &source, &backup),
+        ("restore", "--input", &backup, &restored),
+    ] {
+        let result = timeout(
+            Duration::from_secs(10),
+            Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+                .args(["--json", "state", action, flag])
+                .arg(input)
+                .arg("--output")
+                .arg(output)
+                .args(["--hmac-secret-env", "IBKR_STATE_TEST_KEY"])
+                .env("IBKR_STATE_TEST_KEY", secret)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+        if action == "restore" {
+            assert_eq!(report["writes_blocked"], true);
+        }
+        assert!(!String::from_utf8_lossy(&result.stdout).contains(secret));
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("source.sqlite"));
+    }
+    let missing = Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+        .args(["state", "backup", "--database"])
+        .arg(&source)
+        .arg("--output")
+        .arg(temp.file("missing-key.ibkr"))
+        .args(["--hmac-secret-env", "IBKR_STATE_TEST_KEY"])
+        .env_remove("IBKR_STATE_TEST_KEY")
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    assert!(!missing.status.success());
+    assert!(!temp.file("missing-key.ibkr").exists());
+    let configured = Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+        .arg("--config")
+        .arg(temp.file("missing-config.yaml"))
+        .args(["state", "backup", "--database"])
+        .arg(&source)
+        .arg("--output")
+        .arg(temp.file("config.ibkr"))
+        .args(["--hmac-secret-env", "IBKR_STATE_TEST_KEY"])
+        .env("IBKR_STATE_TEST_KEY", secret)
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    assert!(!configured.status.success());
+    assert!(!temp.file("config.ibkr").exists());
+    assert!(String::from_utf8_lossy(&configured.stderr).contains("does not accept --config"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn maintenance_refuses_invalid_key_references_and_authenticated_non_database_payloads()
+-> TestResult {
+    use hmac::Mac;
+    let temp = Temp::new()?;
+    for (name, value) in [
+        ("BAD=NAME", None),
+        ("", None),
+        ("IBKR_STATE_TEST_SHORT", Some("short")),
+    ] {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ibkr-agent"));
+        command
+            .args(["--json", "state", "backup", "--database"])
+            .arg(temp.file("absent.sqlite"))
+            .arg("--output")
+            .arg(temp.file("refused.ibkr"))
+            .arg("--hmac-secret-env")
+            .arg(name)
+            .kill_on_drop(true);
+        if let Some(value) = value {
+            command.env(name, value);
+        }
+        let result = command.output().await?;
+        assert!(!result.status.success());
+        assert!(!temp.file("refused.ibkr").exists());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("CONFIG_INVALID"));
+    }
+    let key = Arc::new(AuditHmacKey::new(vec![42; 32])?);
+    let mut payload = b"IBKR_STATE_V1\nnot a SQLite database".to_vec();
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&[42; 32])?;
+    mac.update(&payload);
+    payload.extend_from_slice(&mac.finalize().into_bytes());
+    std::fs::write(temp.file("authenticated-invalid.ibkr"), payload)?;
+    assert!(
+        restore_state(
+            &temp.file("authenticated-invalid.ibkr"),
+            &temp.file("invalid.sqlite"),
+            key
+        )
+        .await
+        .is_err()
+    );
+    assert!(!temp.file("invalid.sqlite").exists());
+    Ok(())
+}

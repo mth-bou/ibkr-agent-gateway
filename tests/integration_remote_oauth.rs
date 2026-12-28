@@ -99,9 +99,9 @@ fn token_id_hash_uses_configured_secret() -> Result<(), Box<dyn std::error::Erro
         OffsetDateTime::now_utc() + Duration::minutes(5),
     )?;
     let mut first_config = remote_oauth::oauth_config();
-    first_config.token_id_hmac_secret = b"first-secret".to_vec();
+    first_config.token_id_hmac_secret = b"first-secret-synthetic-only-0123456789".to_vec();
     let mut second_config = remote_oauth::oauth_config();
-    second_config.token_id_hmac_secret = b"second-secret".to_vec();
+    second_config.token_id_hmac_secret = b"second-secret-synthetic-only-0123456789".to_vec();
 
     let first = validate_bearer_jwt(
         &token,

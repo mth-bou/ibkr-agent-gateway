@@ -1,12 +1,24 @@
 # Contract: Feature Roadmap
 
-| Spec | Name | Must Include | Must Exclude |
-|------|------|--------------|--------------|
-| `001` | Local Read-Only MVP | CP Gateway read backend, fake backend, CLI, local MCP stdio, local scopes, audit recorder/tail | order preview, submit, cancel, remote MCP, sidecar, live trading |
-| `002` | Order Preview + Risk | `OrderIntent`, risk policy, validated order, preview, preview audit | submit, cancel, paper execution, live execution |
-| `003` | Paper Submit + Approval | paper submit/cancel, approval, idempotency, lifecycle | live execution, remote OAuth unless already provided by `004` |
-| `004` | Remote MCP OAuth/OIDC | HTTP MCP, token validation, scopes, audience/issuer, auth metadata | sidecar relay, new broker write behavior |
-| `005` | Sidecar Relay | local sidecar, remote relay, heartbeat, secret isolation | live trading gates unless already provided by `007` |
-| `006` | Provider Compatibility | OpenAI/Anthropic/Cursor/Continue/local inspector compatibility | provider-specific broker logic |
-| `007` | Live Trading Gated | live account allowlist, limits, kill switch, audit retention, explicit config | live enabled by default |
-| `008` | Operations Hardening | observability, audit export, runbooks, packaging | new broker powers |
+**Updated**: 2026-10-23. Specs 001–009 are historical implementation phases;
+their completed local tasks are not certification of the target topology.
+Current package acceptance is tracked in [spec 014](../../014-package-operations/tasks.md).
+Provider and broker evidence remain in [spec 012](../../012-provider-qualification/tasks.md)
+and [spec 013](../../013-broker-paper-qualification/tasks.md).
+
+| Spec | Local implementation | Explicit remaining boundary |
+|------|----------------------|-----------------------------|
+| `001` | Read-only CLI/MCP, fake and CPAPI adapters, scopes and audit | Real broker read smoke |
+| `002` | Non-executable local preview and deterministic risk | No broker commission/margin estimate; unsupported contextual checks are reported |
+| `003` | Paper approval, idempotency, lifecycle and writer adapters | Real authenticated paper qualification |
+| `004` | HTTP MCP, OAuth/JWKS, scopes and protected-resource metadata | Deployed identity provider and remote client qualification |
+| `005` | Historical identity, pairing, heartbeat and relay safety primitives; network extension in 011 | Original primitives alone do not establish a deployed relay |
+| `006` | Local provider schemas/scenarios/snapshots and example configs | No proof of current external provider sessions |
+| `007` | Live gates, policy/writer interfaces, retention and reconciliation | Disabled by default; requires paper and operator qualification |
+| `008` | Local observability, audit export/verification and packaging/runbooks | Target-host operations and incident drills |
+| `009` | Expanded MCP reads, approvals, modify and bracket workflows | Fake support does not imply CPAPI support; real linked brackets remain unavailable |
+| `010` | Correctness regression fixes and documentation reconciliation | Does not authorize live trading or production deployment |
+| `011` | Authenticated read-only relay/daemon, renewal/reconnect, durable revocation and local network/process tests | Target-host TLS/OAuth, actual IBKR/provider access, restore and production load remain unqualified |
+| `012` | Provider profiles, official SDK transport contracts and optional compatibility probe | Actual client/provider sessions and remote identity-provider qualification |
+| `013` | Paper/CPAPI correctness, durable broker tickets and CLI/stdio failure/restart tests | Authenticated broker reads and paper execution qualification |
+| `014` | R056A durable workflow storage, authenticated backups, guarded restore and packaged SDK/CLI tests | R056B installation-specific recovery/load evidence; Windows CI is configured, not locally executed |

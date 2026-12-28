@@ -1,7 +1,10 @@
 //! MCP tool registry.
 
 use super::{
-    schemas::{ToolSchema, object_schema, safe_output_schema},
+    schemas::{
+        ToolSchema, object_schema, object_schema_with_optional, safe_array_output_schema,
+        safe_output_schema,
+    },
     tools::{
         approvals::approvals_create_schema,
         order_groups::{
@@ -23,9 +26,56 @@ use crate::internal::auth::{
     PORTFOLIO_READ, POSITIONS_READ, RISK_READ, SCANNER_READ, ScopeSet, TRANSFERS_READ,
 };
 use crate::internal::domain::{ErrorCode, GatewayError};
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, sync::OnceLock};
 
 static BASE_BROKER_TOOL_SCHEMAS: OnceLock<Vec<ToolSchema>> = OnceLock::new();
+static INPUT_VALIDATORS: OnceLock<Result<BTreeMap<String, jsonschema::Validator>, GatewayError>> =
+    OnceLock::new();
+
+/// Validates a tools/call argument object with cached schemas before dispatch.
+/// External HTTP and file reference resolution is disabled in the validator dependency.
+pub fn validate_tool_arguments(
+    name: &str,
+    arguments: &serde_json::Value,
+) -> Result<(), GatewayError> {
+    let validators = INPUT_VALIDATORS
+        .get_or_init(|| {
+            local_tool_schemas()
+                .into_iter()
+                .map(|tool| {
+                    jsonschema::options()
+                        .should_validate_formats(true)
+                        .build(&tool.input_schema)
+                        .map(|validator| (tool.name, validator))
+                        .map_err(|_| {
+                            GatewayError::new(
+                                ErrorCode::ConfigInvalid,
+                                "MCP input schema could not be compiled",
+                                false,
+                                Some(
+                                    "Repair the gateway tool schema before accepting requests"
+                                        .to_string(),
+                                ),
+                            )
+                        })
+                })
+                .collect()
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    match validators.get(name) {
+        Some(validator) if validator.is_valid(arguments) => Ok(()),
+        _ => Err(GatewayError::new(
+            ErrorCode::ConfigInvalid,
+            "MCP tool arguments do not match the declared input schema",
+            false,
+            Some(
+                "Use the argument names, required fields, and wire types advertised by tools/list"
+                    .to_string(),
+            ),
+        )),
+    }
+}
 
 /// Forbidden generic write-like MCP tool names.
 pub const FORBIDDEN_TOOL_NAMES: &[&str] = &[
@@ -171,8 +221,8 @@ fn base_broker_tool_schemas() -> &'static [ToolSchema] {
             ),
             tool("ibkr_executions_list", ORDERS_READ, &["account_id"]),
             tool("ibkr_limits_status", RISK_READ, &["account_id"]),
-            tool("ibkr_audit_tail", AUDIT_READ, &["limit"]),
-            tool("ibkr_audit_export", AUDIT_EXPORT, &["limit"]),
+            tool("ibkr_audit_tail", AUDIT_READ, &[]),
+            tool("ibkr_audit_export", AUDIT_EXPORT, &[]),
         ]
     })
 }
@@ -203,7 +253,23 @@ fn tool(name: &str, scope: &str, required: &[&str]) -> ToolSchema {
     ToolSchema {
         name: name.to_string(),
         scope: scope.to_string(),
-        input_schema: object_schema(required),
-        output_schema: safe_output_schema(),
+        input_schema: match name {
+            "ibkr_orders_history" => {
+                object_schema_with_optional(required, &["from", "to", "status", "limit"])
+            }
+            "ibkr_audit_tail" | "ibkr_audit_export" => {
+                object_schema_with_optional(required, &["limit"])
+            }
+            _ => object_schema(required),
+        },
+        output_schema: match name {
+            "ibkr_accounts_list"
+            | "ibkr_positions_list"
+            | "ibkr_contracts_search"
+            | "ibkr_historical_bars"
+            | "ibkr_orders_list"
+            | "ibkr_executions_list" => safe_array_output_schema(),
+            _ => safe_output_schema(),
+        },
     }
 }

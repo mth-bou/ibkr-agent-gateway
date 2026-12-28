@@ -117,6 +117,69 @@ fn parse_sidecar_id(sidecar_id: &str) -> Result<SidecarId, GatewayError> {
     })
 }
 
+/// Runs standalone network roles without inheriting a local MCP user's scopes.
+pub async fn network_command(
+    command: &crate::cli::SidecarCommand,
+) -> Option<Result<(), GatewayError>> {
+    use crate::cli::SidecarCommand;
+    use crate::internal::sidecar::network::{
+        config::{DaemonSettings, RelaySettings, load, secret},
+        daemon, server,
+        store::PairingStore,
+    };
+    match command {
+        SidecarCommand::Serve { settings } => Some(
+            async {
+                let settings: RelaySettings = load(settings)?;
+                server::serve(settings, shutdown_signal()).await
+            }
+            .await,
+        ),
+        SidecarCommand::Run { settings } => Some(
+            async {
+                let settings: DaemonSettings = load(settings)?;
+                settings.validate()?;
+                let token = secret(&settings.sidecar_token_env)?;
+                let client = crate::internal::cpapi::ClientPortalClient::new(
+                    settings.local_client_portal_base_url.clone(),
+                    settings.verify_broker_tls,
+                )?;
+                let backend =
+                    std::sync::Arc::new(crate::internal::backend::ClientPortalBackend::new(
+                        client,
+                        std::sync::Arc::new(crate::internal::audit::AuditHmacKey::ephemeral()?),
+                    ));
+                daemon::run(settings, &token, backend, shutdown_signal()).await
+            }
+            .await,
+        ),
+        SidecarCommand::Revoke { settings } => Some(
+            async {
+                let settings: RelaySettings = load(settings)?;
+                PairingStore::open(&settings).await?.revoke().await?;
+                print_output(
+                    true,
+                    "sidecar pairing revoked",
+                    &serde_json::json!({"status":"revoked"}),
+                )
+            }
+            .await,
+        ),
+        _ => None,
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    if let Ok(mut signal) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! { _=signal.recv()=>{}, _=tokio::signal::ctrl_c()=>{} }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::{identity_create, relay_accept};

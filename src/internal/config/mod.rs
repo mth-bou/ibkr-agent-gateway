@@ -22,7 +22,7 @@ pub use order_preview::{OrderPreviewConfig, validate_order_preview_config};
 pub use paper::{PaperTradingConfig, validate_paper_trading_config};
 pub use remote_mcp::{RemoteMcpConfig, validate_remote_mcp_config};
 pub use sidecar::{SidecarConfig, validate_sidecar_config};
-pub use validation::validate_tls_bypass_localhost_only;
+pub use validation::validate_client_portal_url;
 
 /// Local gateway server mode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -153,7 +153,7 @@ impl GatewayConfiguration {
             ));
         }
         if let Some(base_url) = &self.client_portal_base_url {
-            validate_tls_bypass_localhost_only(base_url, self.verify_tls)?;
+            validate_client_portal_url(base_url, self.verify_tls)?;
         }
         validate_market_data_policy(&self.market_data_policy)?;
         validate_audit_retention_config(
@@ -202,20 +202,21 @@ mod tests {
     use super::{
         AccountIdMode, AuditRetentionConfig, AuditStorageConfig, GatewayConfiguration,
         LiveTradingConfig, OrderPreviewConfig, PaperTradingConfig, RemoteMcpConfig, SafetyConfig,
-        ServerMode, SidecarConfig, validate_tls_bypass_localhost_only,
+        ServerMode, SidecarConfig, validate_client_portal_url,
     };
     use crate::internal::auth::{HEALTH_READ, ScopeSet};
     use crate::internal::domain::{BrokerBackendKind, ErrorCode, MarketDataPolicy};
     use url::Url;
 
     #[test]
-    fn permits_tls_bypass_for_localhost() {
+    fn rejects_tls_bypass_for_localhost() {
         let parsed = Url::parse("https://localhost:5000/v1/api");
         let Ok(url) = parsed else {
             unreachable!("static localhost URL should parse");
         };
 
-        assert!(validate_tls_bypass_localhost_only(&url, false).is_ok());
+        assert!(validate_client_portal_url(&url, false).is_err());
+        assert!(validate_client_portal_url(&url, true).is_ok());
     }
 
     #[test]
@@ -225,7 +226,7 @@ mod tests {
             unreachable!("static remote URL should parse");
         };
 
-        let error = validate_tls_bypass_localhost_only(&url, false);
+        let error = validate_client_portal_url(&url, false);
         let Err(error) = error else {
             unreachable!("remote TLS bypass should fail");
         };
@@ -248,7 +249,7 @@ mod tests {
             bind_address: "127.0.0.1:8080".to_string(),
             broker_backend: BrokerBackendKind::ClientPortalGateway,
             client_portal_base_url: Some(base_url),
-            verify_tls: false,
+            verify_tls: true,
             keepalive_interval_seconds: 60,
             audit_storage: AuditStorageConfig::Sqlite {
                 storage: "sqlite://ibkr-agent.db".to_string(),

@@ -36,11 +36,12 @@ async fn mcp_live_submit_uses_server_side_state_and_replays_idempotency()
     let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
     writer.append_order_preview(&preview, &order).await?;
     let mut approval_service = ApprovalService::default();
-    let approval = approval_service.create_approval(
+    let approval = approval_service.create_for(
         order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
+        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveSubmit,
     );
     writer.append_approval(&approval).await?;
     let context = live_context(&writer, account.clone())?;
@@ -103,11 +104,12 @@ async fn mcp_live_submit_uses_preview_instrument_context_for_policy()
     let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
     writer.append_order_preview(&preview, &order).await?;
     let mut approval_service = ApprovalService::default();
-    let approval = approval_service.create_approval(
+    let approval = approval_service.create_for(
         order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
+        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveSubmit,
     );
     writer.append_approval(&approval).await?;
 
@@ -182,6 +184,13 @@ async fn mcp_live_cancel_keeps_pending_cancel_in_backlog() -> Result<(), Box<dyn
     let payload = handle_live_cancel(&context, &scopes, &args).await?;
 
     assert_eq!(payload["status"], "pending_cancel");
+    let usd = ibkr_agent_gateway::testing::domain::CurrencyCode::new("USD").ok_or("USD")?;
+    let counts = writer
+        .live_rate_counts_with_session_currency(&account, Some(300), Some(&usd))
+        .await?;
+    assert_eq!(counts.submitted_in_session, 0);
+    assert_eq!(counts.submitted_in_window, 0);
+    assert!(counts.session_notional.is_none());
     let pending_live_orders = writer.pending_live_orders().await?;
     assert_eq!(pending_live_orders.len(), 1);
     assert_eq!(
@@ -211,11 +220,14 @@ async fn mcp_live_modify_uses_live_gates_and_replays_idempotency()
         .append_order_preview(&preview, &replacement_order)
         .await?;
     let mut approval_service = ApprovalService::default();
-    let approval = approval_service.create_approval(
+    let approval = approval_service.create_for(
         replacement_order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
+        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveModify(
+            BrokerOrderId::from_static("live-order-1"),
+        ),
     );
     writer.append_approval(&approval).await?;
     let context = live_context(&writer, account.clone())?;
@@ -259,11 +271,14 @@ async fn mcp_live_modify_invalid_changes_do_not_poison_idempotency_key()
         .append_order_preview(&preview, &replacement_order)
         .await?;
     let mut approval_service = ApprovalService::default();
-    let approval = approval_service.create_approval(
+    let approval = approval_service.create_for(
         replacement_order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
+        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveModify(
+            BrokerOrderId::from_static("live-order-validate-first"),
+        ),
     );
     writer.append_approval(&approval).await?;
     let context = live_context(&writer, account.clone())?;
@@ -307,11 +322,12 @@ async fn mcp_live_submit_uses_audit_backed_rate_counters() -> Result<(), Box<dyn
     let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
     writer.append_order_preview(&preview, &order).await?;
     let mut approval_service = ApprovalService::default();
-    let approval = approval_service.create_approval(
+    let approval = approval_service.create_for(
         order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
+        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveSubmit,
     );
     writer.append_approval(&approval).await?;
     let prior_lifecycle = LiveOrderLifecycleRecord {
@@ -373,11 +389,12 @@ async fn mcp_live_submit_uses_audit_backed_session_notional()
     let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
     writer.append_order_preview(&preview, &order).await?;
     let mut approval_service = ApprovalService::default();
-    let approval = approval_service.create_approval(
+    let approval = approval_service.create_for(
         order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
+        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveSubmit,
     );
     writer.append_approval(&approval).await?;
     let Some(currency) = CurrencyCode::new("USD") else {
@@ -547,7 +564,7 @@ impl LiveOrderWriter for PendingCancelWriter {
 
     async fn modify_live(
         &self,
-        _account_id: &AccountId,
+        _account_id: &ValidatedOrder,
         _broker_order_id: &BrokerOrderId,
         _changes: &OrderModifyFields,
         _idempotency_key: &IdempotencyKey,
@@ -559,4 +576,127 @@ impl LiveOrderWriter for PendingCancelWriter {
             None,
         ))
     }
+}
+
+struct BlockingFirstWriter {
+    calls: std::sync::atomic::AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl LiveOrderWriter for BlockingFirstWriter {
+    async fn submit_live(
+        &self,
+        order: &ValidatedOrder,
+        key: &IdempotencyKey,
+    ) -> Result<LiveSubmitReceipt, GatewayError> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        LocalCandidateLiveWriter.submit_live(order, key).await
+    }
+    async fn cancel_live(
+        &self,
+        account: &AccountId,
+        order: &BrokerOrderId,
+        key: &IdempotencyKey,
+    ) -> Result<LiveCancelReceipt, GatewayError> {
+        LocalCandidateLiveWriter
+            .cancel_live(account, order, key)
+            .await
+    }
+    async fn modify_live(
+        &self,
+        account: &ValidatedOrder,
+        order: &BrokerOrderId,
+        changes: &OrderModifyFields,
+        key: &IdempotencyKey,
+    ) -> Result<LiveModifyReceipt, GatewayError> {
+        LocalCandidateLiveWriter
+            .modify_live(account, order, changes, key)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn concurrent_submits_cannot_share_one_approval() -> Result<(), Box<dyn std::error::Error>> {
+    let audit =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let request = live::live_submit_request()?;
+    let preview = create_order_preview(&request.order, AuditEventId::new(), None, None)?;
+    audit.append_order_preview(&preview, &request.order).await?;
+    audit.append_approval(&request.approval).await?;
+    let writer = BlockingFirstWriter {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    };
+    let context = live_context_with_live_writer(&audit, request.order.account_id.clone(), &writer)?;
+    let scopes = ScopeSet::local_with_live([ORDERS_LIVE_SUBMIT])?;
+    let first_args = serde_json::json!({"account_id":request.order.account_id.as_str(), "preview_id":request.order.preview_id.as_uuid().to_string(), "approval_id":request.approval.approval_id.as_uuid().to_string(), "idempotency_key":"first-reservation"});
+    let mut second_args = first_args.clone();
+    second_args["idempotency_key"] = serde_json::json!("second-reservation");
+    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(handle_live_submit(&context, &scopes, &first_args), async {
+            writer.entered.notified().await;
+            let result = handle_live_submit(&context, &scopes, &second_args).await;
+            writer.release.notify_one();
+            result
+        })
+    })
+    .await?;
+    first?;
+    assert_eq!(
+        second.err().map(|error| error.code),
+        Some(ErrorCode::ApprovalConsumed)
+    );
+    assert_eq!(writer.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_live_writes_with_distinct_approvals_cannot_race_account_limits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let audit =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let request = live::live_submit_request()?;
+    let preview = create_order_preview(&request.order, AuditEventId::new(), None, None)?;
+    audit.append_order_preview(&preview, &request.order).await?;
+    audit.append_approval(&request.approval).await?;
+    let mut second_approval = request.approval.clone();
+    second_approval.approval_id = ibkr_agent_gateway::testing::approval::ApprovalId::new();
+    audit.append_approval(&second_approval).await?;
+    let writer = BlockingFirstWriter {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    };
+    let context = live_context_with_live_writer(&audit, request.order.account_id.clone(), &writer)?;
+    let scopes = ScopeSet::local_with_live([ORDERS_LIVE_SUBMIT])?;
+    let first_args = serde_json::json!({"account_id":request.order.account_id.as_str(),"preview_id":request.order.preview_id.as_uuid().to_string(),"approval_id":request.approval.approval_id.as_uuid().to_string(),"idempotency_key":"account-one"});
+    let mut second_args = first_args.clone();
+    second_args["approval_id"] =
+        serde_json::json!(second_approval.approval_id.as_uuid().to_string());
+    second_args["idempotency_key"] = serde_json::json!("account-two");
+    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(handle_live_submit(&context, &scopes, &first_args), async {
+            writer.entered.notified().await;
+            let result = handle_live_submit(&context, &scopes, &second_args).await;
+            writer.release.notify_one();
+            result
+        })
+    })
+    .await?;
+    first?;
+    assert_eq!(
+        second.err().map(|error| error.code),
+        Some(ErrorCode::LiveLimitRefused)
+    );
+    assert_eq!(writer.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Once the first receipt commits, a retry can acquire ownership and evaluate fresh counters.
+    handle_live_submit(&context, &scopes, &second_args).await?;
+    assert_eq!(writer.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    Ok(())
 }

@@ -4,7 +4,10 @@ Scopes are explicit gateway permissions. Local scopes are loaded from
 configuration or test harnesses; remote MCP scopes are granted only after OAuth
 token validation and intersection with `remote_mcp.allowed_scopes`.
 
-IBKR broker authentication is separate from gateway scopes.
+IBKR broker authentication is separate from gateway scopes. Scope grant and
+tool discovery authorize an interface; they do not establish broker entitlement
+or adapter support. CPAPI tools without a verified adapter refuse even when the
+scope is granted, while fake backends can still return fixtures for tests.
 
 ## Read Scopes
 
@@ -53,6 +56,14 @@ The local scope-set constructors enforce a tier hierarchy:
 - `ScopeSet::local_with_live` accepts every local scope, including live ones.
   Remote OAuth contexts use this constructor to preserve the historical wide
   remote scope surface.
+
+## Local Operator Kill-Switch Commands
+
+`kill-switch status` requires `ibkr:health:read`; `kill-switch open --reason ...`
+requires `ibkr:orders:live:submit`; `kill-switch close --reason ...` requires
+`ibkr:orders:live:cancel`. Opening also requires enabled live configuration.
+These are local CLI operator commands, not a new MCP control tool. MCP's
+`ibkr_kill_switch_status` reads the same durable state.
 
 ## MCP Tool Mapping
 

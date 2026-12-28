@@ -62,6 +62,43 @@ pub fn run_risk_checks(intent: &OrderIntent, policy: &RiskPolicy) -> RiskDecisio
         ));
     }
 
+    let contract_currency = match &intent.contract {
+        OrderContractInput::Query { currency, .. } => Some(currency),
+        OrderContractInput::ContractId { .. } => None,
+    };
+    let mut price_currency = contract_currency;
+    for price in [
+        &intent.limit_price,
+        &intent.stop_price,
+        &intent.trailing_amount,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if price.amount <= Decimal::ZERO {
+            refusals.push(refusal(
+                "ORDER_PRICE_INVALID",
+                "Order prices must be positive",
+                "Provide positive prices",
+            ));
+        }
+        if price_currency.is_some_and(|currency| currency != &price.currency) {
+            refusals.push(refusal(
+                "ORDER_CURRENCY_MISMATCH",
+                "Order currencies do not match",
+                "Use the contract trading currency",
+            ));
+        }
+        price_currency = Some(&price.currency);
+        if price.amount.checked_mul(intent.quantity.value).is_none() {
+            refusals.push(refusal(
+                "ORDER_NOTIONAL_OVERFLOW",
+                "Order notional exceeds decimal precision",
+                "Reduce quantity or price",
+            ));
+        }
+    }
+
     match intent.order_type {
         PreviewOrderType::Limit => {
             if intent.limit_price.is_none() {
@@ -109,11 +146,15 @@ pub fn run_risk_checks(intent: &OrderIntent, policy: &RiskPolicy) -> RiskDecisio
                     "Trailing amount must be positive",
                     "Use a positive trailing amount",
                 )),
-                (None, Some(percent)) if percent <= Decimal::ZERO => refusals.push(refusal(
-                    "ORDER_TRAILING_OFFSET_INVALID",
-                    "Trailing percent must be positive",
-                    "Use a positive trailing percent",
-                )),
+                (None, Some(percent))
+                    if percent <= Decimal::ZERO || percent >= Decimal::from(100) =>
+                {
+                    refusals.push(refusal(
+                        "ORDER_TRAILING_OFFSET_INVALID",
+                        "Trailing percent must be greater than zero and less than 100",
+                        "Use a positive trailing percent",
+                    ))
+                }
                 _ => {}
             }
         }
@@ -124,19 +165,55 @@ pub fn run_risk_checks(intent: &OrderIntent, policy: &RiskPolicy) -> RiskDecisio
         )),
     }
 
-    if let (Some(limit_price), Some(max_notional)) = (&intent.limit_price, &policy.max_notional) {
-        let notional = limit_price.amount * intent.quantity.value;
-        if notional > max_notional.amount {
+    if let Some(max_notional) = &policy.max_notional {
+        if let Some(price) = intent.limit_price.as_ref() {
+            if price.currency != max_notional.currency {
+                refusals.push(refusal(
+                    "ORDER_CURRENCY_MISMATCH",
+                    "Notional policy currency differs from price currency",
+                    "Use a policy in the contract trading currency",
+                ));
+            } else if price
+                .amount
+                .checked_mul(intent.quantity.value)
+                .is_some_and(|notional| notional > max_notional.amount)
+            {
+                refusals.push(refusal(
+                    "ORDER_NOTIONAL_LIMIT_REFUSED",
+                    "Estimated notional exceeds preview policy maximum",
+                    "Reduce quantity or price",
+                ));
+            }
+        } else {
             refusals.push(refusal(
-                "ORDER_NOTIONAL_LIMIT_REFUSED",
-                "Estimated notional exceeds preview policy maximum",
-                "Reduce quantity or price",
+                "ORDER_NOTIONAL_UNAVAILABLE",
+                "Configured notional limit requires a limit price",
+                "Use a limit or stop-limit order",
             ));
         }
-        if limit_price.currency != max_notional.currency {
+    }
+
+    for (enabled, code, message) in [
+        (
+            policy.max_order_count_per_window.is_some(),
+            "ORDER_FREQUENCY_NOT_EVALUATED",
+            "Preview risk checks do not have submission history; frequency was not evaluated",
+        ),
+        (
+            policy.requires_market_data_freshness,
+            "ORDER_FRESHNESS_NOT_EVALUATED",
+            "Preview risk checks do not have market data; freshness was not evaluated",
+        ),
+        (
+            policy.requires_approval_for_preview,
+            "ORDER_APPROVAL_NOT_EVALUATED",
+            "Preview risk checks do not have approval context; approval was not evaluated",
+        ),
+    ] {
+        if enabled {
             warnings.push(RiskWarning {
-                code: "ORDER_NOTIONAL_CURRENCY_MISMATCH".to_string(),
-                message: "Notional limit currency differs from limit price currency".to_string(),
+                code: code.to_string(),
+                message: message.to_string(),
             });
         }
     }

@@ -15,10 +15,11 @@ use crate::internal::domain::{
 use crate::internal::orders::{IdempotencyKey, LiveOrderLifecycleRecord, LiveOrderLifecycleStatus};
 use serde::{Deserialize, Serialize};
 use sqlx_core::{Error as SqlxError, query::query, row::Row};
-use sqlx_sqlite::{SqlitePool, SqlitePoolOptions};
+use sqlx_sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
 use std::mem;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tracing::{error, warn};
 
 /// SQLite-backed audit writer.
@@ -34,9 +35,8 @@ use tracing::{error, warn};
 /// [`tail`](Self::tail) verification call (see [`tail_verified`](Self::tail_verified)).
 #[derive(Clone)]
 pub struct SqliteAuditWriter {
-    pool: SqlitePool,
-    audit_hmac_key: Arc<AuditHmacKey>,
-    last_chain_hash: Arc<Mutex<String>>,
+    pub(super) pool: SqlitePool,
+    pub(super) audit_hmac_key: Arc<AuditHmacKey>,
 }
 
 /// Persisted order preview bound to the validated order it authorized.
@@ -135,58 +135,141 @@ pub struct OrderIdempotencyRecoveryContext {
 }
 
 impl SqliteAuditWriter {
+    #[cfg(test)]
+    pub(crate) fn test_pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    pub(super) fn snapshot_reader(pool: SqlitePool, audit_hmac_key: Arc<AuditHmacKey>) -> Self {
+        Self {
+            pool,
+            audit_hmac_key,
+        }
+    }
+    /// Derives the audit-safe account identity without exposing key material.
+    pub fn compute_account_id_hash(
+        &self,
+        account_id: &str,
+    ) -> Result<crate::internal::domain::AccountIdHash, GatewayError> {
+        self.audit_hmac_key.compute_account_id_hash(account_id)
+    }
+
+    /// Reads the durable operator gate. Missing state always means closed.
+    pub async fn live_kill_switch(
+        &self,
+    ) -> Result<crate::internal::orders::KillSwitch, GatewayError> {
+        let row = query(
+            "SELECT payload_json FROM gateway_controls WHERE control_name = 'live_kill_switch'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| map_audit_error(err, "read live kill switch"))?;
+        match row {
+            None => Ok(crate::internal::orders::KillSwitch::closed(
+                crate::internal::domain::LocalUserId::from_static("gateway"),
+                "not enabled by an operator",
+            )),
+            Some(row) => {
+                let payload: String = row
+                    .try_get("payload_json")
+                    .map_err(|err| map_audit_error(err, "decode live kill switch"))?;
+                serde_json::from_str(&payload).map_err(|_| {
+                    GatewayError::new(
+                        ErrorCode::AuditWriteFailed,
+                        "Invalid durable live kill switch",
+                        false,
+                        None,
+                    )
+                })
+            }
+        }
+    }
+
+    /// Updates the operator gate shared by every process using this database.
+    pub async fn set_live_kill_switch(
+        &self,
+        value: &crate::internal::orders::KillSwitch,
+    ) -> Result<(), GatewayError> {
+        if value.is_open() {
+            self.ensure_workflow_writes_allowed().await?;
+        }
+        let payload = serialize_audit_payload(value, "serialize live kill switch")?;
+        query("INSERT INTO gateway_controls (control_name, payload_json) VALUES ('live_kill_switch', ?1) ON CONFLICT(control_name) DO UPDATE SET payload_json = excluded.payload_json")
+            .bind(payload).execute(&self.pool).await.map_err(|err| map_audit_error(err, "set live kill switch"))?;
+        Ok(())
+    }
+
     /// Opens a SQLite audit writer and ensures the schema exists.
     ///
-    /// The connection is configured for WAL journalling and `NORMAL`
-    /// synchronous mode to reduce per-write fsync latency. WAL is durable
-    /// across OS crashes; the trade-off versus `FULL` is that a hardware
-    /// power-cut can cost the last in-flight transaction, which is
-    /// acceptable for a local audit log.
+    /// Every pooled connection uses WAL and FULL commit synchronization for
+    /// durable approval, idempotency and control state. In-memory databases
+    /// remain nonpersistent. Filesystem and hardware durability are external.
     pub async fn connect(
         database_url: &str,
         audit_hmac_key: Arc<AuditHmacKey>,
     ) -> Result<Self, GatewayError> {
+        let options = database_url
+            .parse::<SqliteConnectOptions>()
+            .map_err(|err| map_audit_error(err, "parse audit SQLite options"))?
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Full);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect(database_url)
+            .connect_with(options)
             .await
             .map_err(|err| map_audit_error(err, "open audit sqlite pool"))?;
 
-        query("PRAGMA journal_mode = WAL")
-            .execute(&pool)
+        let mut schema = pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
-            .map_err(|err| map_audit_error(err, "set journal_mode=WAL"))?;
-        query("PRAGMA synchronous = NORMAL")
-            .execute(&pool)
-            .await
-            .map_err(|err| map_audit_error(err, "set synchronous=NORMAL"))?;
-
+            .map_err(|e| map_audit_error(e, "begin schema upgrade"))?;
         query(include_str!("migrations/0001_audit_events.sql"))
-            .execute(&pool)
+            .execute(&mut *schema)
             .await
             .map_err(|err| map_audit_error(err, "apply audit schema migration"))?;
         query(include_str!("migrations/0002_paper_orders.sql"))
-            .execute(&pool)
+            .execute(&mut *schema)
             .await
             .map_err(|err| map_audit_error(err, "apply order workflow schema migration"))?;
         query(include_str!(
             "migrations/0003_live_orders_reconciliation.sql"
         ))
-        .execute(&pool)
+        .execute(&mut *schema)
         .await
         .map_err(|err| map_audit_error(err, "apply live reconciliation schema migration"))?;
         query(include_str!("migrations/0004_order_groups.sql"))
-            .execute(&pool)
+            .execute(&mut *schema)
             .await
             .map_err(|err| map_audit_error(err, "apply order group schema migration"))?;
-        ensure_order_idempotency_columns(&pool).await?;
+        query(include_str!("migrations/0005_approval_reservations.sql"))
+            .execute(&mut *schema)
+            .await
+            .map_err(|err| map_audit_error(err, "apply approval reservation migration"))?;
+        query(include_str!("migrations/0006_gateway_controls.sql"))
+            .execute(&mut *schema)
+            .await
+            .map_err(|err| map_audit_error(err, "apply runtime control migration"))?;
+        query(include_str!(
+            "migrations/0007_live_execution_reservations.sql"
+        ))
+        .execute(&mut *schema)
+        .await
+        .map_err(|err| map_audit_error(err, "apply live execution reservation migration"))?;
+        query(include_str!("migrations/0008_broker_order_tickets.sql"))
+            .execute(&mut *schema)
+            .await
+            .map_err(|err| map_audit_error(err, "apply broker ticket migration"))?;
+        ensure_order_idempotency_columns(&mut schema).await?;
+        schema
+            .commit()
+            .await
+            .map_err(|e| map_audit_error(e, "commit schema upgrade"))?;
 
-        let last_chain_hash = load_last_chain_hash(&pool).await?;
+        load_last_chain_hash(&pool).await?;
 
         Ok(Self {
             pool,
             audit_hmac_key,
-            last_chain_hash: Arc::new(Mutex::new(last_chain_hash)),
         })
     }
 
@@ -198,6 +281,22 @@ impl SqliteAuditWriter {
     /// that binds it to the previous row so deletions or reorderings become
     /// detectable on tail verification.
     pub async fn append(&self, event: &AuditEvent) -> Result<(), GatewayError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|err| map_audit_error(err, "begin audit append transaction"))?;
+        self.append_in(&mut tx, event).await?;
+        tx.commit()
+            .await
+            .map_err(|e| map_audit_error(e, "commit audit append transaction"))
+    }
+
+    async fn append_in(
+        &self,
+        connection: &mut sqlx_sqlite::SqliteConnection,
+        event: &AuditEvent,
+    ) -> Result<(), GatewayError> {
         let event = scrub_event_for_persistence(event);
         let event = &event;
         let payload = serde_json::to_string(event).map_err(|err| {
@@ -215,55 +314,66 @@ impl SqliteAuditWriter {
             )
         })?;
 
-        let mut last_chain_hash = self.last_chain_hash.lock().await;
-        query("BEGIN IMMEDIATE")
-            .execute(&self.pool)
-            .await
-            .map_err(|err| map_audit_error(err, "begin audit append transaction"))?;
-
-        let current_chain_hash = match load_last_chain_hash(&self.pool).await {
-            Ok(value) => value,
-            Err(error) => {
-                rollback_audit_transaction(&self.pool).await;
-                return Err(error);
-            }
-        };
-        let chain_hash = match compute_chain_hash(
+        let current_chain_hash = load_last_chain_hash(&mut *connection).await?;
+        let chain_hash = compute_chain_hash(
             &self.audit_hmac_key,
             &current_chain_hash,
             event.event_id.as_uuid().to_string().as_str(),
             &payload,
-        ) {
-            Ok(value) => value,
-            Err(error) => {
-                rollback_audit_transaction(&self.pool).await;
-                return Err(error);
-            }
-        };
-
-        if let Err(error) = query(
-            "INSERT INTO audit_events (event_id, event_type, timestamp, payload_json, chain_hash) VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .bind(event.event_id.as_uuid().to_string())
-        .bind(event.event_type.as_str())
-        .bind(event.timestamp.unix_timestamp())
-        .bind(payload)
-        .bind(&chain_hash)
-        .execute(&self.pool)
-        .await
-        {
-            rollback_audit_transaction(&self.pool).await;
-            return Err(map_audit_error(error, "insert audit event"));
-        }
-
-        if let Err(error) = query("COMMIT").execute(&self.pool).await {
-            rollback_audit_transaction(&self.pool).await;
-            return Err(map_audit_error(error, "commit audit append transaction"));
-        }
-
-        *last_chain_hash = chain_hash;
-
+        )?;
+        query("INSERT INTO audit_events (event_id, event_type, timestamp, payload_json, chain_hash) VALUES (?1, ?2, ?3, ?4, ?5)")
+            .bind(event.event_id.as_uuid().to_string())
+            .bind(event.event_type.as_str())
+            .bind(event.timestamp.unix_timestamp())
+            .bind(payload).bind(&chain_hash)
+            .execute(&mut *connection).await
+            .map_err(|err| map_audit_error(err, "insert audit event"))?;
         Ok(())
+    }
+
+    /// Commit the observed transition and its audit event only if the polled row still matches.
+    pub(crate) async fn record_poll(
+        &self,
+        pending: &PendingLiveOrderRecord,
+        status: LiveOrderLifecycleStatus,
+        event: Option<&AuditEvent>,
+    ) -> Result<bool, GatewayError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| map_audit_error(e, "begin reconciliation"))?;
+        let statement = if status.is_terminal() {
+            query(
+                "DELETE FROM live_orders_pending WHERE account_id=?1 AND broker_order_id=?2 AND last_status=?3 AND last_polled_at=?4",
+            )
+        } else {
+            query(
+                "UPDATE live_orders_pending SET last_status=?5,last_polled_at=unixepoch() WHERE account_id=?1 AND broker_order_id=?2 AND last_status=?3 AND last_polled_at=?4",
+            )
+        };
+        let mut statement = statement
+            .bind(pending.account_id.as_str())
+            .bind(pending.broker_order_id.as_str())
+            .bind(live_status_name(pending.last_status))
+            .bind(pending.last_polled_at);
+        if !status.is_terminal() {
+            statement = statement.bind(live_status_name(status));
+        }
+        let result = statement
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_audit_error(e, "apply reconciliation"))?;
+        if result.rows_affected() != 1 {
+            return Ok(false);
+        }
+        if let Some(event) = event {
+            self.append_in(&mut tx, event).await?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| map_audit_error(e, "commit reconciliation"))?;
+        Ok(true)
     }
 
     /// Returns recent audit events, newest first.
@@ -310,111 +420,100 @@ impl SqliteAuditWriter {
         &self,
         request: AuditTailRequest,
     ) -> Result<AuditTail, GatewayError> {
-        let limit = i64::from(request.normalized_limit());
-        let rows = query(
-            "SELECT sequence_id, event_id, payload_json, chain_hash FROM audit_events ORDER BY sequence_id ASC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|err| map_audit_error(err, "tail audit events for verification"))?;
-
-        let mut prev = String::new();
-        let mut records: Vec<AuditTailRecord> = Vec::with_capacity(rows.len());
-        for row in rows {
-            let sequence_id = row
-                .try_get::<i64, _>("sequence_id")
-                .map_err(|err| map_audit_error(err, "decode audit sequence_id"))?;
-            let event_id = row
-                .try_get::<String, _>("event_id")
-                .map_err(|err| map_audit_error(err, "decode audit event_id"))?;
-            let payload_json = row
-                .try_get::<String, _>("payload_json")
-                .map_err(|err| map_audit_error(err, "decode audit payload_json"))?;
-            let stored_chain_hash = row
-                .try_get::<String, _>("chain_hash")
-                .map_err(|err| map_audit_error(err, "decode audit chain_hash"))?;
-
-            let expected =
-                compute_chain_hash(&self.audit_hmac_key, &prev, &event_id, &payload_json)?;
-            if expected != stored_chain_hash {
-                warn!(
-                    target: "audit",
-                    sequence_id,
-                    "audit chain hash mismatch — log may have been tampered with"
-                );
-                return Err(GatewayError::new(
-                    ErrorCode::AuditWriteFailed,
-                    "Audit chain hash mismatch detected",
-                    false,
-                    Some("Investigate the audit storage for tampering".to_string()),
-                ));
-            }
-
-            let event = serde_json::from_str::<AuditEvent>(&payload_json).map_err(|err| {
-                error!(
-                    target: "audit",
-                    error = %err,
-                    sequence_id,
-                    "failed to deserialize audit event"
-                );
+        let limit = request.normalized_limit() as usize;
+        let mut recent = std::collections::VecDeque::with_capacity(limit);
+        let report = self
+            .scan_chain(|sequence_id, payload| {
+                if recent.len() == limit {
+                    recent.pop_front();
+                }
+                recent.push_back((sequence_id, payload));
+            })
+            .await?;
+        if !report.chain_valid {
+            return Err(GatewayError::new(
+                ErrorCode::AuditWriteFailed,
+                "Audit chain hash mismatch detected",
+                false,
+                Some("Investigate the audit storage for tampering".to_string()),
+            ));
+        }
+        let mut events = Vec::with_capacity(recent.len());
+        for (sequence_id, payload) in recent.into_iter().rev() {
+            let event = serde_json::from_str(&payload).map_err(|_| {
                 GatewayError::new(
                     ErrorCode::AuditWriteFailed,
                     "Failed to deserialize audit event",
-                    true,
-                    Some("Inspect local audit storage".to_string()),
+                    false,
+                    None,
                 )
             })?;
-            records.push(AuditTailRecord { sequence_id, event });
-            prev = stored_chain_hash;
+            events.push(AuditTailRecord { sequence_id, event });
         }
-
-        let take = usize::try_from(limit.max(0)).unwrap_or(records.len());
-        records.reverse();
-        records.truncate(take);
-        Ok(AuditTail { events: records })
+        Ok(AuditTail { events })
     }
 
     /// Verifies the entire audit HMAC chain without returning event payloads.
     pub async fn verify_chain(&self) -> Result<AuditChainVerifyReport, GatewayError> {
-        let rows = query(
-            "SELECT sequence_id, event_id, payload_json, chain_hash FROM audit_events ORDER BY sequence_id ASC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|err| map_audit_error(err, "load audit events for chain verification"))?;
+        self.scan_chain(|_, _| {}).await
+    }
 
+    async fn scan_chain(
+        &self,
+        mut visit: impl FnMut(i64, String),
+    ) -> Result<AuditChainVerifyReport, GatewayError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_audit_error(err, "begin audit verification"))?;
+        let mut after: Option<i64> = None;
         let mut prev = String::new();
         let mut events_scanned = 0usize;
-        for row in rows {
-            events_scanned += 1;
-            let sequence_id = row
-                .try_get::<i64, _>("sequence_id")
-                .map_err(|err| map_audit_error(err, "decode audit sequence_id"))?;
-            let event_id = row
-                .try_get::<String, _>("event_id")
-                .map_err(|err| map_audit_error(err, "decode audit event_id"))?;
-            let payload_json = row
-                .try_get::<String, _>("payload_json")
-                .map_err(|err| map_audit_error(err, "decode audit payload_json"))?;
-            let stored_chain_hash = row
-                .try_get::<String, _>("chain_hash")
-                .map_err(|err| map_audit_error(err, "decode audit chain_hash"))?;
-            let expected =
-                compute_chain_hash(&self.audit_hmac_key, &prev, &event_id, &payload_json)?;
-            if expected != stored_chain_hash {
-                warn!(
-                    target: "audit",
-                    sequence_id,
-                    "audit chain hash mismatch detected during verification"
-                );
-                return Ok(AuditChainVerifyReport {
-                    events_scanned,
-                    chain_valid: false,
-                    first_break_at_sequence: Some(sequence_id),
-                    first_break_event_id: Some(event_id),
-                });
+        loop {
+            // A fixed read snapshot and bounded keyset batches avoid loading the
+            // entire retained audit history into memory.
+            let rows = query(verification_page_sql(after))
+                .bind(after)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|err| map_audit_error(err, "read audit verification batch"))?;
+            if rows.is_empty() {
+                break;
             }
-            prev = stored_chain_hash;
+            for row in rows {
+                events_scanned += 1;
+                let sequence_id = row
+                    .try_get::<i64, _>("sequence_id")
+                    .map_err(|err| map_audit_error(err, "decode audit sequence_id"))?;
+                let event_id = row
+                    .try_get::<String, _>("event_id")
+                    .map_err(|err| map_audit_error(err, "decode audit event_id"))?;
+                let payload_json = row
+                    .try_get::<String, _>("payload_json")
+                    .map_err(|err| map_audit_error(err, "decode audit payload_json"))?;
+                let stored_chain_hash = row
+                    .try_get::<String, _>("chain_hash")
+                    .map_err(|err| map_audit_error(err, "decode audit chain_hash"))?;
+                let expected =
+                    compute_chain_hash(&self.audit_hmac_key, &prev, &event_id, &payload_json)?;
+                if expected != stored_chain_hash {
+                    warn!(
+                        target: "audit",
+                        sequence_id,
+                        "audit chain hash mismatch detected during verification"
+                    );
+                    return Ok(AuditChainVerifyReport {
+                        events_scanned,
+                        chain_valid: false,
+                        first_break_at_sequence: Some(sequence_id),
+                        first_break_event_id: Some(event_id),
+                    });
+                }
+                visit(sequence_id, payload_json);
+                prev = stored_chain_hash;
+                after = Some(sequence_id);
+            }
         }
 
         Ok(AuditChainVerifyReport {
@@ -763,6 +862,25 @@ impl SqliteAuditWriter {
         request_hash: &str,
         recovery_context: Option<&OrderIdempotencyRecoveryContext>,
     ) -> Result<(), GatewayError> {
+        self.insert_order_pending_with_approvals(
+            idempotency_key,
+            request_hash,
+            recovery_context,
+            &[],
+        )
+        .await
+    }
+
+    /// Atomically reserves each one-use approval and records the pending writer.
+    /// Reservations survive crashes and ambiguous broker failures. They are released
+    /// only when validation proves that the writer was never reached.
+    pub async fn insert_order_pending_with_approvals(
+        &self,
+        idempotency_key: &IdempotencyKey,
+        request_hash: &str,
+        recovery_context: Option<&OrderIdempotencyRecoveryContext>,
+        approvals: &[ApprovalRecord],
+    ) -> Result<(), GatewayError> {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let payload_json = match recovery_context {
             Some(context) => {
@@ -770,36 +888,137 @@ impl SqliteAuditWriter {
             }
             None => "{}".to_string(),
         };
-        query(
-            "INSERT INTO order_idempotency_records (idempotency_key, request_hash, result_hash, created_at, payload_json, status, updated_at, failure_json) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, NULL)",
-        )
-        .bind(idempotency_key.as_str())
-        .bind(request_hash)
-        .bind(now)
-        .bind(payload_json)
-        .bind("pending_writer")
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(|err| map_audit_error(err, "insert pending order idempotency record"))?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|err| map_audit_error(err, "begin approval reservation"))?;
+        if query("SELECT 1 FROM gateway_controls WHERE control_name = 'restoration_quarantine'")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| map_audit_error(err, "read restoration quarantine"))?
+            .is_some()
+        {
+            return Err(super::state_backup::quarantine_error());
+        }
+        for approval in approvals {
+            let row = query("SELECT status, expires_at, account_id_hash FROM approval_records WHERE approval_id = ?1")
+                .bind(approval.approval_id.as_uuid().to_string()).fetch_optional(&mut *tx).await
+                .map_err(|err| map_audit_error(err, "load approval for reservation"))?;
+            let Some(row) = row else {
+                return Err(approval_reservation_error());
+            };
+            let status: String = row
+                .try_get("status")
+                .map_err(|err| map_audit_error(err, "decode approval status"))?;
+            let expires_at: i64 = row
+                .try_get("expires_at")
+                .map_err(|err| map_audit_error(err, "decode approval expiry"))?;
+            let account_hash: String = row
+                .try_get("account_id_hash")
+                .map_err(|err| map_audit_error(err, "decode approval account"))?;
+            if status != "approved"
+                || expires_at <= now
+                || account_hash
+                    != self
+                        .audit_hmac_key
+                        .compute_account_id_hash(approval.account_id.as_str())?
+                        .as_str()
+            {
+                return Err(approval_reservation_error());
+            }
+            let inserted = query("INSERT OR IGNORE INTO approval_reservations (approval_id, idempotency_key, reserved_at) VALUES (?1, ?2, ?3)")
+                .bind(approval.approval_id.as_uuid().to_string()).bind(idempotency_key.as_str()).bind(now)
+                .execute(&mut *tx).await.map_err(|err| map_audit_error(err, "reserve one-use approval"))?;
+            if inserted.rows_affected() != 1 {
+                return Err(approval_reservation_error());
+            }
+        }
+        if let Some(context) = recovery_context
+            && context.workflow == OrderIdempotencyWorkflow::Live
+        {
+            let hash = self.compute_account_id_hash(context.account_id.as_str())?;
+            let claim = query("INSERT OR IGNORE INTO live_execution_reservations(account_id_hash,idempotency_key) VALUES (?1,?2)")
+                .bind(hash.as_str()).bind(idempotency_key.as_str()).execute(&mut *tx).await.map_err(|err|map_audit_error(err,"reserve live account execution"))?;
+            if claim.rows_affected() != 1 {
+                return Err(GatewayError::new(
+                    ErrorCode::LiveLimitRefused,
+                    "Account has an unresolved live writer operation",
+                    true,
+                    Some(
+                        "Wait for completion or reconcile the existing broker operation"
+                            .to_string(),
+                    ),
+                ));
+            }
+        }
+        query("INSERT INTO order_idempotency_records (idempotency_key, request_hash, result_hash, created_at, payload_json, status, updated_at, failure_json) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, NULL)")
+            .bind(idempotency_key.as_str()).bind(request_hash).bind(now).bind(payload_json).bind("pending_writer").bind(now)
+            .execute(&mut *tx).await.map_err(|err| map_audit_error(err, "insert pending order idempotency record"))?;
+        if let Some(context) = recovery_context {
+            let kind = match context.workflow {
+                OrderIdempotencyWorkflow::Paper => "paper",
+                OrderIdempotencyWorkflow::Live => "live",
+            };
+            let operation = match context.operation {
+                OrderIdempotencyOperation::Submit => "submit",
+                OrderIdempotencyOperation::Modify => "modify",
+                OrderIdempotencyOperation::Cancel => "cancel",
+            };
+            query("UPDATE order_idempotency_records SET workflow_kind = ?1, operation = ?3 WHERE idempotency_key = ?2").bind(kind).bind(idempotency_key.as_str()).bind(operation).execute(&mut *tx).await.map_err(|err|map_audit_error(err,"classify order workflow"))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|err| map_audit_error(err, "commit approval reservation"))?;
         Ok(())
     }
 
-    /// Removes a pending writer call when validation failed before the writer.
+    /// Loads the approvals held by a workflow for crash recovery.
+    pub async fn reserved_approvals(
+        &self,
+        key: &IdempotencyKey,
+    ) -> Result<Vec<ApprovalRecord>, GatewayError> {
+        let rows = query("SELECT a.payload_json FROM approval_records a JOIN approval_reservations r ON a.approval_id = r.approval_id WHERE r.idempotency_key = ?1")
+            .bind(key.as_str()).fetch_all(&self.pool).await.map_err(|err| map_audit_error(err, "load reserved approvals"))?;
+        rows.into_iter()
+            .map(|row| {
+                let payload: String = row
+                    .try_get("payload_json")
+                    .map_err(|err| map_audit_error(err, "decode reserved approval"))?;
+                serde_json::from_str(&payload).map_err(|_| approval_reservation_error())
+            })
+            .collect()
+    }
+
+    /// Removes a pre-writer refusal and releases its approvals in one transaction.
     pub async fn delete_order_pending(
         &self,
         idempotency_key: &IdempotencyKey,
         request_hash: &str,
     ) -> Result<(), GatewayError> {
-        query(
-            "DELETE FROM order_idempotency_records WHERE idempotency_key = ?1 AND request_hash = ?2 AND status = ?3",
-        )
-        .bind(idempotency_key.as_str())
-        .bind(request_hash)
-        .bind("pending_writer")
-        .execute(&self.pool)
-        .await
-        .map_err(|err| map_audit_error(err, "delete pending order idempotency record"))?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|err| map_audit_error(err, "begin pre-writer cleanup"))?;
+        let deleted = query("DELETE FROM order_idempotency_records WHERE idempotency_key = ?1 AND request_hash = ?2 AND status = ?3")
+            .bind(idempotency_key.as_str()).bind(request_hash).bind("pending_writer").execute(&mut *tx).await
+            .map_err(|err| map_audit_error(err, "delete pending workflow"))?;
+        if deleted.rows_affected() == 1 {
+            query("DELETE FROM live_execution_reservations WHERE idempotency_key = ?1")
+                .bind(idempotency_key.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| map_audit_error(err, "release pre-writer account reservation"))?;
+            query("DELETE FROM approval_reservations WHERE idempotency_key = ?1")
+                .bind(idempotency_key.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| map_audit_error(err, "release pre-writer approvals"))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|err| map_audit_error(err, "commit pre-writer cleanup"))?;
         Ok(())
     }
 
@@ -826,40 +1045,54 @@ impl SqliteAuditWriter {
         Ok(())
     }
 
-    /// Lists pending writer calls that need broker-side recovery.
+    /// Lists pending calls and ambiguously failed submits for broker recovery.
+    /// Failed cancel/modify operations cannot be proven from current order state.
     pub async fn pending_order_idempotency_records(
         &self,
     ) -> Result<Vec<PendingOrderIdempotencyRecord>, GatewayError> {
         let rows = query(
-            "SELECT idempotency_key, request_hash, payload_json, created_at, updated_at FROM order_idempotency_records WHERE status = ?1 ORDER BY created_at ASC",
+            "SELECT idempotency_key, request_hash, payload_json, created_at, updated_at, status FROM order_idempotency_records WHERE status IN (?1, ?2) ORDER BY created_at ASC",
         )
         .bind("pending_writer")
+        .bind("failed_after_writer")
         .fetch_all(&self.pool)
         .await
         .map_err(|err| map_audit_error(err, "list pending order idempotency records"))?;
 
-        rows.into_iter()
-            .map(|row| {
-                Ok(PendingOrderIdempotencyRecord {
-                    idempotency_key: row
-                        .try_get::<String, _>("idempotency_key")
-                        .map_err(|err| map_audit_error(err, "decode pending idempotency key"))?,
-                    request_hash: row
-                        .try_get::<String, _>("request_hash")
-                        .map_err(|err| map_audit_error(err, "decode pending request hash"))?,
-                    created_at: row
-                        .try_get::<i64, _>("created_at")
-                        .map_err(|err| map_audit_error(err, "decode pending created_at"))?,
-                    updated_at: row
-                        .try_get::<i64, _>("updated_at")
-                        .map_err(|err| map_audit_error(err, "decode pending updated_at"))?,
-                    recovery_context: decode_recovery_context(
-                        &row.try_get::<String, _>("payload_json")
-                            .map_err(|err| map_audit_error(err, "decode pending payload_json"))?,
-                    )?,
-                })
-            })
-            .collect()
+        let mut records = Vec::new();
+        for row in rows {
+            let recovery_context = decode_recovery_context(
+                &row.try_get::<String, _>("payload_json")
+                    .map_err(|err| map_audit_error(err, "decode pending payload_json"))?,
+            )?;
+            let status = row
+                .try_get::<String, _>("status")
+                .map_err(|err| map_audit_error(err, "decode pending status"))?;
+            if status == "failed_after_writer"
+                && !matches!(
+                    recovery_context.as_ref().map(|context| context.operation),
+                    Some(OrderIdempotencyOperation::Submit)
+                )
+            {
+                continue;
+            }
+            records.push(PendingOrderIdempotencyRecord {
+                idempotency_key: row
+                    .try_get::<String, _>("idempotency_key")
+                    .map_err(|err| map_audit_error(err, "decode pending idempotency key"))?,
+                request_hash: row
+                    .try_get::<String, _>("request_hash")
+                    .map_err(|err| map_audit_error(err, "decode pending request hash"))?,
+                created_at: row
+                    .try_get::<i64, _>("created_at")
+                    .map_err(|err| map_audit_error(err, "decode pending created_at"))?,
+                updated_at: row
+                    .try_get::<i64, _>("updated_at")
+                    .map_err(|err| map_audit_error(err, "decode pending updated_at"))?,
+                recovery_context,
+            });
+        }
+        Ok(records)
     }
 
     /// Stores a completed order workflow result for idempotent replay.
@@ -914,7 +1147,6 @@ impl SqliteAuditWriter {
     ) -> Result<(), GatewayError> {
         let payload_json = serialize_audit_payload(payload, "serialize idempotency payload")?;
         let result_hash = sha256_hex(payload_json.as_bytes());
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let approval_payloads = approvals
             .iter()
             .map(|approval| {
@@ -936,29 +1168,55 @@ impl SqliteAuditWriter {
             .await
             .map_err(|err| map_audit_error(err, "begin order workflow transaction"))?;
 
-        let row = match query(
-            "SELECT request_hash FROM order_idempotency_records WHERE idempotency_key = ?1",
+        // SQLx queues rollback on Drop. Wait for it before reporting failure so
+        // another connection can immediately inspect or recover the reservation.
+        let result = Self::persist_order_completion(
+            &mut tx,
+            idempotency_key,
+            request_hash,
+            &payload_json,
+            &result_hash,
+            live_lifecycle,
+            approval_payloads,
         )
-        .bind(idempotency_key.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        {
-            Ok(row) => row,
-            Err(error) => {
-                return Err(map_audit_error(
-                    error,
-                    "load order idempotency record for completion",
-                ));
-            }
-        };
+        .await;
 
+        match result {
+            Ok(()) => tx
+                .commit()
+                .await
+                .map_err(|e| map_audit_error(e, "commit order workflow transaction")),
+            Err(error) => {
+                tx.rollback()
+                    .await
+                    .map_err(|e| map_audit_error(e, "roll back order workflow transaction"))?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn persist_order_completion(
+        tx: &mut sqlx_sqlite::SqliteConnection,
+        idempotency_key: &IdempotencyKey,
+        request_hash: &str,
+        payload_json: &str,
+        result_hash: &str,
+        live_lifecycle: Option<&LiveOrderLifecycleRecord>,
+        approval_payloads: Vec<(String, String, String)>,
+    ) -> Result<(), GatewayError> {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let row =
+            query("SELECT request_hash FROM order_idempotency_records WHERE idempotency_key = ?1")
+                .bind(idempotency_key.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|error| {
+                    map_audit_error(error, "load order idempotency record for completion")
+                })?;
         if let Some(row) = row {
-            let stored_hash = match row.try_get::<String, _>("request_hash") {
-                Ok(stored_hash) => stored_hash,
-                Err(error) => {
-                    return Err(map_audit_error(error, "decode idempotency request_hash"));
-                }
-            };
+            let stored_hash: String = row
+                .try_get("request_hash")
+                .map_err(|error| map_audit_error(error, "decode idempotency request_hash"))?;
             if stored_hash != request_hash {
                 return Err(GatewayError::new(
                     ErrorCode::PaperIdempotencyConflict,
@@ -967,39 +1225,45 @@ impl SqliteAuditWriter {
                     Some("Use a new idempotency key for a different request".to_string()),
                 ));
             }
-            if let Err(error) = query(
-                "UPDATE order_idempotency_records SET result_hash = ?1, payload_json = ?2, status = ?3, updated_at = ?4, failure_json = NULL WHERE idempotency_key = ?5",
+            query(
+                "UPDATE order_idempotency_records
+                 SET usage_count = NULL, result_hash = ?1, payload_json = ?2,
+                     status = 'submitted', updated_at = ?3, failure_json = NULL
+                 WHERE idempotency_key = ?4",
             )
-            .bind(&result_hash)
-            .bind(&payload_json)
-            .bind("submitted")
+            .bind(result_hash)
+            .bind(payload_json)
             .bind(now)
             .bind(idempotency_key.as_str())
             .execute(&mut *tx)
             .await
-            {
-                return Err(map_audit_error(error, "complete order idempotency record"));
-            }
-        } else if let Err(error) = query(
-            "INSERT INTO order_idempotency_records (idempotency_key, request_hash, result_hash, created_at, payload_json, status, updated_at, failure_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
-        )
-        .bind(idempotency_key.as_str())
-        .bind(request_hash)
-        .bind(&result_hash)
-        .bind(now)
-        .bind(&payload_json)
-        .bind("submitted")
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        {
-            return Err(map_audit_error(
-                error,
-                "insert completed order idempotency record",
-            ));
+            .map_err(|error| map_audit_error(error, "complete order idempotency record"))?;
+        } else {
+            query(
+                "INSERT INTO order_idempotency_records
+                 (idempotency_key, request_hash, result_hash, created_at, payload_json,
+                  status, updated_at, failure_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'submitted', ?4, NULL)",
+            )
+            .bind(idempotency_key.as_str())
+            .bind(request_hash)
+            .bind(result_hash)
+            .bind(now)
+            .bind(payload_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_audit_error(error, "insert completed order idempotency record"))?;
         }
 
         if let Some(lifecycle) = live_lifecycle {
+            query(
+                "UPDATE order_idempotency_records SET workflow_kind = 'live'
+                 WHERE idempotency_key = ?1",
+            )
+            .bind(idempotency_key.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_audit_error(err, "classify completed live workflow"))?;
             let live_result = if lifecycle.status.is_terminal() {
                 query("DELETE FROM live_orders_pending WHERE account_id = ?1 AND broker_order_id = ?2")
                     .bind(lifecycle.account_id.as_str())
@@ -1022,13 +1286,11 @@ impl SqliteAuditWriter {
                 .execute(&mut *tx)
                 .await
             };
-            if let Err(error) = live_result {
-                return Err(map_audit_error(error, "update pending live order"));
-            }
+            live_result.map_err(|error| map_audit_error(error, "update pending live order"))?;
         }
 
         for (status, payload, approval_id) in approval_payloads {
-            if let Err(error) = query(
+            query(
                 "UPDATE approval_records SET status = ?1, payload_json = ?2 WHERE approval_id = ?3",
             )
             .bind(status)
@@ -1036,14 +1298,14 @@ impl SqliteAuditWriter {
             .bind(approval_id)
             .execute(&mut *tx)
             .await
-            {
-                return Err(map_audit_error(error, "mark approval consumed"));
-            }
+            .map_err(|error| map_audit_error(error, "mark approval consumed"))?;
         }
 
-        if let Err(error) = tx.commit().await {
-            return Err(map_audit_error(error, "commit order workflow transaction"));
-        }
+        query("DELETE FROM live_execution_reservations WHERE idempotency_key = ?1")
+            .bind(idempotency_key.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_audit_error(err, "release completed account reservation"))?;
 
         Ok(())
     }
@@ -1079,7 +1341,7 @@ impl SqliteAuditWriter {
                 ));
             }
             query(
-                "UPDATE order_idempotency_records SET result_hash = ?1, payload_json = ?2, status = ?3, updated_at = ?4, failure_json = NULL WHERE idempotency_key = ?5",
+                "UPDATE order_idempotency_records SET usage_count=NULL, result_hash = ?1, payload_json = ?2, status = ?3, updated_at = ?4, failure_json = NULL WHERE idempotency_key = ?5",
             )
             .bind(result_hash)
             .bind(payload_json)
@@ -1208,25 +1470,85 @@ impl SqliteAuditWriter {
     /// Rebuilds the live reconciliation backlog from completed live lifecycle
     /// idempotency records.
     pub async fn rebuild_live_order_pending_from_idempotency(&self) -> Result<usize, GatewayError> {
-        let rows = query(
-            "SELECT payload_json FROM order_idempotency_records WHERE status = ?1 ORDER BY created_at ASC, updated_at ASC",
-        )
-        .bind("submitted")
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|err| map_audit_error(err, "scan completed order idempotency records"))?;
-
-        for row in rows {
-            let payload_json = row
-                .try_get::<String, _>("payload_json")
-                .map_err(|err| map_audit_error(err, "decode idempotency payload_json"))?;
-            let Ok(lifecycle) = serde_json::from_str::<LiveOrderLifecycleRecord>(&payload_json)
-            else {
-                continue;
-            };
-            self.upsert_live_order_pending(&lifecycle).await?;
+        if self.workflow_writes_blocked().await? {
+            return Ok(0);
         }
-        Ok(self.pending_live_orders().await?.len())
+        // Typed live completions already update the queue atomically. Replaying
+        // their receipts would resurrect orders retired by reconciliation.
+        loop {
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|e| map_audit_error(e, "begin backlog migration"))?;
+            let first_upgrade = query(
+                "INSERT OR IGNORE INTO gateway_controls(control_name,payload_json)
+                VALUES ('typed_backlog_v1','true')",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_audit_error(e, "record backlog upgrade"))?;
+            if first_upgrade.rows_affected() == 1 {
+                // Older rebuilds treated paper receipts as live. Preserve mixed and
+                // unclassified evidence, and never modify the original receipts.
+                query("DELETE FROM live_orders_pending WHERE (account_id,broker_order_id) IN (
+                    SELECT json_extract(payload_json,'$.account_id'), json_extract(payload_json,'$.broker_order_id')
+                    FROM order_idempotency_records WHERE status='submitted' AND json_valid(payload_json)
+                    GROUP BY 1,2 HAVING MIN(workflow_kind IS 'paper')=1
+                )").execute(&mut *tx).await.map_err(|e|map_audit_error(e,"retire paper-only tracking entries"))?;
+            }
+            let rows = query(
+                "SELECT rowid, payload_json, created_at FROM order_idempotency_records
+                WHERE status='submitted' AND workflow_kind IS NULL AND tracking_indexed=0
+                ORDER BY created_at, updated_at, rowid LIMIT 256",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_audit_error(e, "read legacy receipts"))?;
+            for row in &rows {
+                let payload: &str = row
+                    .try_get("payload_json")
+                    .map_err(|e| map_audit_error(e, "decode legacy receipt"))?;
+                let rowid: i64 = row
+                    .try_get("rowid")
+                    .map_err(|e| map_audit_error(e, "decode legacy row"))?;
+                let created: i64 = row
+                    .try_get("created_at")
+                    .map_err(|e| map_audit_error(e, "decode legacy time"))?;
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload)
+                    && value.get("execution_correlation").is_some()
+                    && let Ok(order) = serde_json::from_value::<LiveOrderLifecycleRecord>(value)
+                {
+                    if order.status.is_terminal() {
+                        query("DELETE FROM live_orders_pending WHERE account_id=?1 AND broker_order_id=?2 AND last_polled_at<=?3")
+                        .bind(order.account_id.as_str()).bind(order.broker_order_id.as_str()).bind(created)
+                        .execute(&mut *tx).await.map_err(|e|map_audit_error(e,"retire legacy order"))?;
+                    } else {
+                        query("INSERT INTO live_orders_pending(account_id,broker_order_id,last_status,created_at,last_polled_at)
+                          VALUES(?1,?2,?3,?4,?4) ON CONFLICT(account_id,broker_order_id) DO UPDATE SET last_status=excluded.last_status,last_polled_at=excluded.last_polled_at WHERE last_polled_at<=excluded.last_polled_at")
+                        .bind(order.account_id.as_str()).bind(order.broker_order_id.as_str()).bind(live_status_name(order.status)).bind(created)
+                        .execute(&mut *tx).await.map_err(|e|map_audit_error(e,"track legacy order"))?;
+                    }
+                }
+                query("UPDATE order_idempotency_records SET tracking_indexed=1 WHERE rowid=?1")
+                    .bind(rowid)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| map_audit_error(e, "mark migrated order"))?;
+            }
+            tx.commit()
+                .await
+                .map_err(|e| map_audit_error(e, "commit backlog migration"))?;
+            if rows.len() < 256 {
+                break;
+            }
+        }
+        let count: i64 =
+            sqlx_core::query_scalar::query_scalar("SELECT COUNT(*) FROM live_orders_pending")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| map_audit_error(e, "count pending orders"))?;
+        Ok(usize::try_from(count).unwrap_or(usize::MAX))
     }
 
     /// Counts prior live submit records for server-side live rate limits.
@@ -1246,59 +1568,8 @@ impl SqliteAuditWriter {
         window_seconds: Option<u64>,
         session_currency: Option<&CurrencyCode>,
     ) -> Result<LiveRateCounts, GatewayError> {
-        let rows = query(
-            "SELECT created_at, payload_json FROM order_idempotency_records WHERE status = ?1 ORDER BY created_at ASC",
-        )
-        .bind("submitted")
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|err| map_audit_error(err, "scan live order rate counters"))?;
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        let window_start =
-            window_seconds.and_then(|seconds| i64::try_from(seconds).ok().map(|s| now - s));
-        let mut counts = LiveRateCounts::default();
-        for row in rows {
-            let created_at = row
-                .try_get::<i64, _>("created_at")
-                .map_err(|err| map_audit_error(err, "decode idempotency created_at"))?;
-            let payload_json = row
-                .try_get::<String, _>("payload_json")
-                .map_err(|err| map_audit_error(err, "decode idempotency payload_json"))?;
-            let Ok(lifecycle) = serde_json::from_str::<LiveOrderLifecycleRecord>(&payload_json)
-            else {
-                continue;
-            };
-            if lifecycle.account_id != *account_id || !counts_as_live_submit(lifecycle.status) {
-                continue;
-            }
-            counts.submitted_in_session = counts.submitted_in_session.saturating_add(1);
-            if let (Some(currency), Some(notional)) = (session_currency, lifecycle.notional)
-                && &notional.currency == currency
-            {
-                add_session_notional(&mut counts, notional);
-            }
-            if window_start.is_none_or(|start| created_at >= start) {
-                counts.submitted_in_window = counts.submitted_in_window.saturating_add(1);
-            }
-        }
-        Ok(counts)
-    }
-}
-
-fn add_session_notional(counts: &mut LiveRateCounts, notional: Money) {
-    match &mut counts.session_notional {
-        Some(total) => total.amount += notional.amount,
-        None => counts.session_notional = Some(notional),
-    }
-}
-
-async fn rollback_audit_transaction(pool: &SqlitePool) {
-    if let Err(error) = query("ROLLBACK").execute(pool).await {
-        warn!(
-            target: "audit",
-            error = %error,
-            "failed to roll back audit append transaction"
-        );
+        self.session_counts(account_id, window_seconds, session_currency, false)
+            .await
     }
 }
 
@@ -1328,9 +1599,11 @@ fn decode_recovery_context(
 /// Reads the most recent `chain_hash` from `audit_events`, returning empty when
 /// the table is empty. Used to seed the writer at construction so chained
 /// appends survive process restarts on existing databases.
-async fn load_last_chain_hash(pool: &SqlitePool) -> Result<String, GatewayError> {
+async fn load_last_chain_hash<'e>(
+    executor: impl sqlx_core::executor::Executor<'e, Database = sqlx_sqlite::Sqlite>,
+) -> Result<String, GatewayError> {
     let row = query("SELECT chain_hash FROM audit_events ORDER BY sequence_id DESC LIMIT 1")
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await
         .map_err(|err| map_audit_error(err, "load last chain_hash"))?;
 
@@ -1341,48 +1614,85 @@ async fn load_last_chain_hash(pool: &SqlitePool) -> Result<String, GatewayError>
         .map_err(|err| map_audit_error(err, "decode last chain_hash"))
 }
 
-async fn ensure_order_idempotency_columns(pool: &SqlitePool) -> Result<(), GatewayError> {
-    for (name, definition) in [
-        ("status", "TEXT NOT NULL DEFAULT 'submitted'"),
-        ("updated_at", "INTEGER"),
-        ("failure_json", "TEXT"),
+async fn ensure_order_idempotency_columns(
+    tx: &mut sqlx_sqlite::SqliteConnection,
+) -> Result<(), GatewayError> {
+    // Column discovery and ALTER TABLE share the schema writer lock.
+    let columns = query("PRAGMA table_info(order_idempotency_records)")
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_audit_error(e, "inspect receipt columns"))?
+        .into_iter()
+        .map(|row| row.try_get::<String, _>("name"))
+        .collect::<Result<std::collections::BTreeSet<_>, _>>()
+        .map_err(|e| map_audit_error(e, "decode receipt columns"))?;
+    for (name, ddl) in [
+        (
+            "status",
+            "ALTER TABLE order_idempotency_records ADD COLUMN status TEXT NOT NULL DEFAULT 'submitted'",
+        ),
+        (
+            "updated_at",
+            "ALTER TABLE order_idempotency_records ADD COLUMN updated_at INTEGER",
+        ),
+        (
+            "failure_json",
+            "ALTER TABLE order_idempotency_records ADD COLUMN failure_json TEXT",
+        ),
+        (
+            "tracking_indexed",
+            "ALTER TABLE order_idempotency_records ADD COLUMN tracking_indexed INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "usage_count",
+            "ALTER TABLE order_idempotency_records ADD COLUMN usage_count INTEGER",
+        ),
+        (
+            "usage_account",
+            "ALTER TABLE order_idempotency_records ADD COLUMN usage_account TEXT",
+        ),
+        (
+            "usage_amount",
+            "ALTER TABLE order_idempotency_records ADD COLUMN usage_amount TEXT",
+        ),
+        (
+            "usage_currency",
+            "ALTER TABLE order_idempotency_records ADD COLUMN usage_currency TEXT",
+        ),
+        (
+            "operation",
+            "ALTER TABLE order_idempotency_records ADD COLUMN operation TEXT",
+        ),
+        (
+            "workflow_kind",
+            "ALTER TABLE order_idempotency_records ADD COLUMN workflow_kind TEXT",
+        ),
     ] {
-        if !sqlite_table_has_column(pool, "order_idempotency_records", name).await? {
-            let sql =
-                format!("ALTER TABLE order_idempotency_records ADD COLUMN {name} {definition}");
-            query(&sql)
-                .execute(pool)
+        if !columns.contains(name) {
+            query(ddl)
+                .execute(&mut *tx)
                 .await
                 .map_err(|err| map_audit_error(err, "add order idempotency column"))?;
         }
     }
 
+    for statement in [
+        "CREATE INDEX IF NOT EXISTS unindexed_usage ON order_idempotency_records(usage_count) WHERE status='submitted' AND usage_count IS NULL",
+        "CREATE INDEX IF NOT EXISTS live_usage ON order_idempotency_records(usage_account,created_at,usage_count,usage_currency,usage_amount) WHERE status='submitted' AND usage_count>0",
+        "CREATE INDEX IF NOT EXISTS legacy_tracking ON order_idempotency_records(created_at,updated_at) WHERE status='submitted' AND workflow_kind IS NULL AND tracking_indexed=0",
+        "CREATE INDEX IF NOT EXISTS unresolved_receipts ON order_idempotency_records(status,created_at)",
+        "CREATE INDEX IF NOT EXISTS missing_receipt_timestamp ON order_idempotency_records(updated_at) WHERE updated_at IS NULL",
+    ] {
+        query(statement)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_audit_error(e, "index order receipts"))?;
+    }
     query("UPDATE order_idempotency_records SET updated_at = created_at WHERE updated_at IS NULL")
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|err| map_audit_error(err, "backfill order idempotency updated_at"))?;
     Ok(())
-}
-
-async fn sqlite_table_has_column(
-    pool: &SqlitePool,
-    table: &str,
-    column: &str,
-) -> Result<bool, GatewayError> {
-    let pragma = format!("PRAGMA table_info({table})");
-    let rows = query(&pragma)
-        .fetch_all(pool)
-        .await
-        .map_err(|err| map_audit_error(err, "inspect sqlite table columns"))?;
-    for row in rows {
-        let name = row
-            .try_get::<String, _>("name")
-            .map_err(|err| map_audit_error(err, "decode sqlite column name"))?;
-        if name == column {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Computes `HMAC(key, prev_chain_hash || ":" || event_id || ":" || sha256(payload_json))`.
@@ -1419,6 +1729,14 @@ fn scrub_event_for_persistence(event: &AuditEvent) -> AuditEvent {
     cloned.metadata = scrubbed;
     cloned.redactions.append(&mut new_redactions);
     cloned
+}
+
+fn verification_page_sql(after: Option<i64>) -> &'static str {
+    if after.is_some() {
+        "SELECT sequence_id, event_id, payload_json, chain_hash FROM audit_events WHERE sequence_id > ?1 ORDER BY sequence_id ASC LIMIT 256"
+    } else {
+        "SELECT sequence_id, event_id, payload_json, chain_hash FROM audit_events WHERE ?1 IS NULL ORDER BY sequence_id ASC LIMIT 256"
+    }
 }
 
 fn serialize_audit_payload<T: serde::Serialize>(
@@ -1479,17 +1797,7 @@ fn parse_live_status(status: &str) -> Result<LiveOrderLifecycleStatus, GatewayEr
     }
 }
 
-const fn counts_as_live_submit(status: LiveOrderLifecycleStatus) -> bool {
-    matches!(
-        status,
-        LiveOrderLifecycleStatus::Submitted
-            | LiveOrderLifecycleStatus::Open
-            | LiveOrderLifecycleStatus::PendingCancel
-            | LiveOrderLifecycleStatus::Filled
-    )
-}
-
-fn map_audit_error(error: SqlxError, operation: &str) -> GatewayError {
+pub(super) fn map_audit_error(error: SqlxError, operation: &str) -> GatewayError {
     // The sqlx variant carries diagnostic detail (e.g. SQLITE_FULL, BUSY,
     // constraint violations) that is essential for production debugging. We
     // emit it via `tracing` before erasing it from the public error so the
@@ -1507,4 +1815,107 @@ fn map_audit_error(error: SqlxError, operation: &str) -> GatewayError {
         true,
         Some("Check local audit SQLite storage".to_string()),
     )
+}
+
+fn approval_reservation_error() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::ApprovalConsumed,
+        "Approval is expired, consumed, or reserved by another workflow",
+        false,
+        Some("Use a fresh approval or reconcile its existing workflow".to_string()),
+    )
+}
+
+#[cfg(test)]
+mod serialization_failure_tests {
+    use super::serialize_audit_payload;
+    use crate::internal::domain::ErrorCode;
+    struct BrokenSerializer;
+    impl serde::Serialize for BrokenSerializer {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("intentional serialization fault"))
+        }
+    }
+    #[test]
+    fn failed_serialization_returns_an_audit_error_without_a_partial_payload() {
+        let result = serialize_audit_payload(&BrokenSerializer, "test failed receipt");
+        assert!(
+            matches!(result, Err(error) if error.code == ErrorCode::AuditWriteFailed && error.retryable)
+        );
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    #[test]
+    fn bundled_sqlite_includes_wal_page_size_fix() {
+        const { assert!(libsqlite3_sys::SQLITE_VERSION_NUMBER >= 3_054_000) };
+    }
+
+    #[tokio::test]
+    async fn retained_audit_pages_use_an_index_range_instead_of_repeated_full_scans()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sqlx_core::row::Row;
+        let writer = super::SqliteAuditWriter::connect(
+            "sqlite::memory:",
+            std::sync::Arc::new(super::AuditHmacKey::ephemeral()?),
+        )
+        .await?;
+        let rows = sqlx_core::query::query(sqlx_core::sql_str::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::verification_page_sql(Some(100))
+        )))
+        .bind(100_i64)
+        .fetch_all(&writer.pool)
+        .await?;
+        assert!(rows.iter().any(|row| {
+            row.try_get::<String, _>("detail")
+                .is_ok_and(|plan| plan.contains("SEARCH"))
+        }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unavailable_storage_refuses_writes_without_partial_workflow_records()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let writer = super::SqliteAuditWriter::connect(
+            "sqlite::memory:",
+            std::sync::Arc::new(super::AuditHmacKey::ephemeral()?),
+        )
+        .await?;
+        sqlx_core::query::query("PRAGMA query_only = ON")
+            .execute(&writer.pool)
+            .await?;
+        let key = crate::internal::orders::IdempotencyKey::new("failed-storage")?;
+        assert!(writer.insert_order_pending(&key, "request").await.is_err());
+        let event = crate::internal::mcp::build_mcp_tool_event(
+            "ibkr_health",
+            "ibkr:health:read",
+            super::super::AuditResultStatus::Completed,
+        );
+        assert!(writer.append(&event).await.is_err());
+        sqlx_core::query::query("PRAGMA query_only = OFF")
+            .execute(&writer.pool)
+            .await?;
+        assert!(writer.pending_order_idempotency_records().await?.is_empty());
+        assert_eq!(writer.verify_chain().await?.events_scanned, 0);
+        writer.insert_order_pending(&key, "request").await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn workflow_connections_require_full_commit_durability()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sqlx_core::row::Row;
+        let writer = super::SqliteAuditWriter::connect(
+            "sqlite::memory:",
+            std::sync::Arc::new(super::AuditHmacKey::ephemeral()?),
+        )
+        .await?;
+        let row = sqlx_core::query::query("PRAGMA synchronous")
+            .fetch_one(&writer.pool)
+            .await?;
+        assert_eq!(row.try_get::<i64, _>(0)?, 2);
+        Ok(())
+    }
 }

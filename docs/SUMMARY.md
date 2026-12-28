@@ -28,6 +28,8 @@
 # Operations
 
 - [Production Readiness](production-readiness.md)
+- [Package Operations](package-operations.md)
+- [Broker and Paper Qualification](broker-qualification.md)
 - [Audit Log](audit-log.md)
 - [Audit Retention](audit-retention.md)
 - [Incident Review](incident-review.md)

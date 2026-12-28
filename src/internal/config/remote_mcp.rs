@@ -31,7 +31,7 @@ pub const MAX_RATE_LIMIT_MAX_REQUESTS: u32 = 100_000;
 pub const MAX_MAX_CONNECTIONS: usize = 4_096;
 
 /// Remote MCP OAuth/OIDC configuration.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RemoteMcpConfig {
     /// Whether remote HTTP MCP is enabled.
     pub enabled: bool,
@@ -68,6 +68,14 @@ pub struct RemoteMcpConfig {
     #[schemars(skip)]
     #[serde(default, skip_serializing)]
     pub token_id_hmac_secret: Option<String>,
+}
+impl std::fmt::Debug for RemoteMcpConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RemoteMcpConfig")
+            .field("token_id_hmac_secret", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for RemoteMcpConfig {
@@ -188,7 +196,7 @@ pub fn validate_remote_mcp_config(
     if config
         .token_id_hmac_secret
         .as_deref()
-        .is_none_or(|secret| secret.trim().is_empty())
+        .is_none_or(|secret| secret.trim().len() < 32)
     {
         return Err(missing("remote_mcp.token_id_hmac_secret"));
     }

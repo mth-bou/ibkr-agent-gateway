@@ -1,7 +1,8 @@
 //! Remote MCP HTTP auth enforcement.
 
 use super::{
-    http_server::HttpMcpResponse, oauth_metadata::protected_resource_metadata,
+    http_server::HttpMcpResponse,
+    oauth_metadata::{protected_resource_metadata, protected_resource_metadata_url},
     session::HttpMcpSessionIds,
 };
 use crate::internal::auth::{OAuthContextInput, RemoteAuthContext, remote_auth_context_from_input};
@@ -68,8 +69,7 @@ fn authorize_remote_request_with_optional_scope(
     headers: &BTreeMap<String, String>,
     required_scope: Option<&str>,
 ) -> Result<RemoteAuthContext, HttpMcpResponse> {
-    let token =
-        bearer_token(headers).ok_or_else(|| auth_error_response(config, missing_token()))?;
+    let token = require_bearer_token(config, headers)?;
     let validated = verifier
         .verifier
         .validate_bearer_jwt(token, required_scope, OffsetDateTime::now_utc())
@@ -111,11 +111,11 @@ fn oauth_issuer_config(config: &RemoteMcpConfig) -> Result<OAuthIssuerConfig, Ga
     let token_id_hmac_secret = config
         .token_id_hmac_secret
         .as_deref()
-        .filter(|secret| !secret.trim().is_empty())
+        .filter(|secret| secret.trim().len() >= 32)
         .ok_or_else(|| {
             GatewayError::new(
                 ErrorCode::ConfigInvalid,
-                "Remote MCP token id HMAC secret is not configured",
+                "Remote MCP token id HMAC secret requires at least 32 bytes",
                 false,
                 Some("Configure remote_mcp.token_id_hmac_secret from a secret store".to_string()),
             )
@@ -132,15 +132,44 @@ fn oauth_issuer_config(config: &RemoteMcpConfig) -> Result<OAuthIssuerConfig, Ga
     })
 }
 
-fn bearer_token(headers: &BTreeMap<String, String>) -> Option<&str> {
+/// Checks for a structurally complete Bearer JWT before fetching verification keys.
+/// This does not authenticate the token; signature and claim checks remain mandatory.
+pub fn require_bearer_token<'a>(
+    config: &RemoteMcpConfig,
+    headers: &'a BTreeMap<String, String>,
+) -> Result<&'a str, HttpMcpResponse> {
+    let token =
+        bearer_token(headers).ok_or_else(|| auth_error_response(config, missing_token()))?;
+    let mut segments = token.split('.');
+    if !(0..3).all(|_| segments.next().is_some_and(|part| !part.is_empty()))
+        || segments.next().is_some()
+    {
+        return Err(auth_error_response(
+            config,
+            GatewayError::new(
+                ErrorCode::AuthTokenInvalid,
+                "JWT must contain header, claims, and signature",
+                false,
+                None,
+            ),
+        ));
+    }
+    Ok(token)
+}
+
+pub(super) fn bearer_token(headers: &BTreeMap<String, String>) -> Option<&str> {
     let value = headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
         .map(|(_, value)| value.as_str())?;
-    value
-        .strip_prefix("Bearer ")
-        .or_else(|| value.strip_prefix("bearer "))
-        .filter(|token| !token.trim().is_empty())
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return None;
+    }
+    // RFC 6750 allows one or more SP bytes after the case-insensitive scheme.
+    // Whitespace inside a credential is never a second token or a separator.
+    let token = token.trim_start_matches(' ');
+    (!token.is_empty() && !token.bytes().any(|byte| byte.is_ascii_whitespace())).then_some(token)
 }
 
 fn auth_error_response(config: &RemoteMcpConfig, error: GatewayError) -> HttpMcpResponse {
@@ -155,7 +184,7 @@ fn auth_error_response(config: &RemoteMcpConfig, error: GatewayError) -> HttpMcp
         ErrorCode::BrokerBackendUnavailable => 503,
         _ => 401,
     };
-    let mut response = HttpMcpResponse::json(
+    let response = HttpMcpResponse::json(
         status,
         json!({
             "error": error.code,
@@ -163,10 +192,30 @@ fn auth_error_response(config: &RemoteMcpConfig, error: GatewayError) -> HttpMcp
             "oauth_protected_resource": protected_resource_metadata(config)
         }),
     );
-    if status == 401 {
+    with_resource_metadata_challenge(config, response)
+}
+
+/// Adds one canonical discovery challenge to unauthorized responses.
+pub(crate) fn with_resource_metadata_challenge(
+    config: &RemoteMcpConfig,
+    mut response: HttpMcpResponse,
+) -> HttpMcpResponse {
+    if response.status == 401 {
+        let metadata = match protected_resource_metadata_url(config) {
+            Ok(url) => url,
+            Err(_) => {
+                return HttpMcpResponse::json(
+                    500,
+                    json!({
+                        "error": ErrorCode::ConfigInvalid,
+                        "message": auth_response_message(500),
+                    }),
+                );
+            }
+        };
         response.headers.insert(
             "www-authenticate".to_string(),
-            "Bearer resource_metadata=\"/.well-known/oauth-protected-resource\"".to_string(),
+            format!("Bearer resource_metadata=\"{metadata}\""),
         );
     }
     response

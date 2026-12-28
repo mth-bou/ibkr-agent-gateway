@@ -14,11 +14,31 @@
 //! See [`crate::internal::cpapi::ClientPortalLiveWriter`] for the bundled
 //! Client Portal Gateway implementation.
 
+use super::group_writer::{
+    GroupSubmitReceipt, LiveOrderGroupWriter, LocalCandidateLiveGroupWriter,
+};
 use super::idempotency::IdempotencyKey;
-use crate::internal::domain::{AccountId, BrokerOrderId, ErrorCode, GatewayError, ValidatedOrder};
+use crate::internal::domain::{
+    AccountId, BrokerOrderId, ErrorCode, GatewayError, ValidatedOrder, ValidatedOrderGroup,
+};
 use crate::internal::orders::OrderModifyFields;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+
+pub(super) fn verify_target(
+    expected: &BrokerOrderId,
+    received: &BrokerOrderId,
+) -> Result<(), GatewayError> {
+    if expected != received {
+        return Err(GatewayError::new(
+            ErrorCode::BrokerResponseInvalid,
+            "Live receipt identifies a different broker order",
+            false,
+            Some("Reconcile the requested order before retrying".to_string()),
+        ));
+    }
+    Ok(())
+}
 
 /// Receipt returned by [`LiveOrderWriter::submit_live`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -54,6 +74,27 @@ pub struct LiveModifyReceipt {
 /// Broker live-order writer boundary.
 #[async_trait]
 pub trait LiveOrderWriter: Send + Sync {
+    /// Submits a broker-linked bracket as one explicit adapter capability.
+    ///
+    /// Single-order support does not imply parent/child or OCA semantics.
+    /// Adapters must override this only when they implement those guarantees;
+    /// the default refuses before submitting any leg.
+    async fn submit_live_group(
+        &self,
+        _group: &ValidatedOrderGroup,
+        _idempotency_key: &IdempotencyKey,
+    ) -> Result<GroupSubmitReceipt, GatewayError> {
+        Err(GatewayError::new(
+            ErrorCode::BrokerCapabilityUnavailable,
+            "Configured live writer does not support broker-linked bracket orders",
+            false,
+            Some(
+                "Use an adapter with explicit bracket support before submitting a group"
+                    .to_string(),
+            ),
+        ))
+    }
+
     /// Submits a validated live order to the broker.
     async fn submit_live(
         &self,
@@ -72,7 +113,7 @@ pub trait LiveOrderWriter: Send + Sync {
     /// Modifies a previously-submitted live order at the broker.
     async fn modify_live(
         &self,
-        account_id: &AccountId,
+        approved_order: &ValidatedOrder,
         broker_order_id: &BrokerOrderId,
         changes: &OrderModifyFields,
         idempotency_key: &IdempotencyKey,
@@ -90,6 +131,16 @@ pub struct LocalCandidateLiveWriter;
 
 #[async_trait]
 impl LiveOrderWriter for LocalCandidateLiveWriter {
+    async fn submit_live_group(
+        &self,
+        group: &ValidatedOrderGroup,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<GroupSubmitReceipt, GatewayError> {
+        LocalCandidateLiveGroupWriter
+            .submit_live_group(group, idempotency_key)
+            .await
+    }
+
     async fn submit_live(
         &self,
         _order: &ValidatedOrder,
@@ -120,7 +171,7 @@ impl LiveOrderWriter for LocalCandidateLiveWriter {
 
     async fn modify_live(
         &self,
-        _account_id: &AccountId,
+        _approved_order: &ValidatedOrder,
         broker_order_id: &BrokerOrderId,
         _changes: &OrderModifyFields,
         _idempotency_key: &IdempotencyKey,
@@ -159,7 +210,7 @@ impl LiveOrderWriter for RefusingLiveWriter {
 
     async fn modify_live(
         &self,
-        _account_id: &AccountId,
+        _approved_order: &ValidatedOrder,
         _broker_order_id: &BrokerOrderId,
         _changes: &OrderModifyFields,
         _idempotency_key: &IdempotencyKey,
@@ -196,6 +247,18 @@ mod tests {
     use crate::internal::orders::IdempotencyKey;
     use rust_decimal::Decimal;
     use time::{Duration, OffsetDateTime};
+
+    #[test]
+    fn foreign_live_receipts_cannot_complete_a_cancel_or_modification() {
+        let expected = BrokerOrderId::from_static("123");
+        let received = BrokerOrderId::from_static("124");
+        assert_eq!(
+            super::verify_target(&expected, &received)
+                .err()
+                .map(|error| error.code),
+            Some(ErrorCode::BrokerResponseInvalid)
+        );
+    }
 
     fn order() -> ValidatedOrder {
         let Some(currency) = CurrencyCode::new("USD") else {

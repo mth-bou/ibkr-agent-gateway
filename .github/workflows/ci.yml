@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   pull_request:
   push:
     branches:
@@ -32,17 +33,63 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --features unstable-internal-test-support -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --features unstable-internal-test-support -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --features unstable-internal-test-support
+        run: cargo test --locked --workspace --no-fail-fast --features unstable-internal-test-support
 
       - name: Docs
-        run: cargo doc --workspace --no-deps
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --features unstable-internal-test-support
+
+  coverage:
+    name: Global line coverage (90% minimum)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install coverage toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.1
+          components: llvm-tools-preview
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: coverage
+
+      - name: Install coverage tool
+        run: cargo install cargo-llvm-cov --version 0.9.1 --locked
+
+      - name: Test and enforce global line coverage
+        run: |
+          mkdir -p target/coverage
+          cargo llvm-cov --locked --workspace --features unstable-internal-test-support --lcov --output-path target/coverage/lcov.info --fail-under-lines 90
+
+      - name: Export HTML report
+        if: always()
+        run: cargo llvm-cov report --html --output-dir target/coverage/html
+
+      - name: Upload coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: global-coverage
+          path: target/coverage
+          if-no-files-found: error
 
   package:
-    name: Package dry run
-    runs-on: ubuntu-latest
+    name: Packaged SDK and CLI / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            binary: ibkr-agent
+          - os: windows-latest
+            binary: ibkr-agent.exe
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -55,11 +102,20 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Package
-        run: cargo package --locked --no-verify
+      - name: Default feature tests
+        run: cargo test --locked --workspace --no-fail-fast
 
-      - name: Install CLI
-        run: cargo install --path . --locked --force
+      - name: Compile packaged archive
+        run: cargo package --locked
 
-      - name: Smoke test installed CLI
-        run: ibkr-agent health --json
+      - name: Exercise packaged public API and install CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          package_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          package_dir="target/package/ibkr-agent-gateway-$package_version"
+          cargo test --locked --no-fail-fast --manifest-path "$package_dir/Cargo.toml" --test contract_public_api --test contract_state_backup
+          cargo install --path "$package_dir" --locked --debug --force --root "$RUNNER_TEMP/ibkr-package-install"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/ibkr-package-install/bin/${{ matrix.binary }}" health --json
+          "$RUNNER_TEMP/ibkr-package-install/bin/${{ matrix.binary }}" state --help

@@ -1,15 +1,16 @@
 #![cfg(feature = "unstable-internal-test-support")]
 
 use async_trait::async_trait;
+// Use the stable exports for implementers of the new group capability.
+use ibkr_agent_gateway::orders::{GroupSubmitReceipt, OrderGroupId, ValidatedOrderGroup};
 use ibkr_agent_gateway::testing::{
     approval::ApprovalService,
     audit::{AuditHmacKey, SqliteAuditWriter},
     auth::{ORDERS_LIVE_SUBMIT, ORDERS_PREVIEW, ScopeSet},
-    backend::{FakeBackend, FakeFixtureStore},
     config::LiveTradingConfig,
     domain::{
-        AccountId, BrokerOrderId, ErrorCode, GatewayError, LocalUserId, OrderGroupId,
-        OrderPreviewId, ValidatedOrder, ValidatedOrderGroup,
+        AccountId, BrokerOrderId, ErrorCode, GatewayError, LocalUserId, OrderPreviewId,
+        ValidatedOrder,
     },
     mcp::order_groups::{McpOrderGroupContext, handle_bracket_preview, handle_live_bracket_submit},
     orders::{
@@ -20,7 +21,10 @@ use ibkr_agent_gateway::testing::{
     },
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 #[path = "common/live.rs"]
 mod live;
@@ -73,14 +77,14 @@ async fn live_bracket_submit_refuses_closed_kill_switch() -> Result<(), Box<dyn 
 #[tokio::test]
 async fn mcp_live_bracket_submit_consumes_approvals_and_replays()
 -> Result<(), Box<dyn std::error::Error>> {
-    let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi"));
+    let fixtures = live::fresh_live_fixtures()?;
     let writer =
         SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
     let live_writer = LocalCandidateLiveWriter;
     let live_group_writer = SequentialLiveOrderGroupWriter::new(&live_writer);
     let account = AccountId::from_static("DU1234567");
-    let context = McpOrderGroupContext {
-        backend: &backend,
+    let mut context = McpOrderGroupContext {
+        backend: &fixtures.backend,
         audit_writer: &writer,
         live_config: live::live_config(account.clone()),
         live_limit_policy: live::live_limit_policy()?,
@@ -116,6 +120,25 @@ async fn mcp_live_bracket_submit_consumes_approvals_and_replays()
         "idempotency_key": "live-bracket-mcp"
     });
 
+    // The stop-loss leg has no executable price bound and must not bypass a
+    // configured notional cap, even with a fresh quote and valid approvals.
+    let error = handle_live_bracket_submit(
+        &context,
+        &ScopeSet::local_with_live([ORDERS_LIVE_SUBMIT])?,
+        &args,
+    )
+    .await
+    .err()
+    .ok_or("unbounded stop leg must refuse configured notional caps")?;
+    assert_eq!(error.code, ErrorCode::LiveLimitRefused);
+    assert!(error.message.contains("LIVE_NOTIONAL_UNAVAILABLE"));
+
+    // This test exercises simulated approval/idempotency workflow only. An
+    // explicitly uncapped simulation policy permits its unbounded stop leg.
+    context.live_limit_policy.max_notional = None;
+    if let Some(limit) = &mut context.live_limit_policy.session_limit {
+        limit.max_session_notional = None;
+    }
     let first = handle_live_bracket_submit(
         &context,
         &ScopeSet::local_with_live([ORDERS_LIVE_SUBMIT])?,
@@ -158,11 +181,12 @@ async fn approve_leg(
             .as_str()
             .ok_or("preview id should be serialized")?,
     )?;
-    let approval = service.create_approval(
+    let approval = service.create_for(
         preview_id,
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
+        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveBracket,
     );
     writer.append_approval(&approval).await?;
     Ok(approval.approval_id.as_uuid().to_string())
@@ -216,7 +240,7 @@ async fn live_bracket_submit_returns_three_broker_ids() -> Result<(), Box<dyn st
 }
 
 #[tokio::test]
-async fn sequential_live_group_writer_reports_orphaned_parent()
+async fn live_group_without_explicit_capability_refuses_before_parent_submit()
 -> Result<(), Box<dyn std::error::Error>> {
     let account = AccountId::from_static("U1234567");
     let group = ValidatedOrderGroup {
@@ -226,26 +250,24 @@ async fn sequential_live_group_writer_reports_orphaned_parent()
         take_profit: live::validated_order(account.clone())?,
         stop_loss: live::validated_order(account)?,
     };
-    let writer = SequentialLiveOrderGroupWriter::new(&FailingAfterParentWriter);
+    let broker = FailingAfterParentWriter {
+        submit_calls: AtomicUsize::new(0),
+    };
+    let writer = SequentialLiveOrderGroupWriter::new(&broker);
     let error = writer
         .submit_live_group(&group, &IdempotencyKey::new("live-bracket-partial")?)
         .await
         .err()
-        .ok_or("take-profit failure should surface partial submit cleanup context")?;
+        .ok_or("missing group capability must refuse before submitting any leg")?;
 
-    assert_eq!(error.code, ErrorCode::BrokerBackendUnavailable);
-    assert!(error.message.contains("live-parent-submitted"));
-    assert!(
-        error
-            .user_action
-            .as_deref()
-            .unwrap_or_default()
-            .contains("live-parent-submitted")
-    );
+    assert_eq!(error.code, ErrorCode::BrokerCapabilityUnavailable);
+    assert_eq!(broker.submit_calls.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
-struct FailingAfterParentWriter;
+struct FailingAfterParentWriter {
+    submit_calls: AtomicUsize,
+}
 
 #[async_trait]
 impl LiveOrderWriter for FailingAfterParentWriter {
@@ -254,6 +276,7 @@ impl LiveOrderWriter for FailingAfterParentWriter {
         _order: &ValidatedOrder,
         idempotency_key: &IdempotencyKey,
     ) -> Result<LiveSubmitReceipt, GatewayError> {
+        self.submit_calls.fetch_add(1, Ordering::SeqCst);
         if idempotency_key.as_str().ends_with("-parent") {
             return Ok(LiveSubmitReceipt {
                 broker_order_id: BrokerOrderId::from_static("live-parent-submitted"),
@@ -283,7 +306,7 @@ impl LiveOrderWriter for FailingAfterParentWriter {
 
     async fn modify_live(
         &self,
-        _account_id: &AccountId,
+        _account_id: &ValidatedOrder,
         broker_order_id: &BrokerOrderId,
         _changes: &OrderModifyFields,
         _idempotency_key: &IdempotencyKey,
@@ -294,4 +317,55 @@ impl LiveOrderWriter for FailingAfterParentWriter {
             broker_status: Some("Modified".to_string()),
         })
     }
+}
+
+#[tokio::test]
+async fn bundled_client_portal_writer_refuses_group_before_any_network_call()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::cpapi::{ClientPortalClient, ClientPortalLiveWriter};
+    let client = ClientPortalClient::new(url::Url::parse("http://127.0.0.1:9/v1/api/")?, false)?;
+    let broker = ClientPortalLiveWriter::new(client);
+    let writer = SequentialLiveOrderGroupWriter::new(&broker);
+    let account = AccountId::from_static("U1234567");
+    let group = ValidatedOrderGroup {
+        group_id: OrderGroupId::new(),
+        account_id: account.clone(),
+        parent: live::validated_order(account.clone())?,
+        take_profit: live::validated_order(account.clone())?,
+        stop_loss: live::validated_order(account)?,
+    };
+    let error = writer
+        .submit_live_group(&group, &IdempotencyKey::new("unsupported-cpapi-bracket")?)
+        .await
+        .err()
+        .ok_or("CPAPI group must refuse")?;
+    assert_eq!(error.code, ErrorCode::BrokerCapabilityUnavailable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_candidate_writer_explicitly_supports_simulated_groups()
+-> Result<(), Box<dyn std::error::Error>> {
+    let account = AccountId::from_static("U1234567");
+    let group = ValidatedOrderGroup {
+        group_id: OrderGroupId::new(),
+        account_id: account.clone(),
+        parent: live::validated_order(account.clone())?,
+        take_profit: live::validated_order(account.clone())?,
+        stop_loss: live::validated_order(account)?,
+    };
+    let receipt: GroupSubmitReceipt = LiveOrderWriter::submit_live_group(
+        &LocalCandidateLiveWriter,
+        &group,
+        &IdempotencyKey::new("simulated-bracket")?,
+    )
+    .await?;
+    assert_eq!(receipt.broker_order_ids.len(), 3);
+    assert!(
+        receipt
+            .broker_order_ids
+            .iter()
+            .all(|id| id.as_str().starts_with("live-bracket-simulated-bracket-"))
+    );
+    Ok(())
 }

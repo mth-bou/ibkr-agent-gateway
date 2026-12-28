@@ -1,6 +1,8 @@
 //! Group order MCP tools.
 
-use super::super::schemas::{ToolSchema, object_schema, safe_output_schema};
+use super::super::schemas::{
+    ToolSchema, object_schema, object_schema_with_optional, safe_output_schema,
+};
 use crate::internal::auth::{ORDERS_LIVE_SUBMIT, ORDERS_PAPER_SUBMIT, ORDERS_PREVIEW};
 
 /// Bracket preview tool.
@@ -16,15 +18,18 @@ pub fn bracket_order_preview_schema() -> ToolSchema {
     ToolSchema {
         name: BRACKET_ORDER_PREVIEW_TOOL.to_string(),
         scope: ORDERS_PREVIEW.to_string(),
-        input_schema: object_schema(&[
-            "account_id",
-            "symbol",
-            "side",
-            "quantity",
-            "entry_limit_price",
-            "take_profit_limit_price",
-            "stop_loss_stop_price",
-        ]),
+        input_schema: object_schema_with_optional(
+            &[
+                "account_id",
+                "symbol",
+                "side",
+                "quantity",
+                "entry_limit_price",
+                "take_profit_limit_price",
+                "stop_loss_stop_price",
+            ],
+            &["currency"],
+        ),
         output_schema: safe_output_schema(),
     }
 }

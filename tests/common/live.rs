@@ -57,6 +57,11 @@ pub fn live_config(account_id: AccountId) -> LiveTradingConfig {
 pub fn approval(account_id: AccountId) -> ApprovalRecord {
     ApprovalRecord {
         approval_id: ApprovalId::new(),
+        purpose: if account_id.as_str().starts_with("DU") {
+            ibkr_agent_gateway::testing::approval::ApprovalPurpose::Paper
+        } else {
+            ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveSubmit
+        },
         preview_id: OrderPreviewId::new(),
         account_id,
         approved_by: LocalUserId::from_static("operator"),
@@ -131,6 +136,7 @@ pub fn live_limit_policy() -> Result<LiveLimitPolicy, GatewayError> {
             window_seconds: 300,
         }),
         session_limit: Some(LiveSessionLimit {
+            reset_daily_utc: false,
             max_orders_per_session: 20,
             max_session_notional: Some(Money {
                 amount: Decimal::new(5_000, 0),
@@ -188,4 +194,41 @@ pub fn market_snapshot() -> MarketSnapshot {
         staleness_seconds: 1,
         warnings: Vec::new(),
     }
+}
+
+/// Isolated fixture set with a freshly observed live quote; static fixture dates
+/// must never disable the production freshness gate in workflow tests.
+pub struct FreshLiveFixtures {
+    pub backend: ibkr_agent_gateway::testing::backend::FakeBackend,
+    root: std::path::PathBuf,
+}
+
+impl Drop for FreshLiveFixtures {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+pub fn fresh_live_fixtures() -> Result<FreshLiveFixtures, Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::backend::{FakeBackend, FakeFixtureStore};
+    let root = std::env::temp_dir().join(format!("ibkr-live-fixtures-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let fixtures = FreshLiveFixtures {
+        backend: FakeBackend::new(FakeFixtureStore::new(&root)),
+        root,
+    };
+    for entry in std::fs::read_dir("tests/fixtures/cpapi")? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            std::fs::copy(entry.path(), fixtures.root.join(entry.file_name()))?;
+        }
+    }
+    let path = fixtures.root.join("market_snapshot_live.json");
+    let mut snapshot: MarketSnapshot = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let now = OffsetDateTime::now_utc();
+    snapshot.source_timestamp = now;
+    snapshot.received_at = now;
+    snapshot.staleness_seconds = 0;
+    std::fs::write(path, serde_json::to_vec(&snapshot)?)?;
+    Ok(fixtures)
 }

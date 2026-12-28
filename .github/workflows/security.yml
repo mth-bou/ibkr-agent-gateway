@@ -1,6 +1,7 @@
 name: Security
 
 on:
+  workflow_call:
   pull_request:
   push:
     branches:
@@ -48,4 +49,4 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run secret regression tests
-        run: cargo test --workspace --features unstable-internal-test-support secret
+        run: cargo test --locked --workspace --features unstable-internal-test-support secret

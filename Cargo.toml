@@ -17,6 +17,8 @@ include = [
   "/README.md",
   "/config/local.example.yaml",
   "/config/remote.example.yaml",
+  "/config/relay-server.example.yaml",
+  "/config/sidecar-daemon.example.yaml",
   "/docs/**",
   "/examples/**",
   "/rust-toolchain.toml",
@@ -35,11 +37,16 @@ path = "src/bin/ibkr-agent.rs"
 workspace = true
 
 [dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 async-trait.workspace = true
 base64.workspace = true
 clap.workspace = true
 config.workspace = true
 hmac.workspace = true
+# Keep downstream library builds on a SQLite engine with the WAL fix.
+libsqlite3-sys = { version = "0.40", default-features = false, features = ["bundled"] }
+jsonschema = { version = "0.60", default-features = false }
 reqwest.workspace = true
 ring.workspace = true
 rust_decimal.workspace = true
@@ -55,6 +62,7 @@ tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [workspace]
 members = ["."]
@@ -78,15 +86,15 @@ rust_decimal = { version = "1", features = ["serde"] }
 schemars = { version = "0.8", features = ["uuid1"] }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 sha2 = "0.10"
-sqlx-core = { version = "=0.8.6", default-features = false, features = ["_rt-tokio", "time", "uuid"] }
-sqlx-sqlite = { version = "=0.8.6", default-features = false, features = ["bundled", "time", "uuid"] }
+sqlx-core = { version = "=0.9.1", default-features = false, features = ["_rt-tokio", "time", "uuid"] }
+sqlx-sqlite = { version = "=0.9.1", default-features = false, features = ["bundled", "time", "uuid"] }
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "macros", "parsing", "serde", "serde-well-known"] }
-tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
-url = { version = "2", features = ["serde"] }
+url = { version = "2.5.9", features = ["serde"] }
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
 wiremock = "0.6"
 zeroize = "1"
@@ -104,7 +112,8 @@ todo = "deny"
 dbg_macro = "deny"
 
 [dev-dependencies]
-tokio.workspace = true
+rmcp = { version = "3.17.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
+tokio = { workspace = true, features = ["process", "test-util"] }
 wiremock.workspace = true
 
 [profile.release]
@@ -375,4 +384,14 @@ required-features = ["unstable-internal-test-support"]
 [[test]]
 name = "schema_drift"
 path = "tests/schema_drift.rs"
+required-features = ["unstable-internal-test-support"]
+
+[[test]]
+name = "integration_broker_paper_qualification"
+path = "tests/integration_broker_paper_qualification.rs"
+required-features = ["unstable-internal-test-support"]
+
+[[test]]
+name = "integration_state_restore"
+path = "tests/integration_state_restore.rs"
 required-features = ["unstable-internal-test-support"]

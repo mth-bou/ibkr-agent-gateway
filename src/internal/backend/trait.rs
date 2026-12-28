@@ -51,6 +51,11 @@ pub trait IbkrBackend: Send + Sync {
         request: &HistoricalBarsRequest,
     ) -> BackendResult<Vec<HistoricalBar>>;
 
+    /// Whether a status lookup already fetches the complete account order list.
+    fn prefers_order_snapshot(&self) -> bool {
+        false
+    }
+
     /// Lists read-only orders.
     async fn orders(&self, account_id: &AccountId) -> BackendResult<Vec<ReadOnlyOrderRecord>>;
 

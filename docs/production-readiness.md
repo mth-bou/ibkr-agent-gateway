@@ -1,315 +1,229 @@
 # Production Readiness
 
-This checklist is for operators and developers preparing a real deployment of
-`ibkr-agent-gateway`.
+The current repository provides local implementations and automated tests.
+It is not a certification of an authenticated IBKR account, deployed OAuth
+server, external provider integration or production operation. Validate those
+layers independently before enabling broker writes.
 
-The package is intentionally conservative, but it is still unofficial software
-for financial workflows. Treat production enablement as an explicit deployment
-decision, not as a default mode.
+## Current Capability and Evidence
 
-## Current Deployment Status
+| Area | Implemented locally | Still requires independent evidence |
+|------|---------------------|-------------------------------------|
+| Rust SDK | `Gateway` session status, keepalive, accounts, contract search; lower-level facade modules | Application integration and durable coordination for direct service embedding |
+| CLI/MCP | Broader reads, previews, approvals, order services and scope-filtered schemas | Actual broker entitlements and client/transport interoperability |
+| Broker reads | Documented CPAPI request/response adapters and fake fixtures | Authenticated gateway reads using the exact deployed IBKR version |
+| Order writers | Local-candidate simulation, refusing writers and Client Portal adapters | Successful paper submit/status/modify/cancel and failure/restart scenarios |
+| Live gates | Explicit config, scopes, allowlist, approval, idempotency, limits and audit | Operator qualification, current broker state and emergency procedure |
+| Sidecar | Authenticated read-only relay/daemon, renewal/reconnect, durable revocation; local network and CLI process tests with mock CPAPI | Target-host TLS/proxy, deployment/restart/restore/load and authenticated IBKR qualification |
+| Providers | Local schemas/scenarios/snapshots and sample client configs | Actual OpenAI/Anthropic/Cursor/Continue sessions |
+| Operations | Durable SQLite workflow state, authenticated full-state backups, quarantined restore, audit verification/export and runbooks | Target-host storage, export/restore, deployment/load and incident drills |
 
-Ready for production-like validation:
+A tool schema or fake fixture does not establish a real broker capability.
+A green mock HTTP contract verifies our adapter expectations, not the availability
+of an endpoint or entitlement on a user's gateway.
 
-- SDK facade with fake and Client Portal Gateway backend constructors;
-- CLI runtime config loading for fake or Client Portal Gateway backends;
-- read-only broker data paths;
-- redacted audit storage and export;
-- local MCP stdio serving with scope-filtered tool discovery and audited calls;
-- remote MCP OAuth/OIDC validation primitives;
-- preview, paper, sidecar, provider compatibility, and live-gate domain logic;
-- live MCP submit/cancel handlers that load approval, preview, policy, writer,
-  market snapshot, and audit state server-side;
-- live MCP modify and bracket handlers that require approved replacement/group
-  previews, live limit checks, durable pending idempotency, and approval
-  consumption before they are considered complete;
-- mature MCP read surface for PnL, order history, account metadata, options,
-  greeks, depth, scanners, news, fundamentals, market sessions, FX rates, and
-  transfer history;
-- MCP approval creation for existing unexpired previews, scoped separately from
-  provider UI prompts;
-- live order lifecycle reconciliation with a SQLite pending-order backlog;
-- live order writer trait with a bundled Client Portal Gateway implementation
-  that returns broker-generated order ids and handles the IBKR reply-chain
-  confirmation protocol.
+## Local Acceptance Before Deployment
 
-Live submit, cancel, modify, and bracket flows delegate broker writes to a
-[`LiveOrderWriter`](../src/internal/orders/live_writer.rs) implementation
-or group writer built from it:
+Package durability, full-state backup/restore and standalone installation
+checks are described in [package operations](package-operations.md).
+Installation qualification is separate and applies only to selected modes;
+SDK/local use requires no hosted OAuth service.
 
-- [`ClientPortalLiveWriter`](../src/internal/cpapi/live_writer.rs) for
-  production deployments behind a real Client Portal Gateway;
-- `LocalCandidateLiveWriter` for CLI smoke tests and offline development —
-  it returns a deterministic local identifier and performs no network I/O;
-- `RefusingLiveWriter` as a fail-closed default for environments intentionally
-  kept out of broker execution.
+Run the checks in [testing.md](testing.md), inspect the package inventory and
+record the exact Git revision and artifact used. Keep default tests, internal
+feature tests, dependency audit and docs checks distinct. Verify remote CI and
+the installed artifact separately; local results do not substitute for them.
 
-The CLI `orders live-submit --enable-live` /
-`orders live-cancel --enable-live` commands default to
-`LocalCandidateLiveWriter` for offline smoke tests. Operators can select
-`--live-broker client-portal` to use `ClientPortalLiveWriter` with a
-configured Client Portal Gateway backend, or `--live-broker refusing` for
-fail-closed checks. MCP live modify uses the configured live writer. MCP live
-bracket uses `SequentialLiveOrderGroupWriter`, which delegates each leg to the
-configured live writer and does not claim broker-native OCA atomicity.
-
-## Hard Prerequisites
-
-Before exposing any non-local workflow:
-
-- run the full validation suite:
-
-  ```bash
-  cargo fmt --check
-  cargo clippy --workspace --all-targets --features unstable-internal-test-support -- -D warnings
-  cargo test --workspace --features unstable-internal-test-support
-  cargo test --workspace --features unstable-internal-test-support secret
-  cargo doc --workspace --no-deps
-  ```
-
-- verify the exact binary/library artifact that will be deployed;
-- configure audit storage and verify writes, tail reads, and exports;
-- run `ibkr-agent audit verify` against the target audit DB to confirm the
-  chained HMAC log is intact;
-- verify CLI `--config` loading with a missing-path negative test and a real
-  config smoke test;
-- supply stable deployment HMAC secrets from a secret manager;
-- confirm no broker cookies, bearer tokens, credentials, raw headers, local
-  paths, raw account ids, or Client Portal Gateway session material appear in
-  CLI, MCP, logs, fixtures, or audit output;
-- keep broker authentication separate from MCP/OAuth authorization.
-
-## Required Secrets
-
-Use deployment-specific secrets. Do not commit them.
+Configure a persistent SQLite database and stable deployment HMAC keys. Verify
+writes, tail/export and `ibkr-agent audit verify` against that database. Retain
+backups and practice restore. A configured retention floor does not create an
+external archive or an export schedule.
 
 | Secret | Purpose |
 |--------|---------|
-| `IBKR_AUDIT_HMAC_SECRET` | stable HMAC key for account/audit correlation |
-| `IBKR_REMOTE_TOKEN_HMAC_SECRET` | HMAC key for remote token-id audit hashes |
+| `IBKR_AUDIT_HMAC_SECRET` | Stable HMAC key for account and audit correlation |
+| `IBKR_REMOTE_TOKEN_HMAC_SECRET` | HMAC key for remote token-id correlation |
 
-Secrets should be at least 32 random bytes. Rotate only with a plan for audit
-correlation discontinuity.
+Use deployment-specific secrets of at least 32 random bytes. Rotation changes
+correlation and needs an explicit retention/migration plan. Broker cookies,
+credentials and tokens stay in the broker environment. MCP OAuth tokens never
+authenticate to IBKR and must never be forwarded there.
 
-## Read-Only Broker Deployment
+`ibkr-agent health` reports process liveness only. A successful install or
+health response does not prove broker login, account visibility or an order
+round trip.
 
-For real broker reads:
+## Broker Read Qualification
 
-- run the Interactive Brokers Client Portal Gateway locally or in the intended
-  private network boundary;
-- complete IBKR authentication outside this gateway;
-- use `GatewayConfig::client_portal(url)` or a verified runtime config path;
-- allow `verify_tls=false` only for localhost URLs;
-- test session required, expired, unavailable, and keepalive behavior before
-  using account or market-data tools;
-- validate the richer Spec 009 Client Portal mappings for options, scanners,
-  news, fundamentals, calendar/session, FX, and transfers against the exact
-  deployed Client Portal Gateway version before relying on them operationally.
-  The repository has fixture-backed mapper coverage and wiremock contracts for
-  the expected CPAPI paths/query parameters, but broker endpoint availability
-  can vary by IBKR deployment and entitlement.
+Use the [broker and paper procedure](broker-qualification.md) to record reads,
+paper lifecycle and failure/restart evidence separately.
 
-## Remote MCP
+Run Client Portal Gateway within the intended private/local boundary and log
+in manually outside this project. Use explicit CLI YAML configuration for the
+real backend. HTTPS always requires certificate verification. Confirm
+session required, expired and unavailable failures before treating any read as
+reliable. Broker endpoints expecting trading-session initialization must be
+qualified with the intended account and entitlements.
 
-Remote MCP requires:
+| CPAPI area | Adapter behavior |
+|------------|------------------|
+| Session/tickle, accounts/summary/ledger/positions | Normalizes documented wire fields into domain data |
+| Contracts, snapshots and bars | Uses documented broker requests, timestamps and market-data status |
+| Orders/status/trades | Normalizes real broker IDs/statuses and scopes results to the requested account |
+| Account metadata | Uses documented account discovery information |
+| Option greeks | Uses market snapshot fields for a known option contract |
+| FX rate | Uses the documented exchange-rate endpoint |
+| PnL daily/realtime, order history, options-chain discovery, depth, scanner, news, fundamentals, exchange sessions/holidays, transfer history | Explicit unsupported refusal before networking |
 
-- `remote_mcp.enabled: true`;
-- `safety.remote_mcp_enabled: true` in CLI YAML config, or
-  `safety.remote_public_mcp_enabled: true` when constructing
-  `GatewayConfiguration` directly from Rust;
-- HTTPS issuer and JWKS URLs;
-- RS256 JWTs against RSA JWKS keys in production builds;
-- accepted audiences/resources;
-- explicit allowed gateway scopes;
-- `remote_mcp.token_id_hmac_secret_env` in CLI YAML config, or a populated
-  `RemoteMcpConfig::token_id_hmac_secret` in SDK config;
-- configured gateway rate limiting with
-  `remote_mcp.rate_limit_max_requests` and
-  `remote_mcp.rate_limit_window_seconds`;
-- a bounded connection cap with `remote_mcp.max_connections`, plus upstream
-  connection limits for internet-facing deployments.
+The last row can have fake fixtures and advertised MCP interfaces while the
+Client Portal backend refuses it. Do not restore invented paths or map unknown
+wire fields to plausible empty values to make these tools appear supported.
 
-Remote MCP bearer tokens must never be forwarded to IBKR or stored raw in audit.
+## Preview and Financial Controls
 
-## Sidecar Relay
+Previews are local, non-executable estimates. Normal previews do not contain
+broker-provided commission or margin estimates. The risk engine refuses
+nonpositive prices/quantities, invalid trailing percentages, inconsistent
+currencies and unrepresentable decimal arithmetic. Currency mismatch is a
+refusal, not permission to compare different currencies numerically.
 
-Use sidecar relay only when:
+The standalone preview evaluator has no submission history, quote or approval
+context. Configured frequency, freshness and preview-approval fields therefore
+produce explicit `ORDER_*_NOT_EVALUATED` warnings. They do not protect execution
+on their own. Live services use separate contextual limits.
 
-- remote MCP is already validated;
-- a sidecar identity and pairing record exist;
-- heartbeat and relay session binding are verified;
-- forwarded payloads contain hashes and safe tool metadata only;
-- local Client Portal Gateway login still happens manually outside the gateway.
+The optional YAML `market_data` read policy accepts
+`max_snapshot_age_seconds`, `allow_delayed`, `stale_policy: warn|refuse` and
+`missing_timestamp_policy: refuse`. It is applied through the common CLI/MCP
+backend wrapper, recomputes quote age from source timestamps and either labels
+stale results with warnings or refuses them. Its permissive read defaults do
+not weaken execution guards.
 
-## Preview and Paper Trading
+Live quote guards require current live data for the same contract, coherent
+positive prices and matching currencies. They evaluate source/receive timestamps
+against current time, reject future/inconsistent timestamps and refuse delayed,
+stale, crossed or mismatched quotes. A configured price collar retains a
+30-second default freshness bound when no separate age value is supplied.
 
-Order preview is non-executable. It must remain useful for validation without
-creating broker-side state.
+Configured order/session notional caps require a deterministic limit-price
+exposure in the policy currency. Stop, market or trailing orders without a
+limit price cannot bypass those caps. Missing session exposure also refuses;
+it is not treated as zero. A capped session also refuses unknown historical
+exposure, including recovery records without a proven notional. Operational session counters must be read from the
+trusted durable workflow layer. Live account execution is reserved before
+counter refresh and risk evaluation, so concurrent requests cannot both use
+the same stale budget. Historical notional summation also refuses overflow;
+paper receipts do not count as live execution.
 
-Paper submit/cancel/modify require:
+## Paper Qualification
 
-- explicit paper enablement;
-- paper scopes;
-- persisted approval records;
-- idempotency keys;
-- audit availability;
-- refusal tests for disabled config, missing approval, and idempotency
-  conflicts.
+Paper submit requires an enabled paper workflow, an allowlisted paper account,
+its explicit scope, an unexpired persisted preview/approval, a unique
+idempotency key, audit availability and the intended writer. Cancel/modify have
+their own scopes and idempotency checks. See [paper-orders.md](paper-orders.md).
 
-MCP-created approvals require `ibkr:approvals:create` and an existing unexpired
-server-side preview. Provider approval prompts remain display-only UX and do not
-replace gateway approval records.
+A `local-candidate-*` or `paper-*` simulated receipt is not evidence IBKR
+accepted an order. Select `--paper-broker client-portal` on CLI submit/cancel or MCP startup, with
+`paper_trading.enabled: true`, an explicit paper account allowlist and the
+Client Portal read backend. Then verify
+the broker order/status in a real paper session before qualifying live code.
+Exercise submit, status, modification, cancellation, rejected replies, auth
+expiry, network uncertainty and process restart. The lower-level SDK's
+in-memory `IdempotencyStore` alone does not persist across process restarts.
 
-## Live Trading
+Durable CLI/MCP submission reserves one-use approvals before invoking a writer.
+Successful completion records receipt/idempotency and consumes approvals in a
+SQLite transaction. Pending or uncertain broker outcomes remain blocked for
+reconciliation; a lost HTTP response is not proof that no order was accepted.
 
-Do not enable live trading until all items in [paper-to-live.md](paper-to-live.md)
-and [live-runbook.md](live-runbook.md) are satisfied.
+## Remote MCP Qualification
 
-### Code-Enforced Gates vs Operator-Verified Checks
+HTTP MCP requires both `remote_mcp.enabled` and CLI YAML
+`safety.remote_mcp_enabled` (SDK configuration names the latter
+`safety.remote_public_mcp_enabled`). Configure an HTTPS issuer/JWKS, accepted
+audiences/resource, an explicit allowed scope set, token-id HMAC secret,
+rate-limit window/count and connection cap. Validate missing/expired/wrong
+issuer/wrong audience/insufficient-scope requests against the actual identity
+provider. See [remote-mcp-oauth.md](remote-mcp-oauth.md).
 
-The gateway enforces most of the live readiness contract mechanically. The
-remaining items require deployment-side validation that no library can
-perform on the operator's behalf.
+Use TLS termination and target-host connection/rate controls appropriate to the
+deployment. Test malformed requests, slow clients, disconnected responses,
+reconciliation and shutdown on the installed server. HTTP and stdio servers
+run session keepalive (`POST /tickle`) every 60 seconds and live reconciliation
+at `live_trading.reconciler_interval_seconds`. A keepalive failure requires
+operator attention; it cannot reauthenticate the IBKR session. Local transport tests are
+not proof of internet-facing load capacity or multi-instance coordination.
 
-**Config-validated at startup** — the gateway refuses to start otherwise:
+## Sidecar Qualification
 
-- `live_trading.enabled: true`;
-- `safety.live_trading_enabled: true` — an independent flag deliberately
-  separated from `live_trading.enabled` so a single misconfigured value
-  cannot unlock live trading on its own. The gateway refuses if one is set
-  without the other;
-- `live_trading.allowed_accounts` is non-empty;
-- `live_trading.risk_policy_id` is set;
-- `live_trading.paper_to_live_checklist_acknowledged: true`;
-- `audit.live_write_retention_days >= 2555` (see
-  [audit-retention.md](audit-retention.md)).
+The read-only network topology is implemented and locally exercised: remote
+gateway backend -> private relay -> outbound local daemon -> local Client
+Portal Gateway. Follow [sidecar-relay.md](sidecar-relay.md) for standalone
+settings, stable IDs, distinct environment role credentials, persistent SQLite
+revocation and resource bounds. The relay listener binds loopback behind an
+operator-managed HTTPS proxy. Relay clients require TLS except literal-loopback
+HTTP tests; the backend factory refuses TLS bypass.
 
-**Runtime gates evaluated on every live submit/cancel/modify/bracket** — the
-request is refused before the writer is invoked:
+Local tests include real `sidecar serve` / `sidecar run` subprocesses, mock
+CPAPI reads, reconnect, relay restart on the same port, SIGTERM and missing
+manual login. They do not authenticate to IBKR or validate the deployed TLS
+proxy. Before target-host acceptance, verify HTTPS exposure and role separation,
+server/daemon service supervision, manual IBKR login and expiry, reconnect after
+network outages, durable revocation during a read, and paired database/audit-key
+backup and restore. Test the intended concurrent workload and inspect redacted
+audit evidence from the installed services.
 
-- live submit, cancel, modify, or bracket submit scope granted;
-- target account present in `live_trading.allowed_accounts` loaded from the
-  validated runtime configuration;
-- approval record one-use, unexpired, account-matched;
-- idempotency key present (forwarded to the broker as `cOID` for
-  broker-side de-duplication);
-- validated order preview not expired;
-- live risk policy passes for the approved order or bracket legs (notional,
-  quantity, symbol, asset class, frequency, session exposure, price collar,
-  and quote freshness);
-- live frequency/session counters and session notional are derived from durable
-  audit workflow state before risk evaluation, not trusted from caller input;
-  notional counters are deterministic limit-price exposure counters, so market,
-  stop, and trailing-stop orders without `limit_price` are covered by order
-  count, quantity, symbol/asset-class, price-collar, and quote-freshness gates
-  rather than session-notional arithmetic;
-- kill switch open;
-- audit storage available;
-- paper-to-live migration checklist acknowledged on the request
-  (`paper_trading_validated`, `approvals_reviewed`, `limits_reviewed`,
-  `kill_switch_tested`, `incident_runbook_reviewed`).
+Keep the relay private. Its bearer credentials authenticate infrastructure
+roles; the existing remote MCP OAuth/scopes still authorize clients. The closed
+relay protocol carries 28 typed read operations and no paper/live order writes.
+Unsupported CPAPI contextual reads remain refused. R053 records local network
+delivery; R054–R057 remain separate provider, broker and deployment gates.
 
-**Operator-verified before flipping the safety flag** — no library can
-check these for you:
+## Live Qualification
 
-- run the full paper submit/cancel/modify flow against the same account family;
-- close and reopen the kill switch in the deployed environment and
-  confirm refusal during the closed window;
-- confirm the audit storage actually writes to its target volume and that
-  retention export is automated before purge (the 2555-day floor is
-  validated by config, but the export pipeline is your responsibility);
-- validate `ClientPortalLiveWriter` against your IBKR paper environment
-  before promoting to a live account;
-- review and rehearse [live-runbook.md](live-runbook.md) emergency
-  procedures with the on-call operator.
+Complete [paper-to-live.md](paper-to-live.md) and [live-runbook.md](live-runbook.md)
+first. Live enablement requires both independent feature/safety flags,
+allowlisted accounts, a complete `live_trading.limit_policy` whose `policy_id`
+exactly matches `live_trading.risk_policy_id`, checklist acknowledgment and
+the configured audit retention floor (at least 2555 days for live writes).
+The CLI refuses a missing/disabled/mismatched policy and requires positive
+quantity, frequency, session and quote guards. No symbol, quantity or currency
+limit is synthesized from the policy id. Public SDK consumers supply their
+trusted policy registry explicitly.
 
-Close the kill switch on uncertainty.
+Submit/modify require an approved unexpired candidate, one-use approval,
+request idempotency, current risk/quote context, open kill switch and writable
+audit storage. Cancel also requires its explicit authorization/config/account/
+kill-switch/audit gates. Cancellation does not create exposure and does not
+require a new preview approval. A closed kill switch blocks gateway writes;
+existing broker orders remain active until separately resolved at IBKR.
+The operator `kill-switch status|open|close` CLI commands use the same SQLite
+state as running servers. Use the same config/database and key, supply a reason
+for changes, and verify the closed state from a subsequent MCP request. Opening
+requires the live-submit scope and enabled live config; closing uses the
+live-cancel scope. It does not recall an already in-flight broker request.
 
-### Live order writer wiring
+The bundled Client Portal writer supports bounded order requests and the IBKR
+reply confirmation chain. Its adapter and contract tests do not qualify live
+trading. Real linked brackets require broker-native parent/child or OCA
+semantics; sequentially sending three independent legs is insufficient. Use
+only simulated grouped workflows until the broker-native adapter is delivered.
 
-When the gates pass, the live flow delegates the broker call to the configured
-writer boundary. CLI deployments select the bundled Client Portal writer with
-`--live-broker client-portal` and a `broker.backend: client_portal_gateway`
-config. Library consumers should treat the public `LiveOrderWriter` trait as
-the stable extension point; the bundled Client Portal adapter remains an
-internal CLI/runtime adapter unless it is promoted through `src/public/*`.
+Before operator approval, verify the exact writer and policy selected, practice
+emergency disable, inspect open orders directly at IBKR, test uncertain-outcome
+recovery and export/restore the audit database. Provider confirmation UI does
+not replace a gateway approval record.
 
-Live submit, modify, and bracket submit also require a server-side
-`LivePolicyRegistry`. The request only names `live_trading.risk_policy_id`; the
-gateway loads the corresponding `LiveLimitPolicy` from trusted runtime
-configuration before evaluating limits. The live policy should keep
-`max_price_deviation_bps` and `max_quote_age_seconds` enabled so live writes
-refuse stale or out-of-band quotes instead of relying only on notional limits.
+## Publication
 
-Successful live submits and non-terminal live modifies are stored in the SQLite
-`live_orders_pending` backlog.
-The MCP runtime polls `IbkrBackend::order_status` on
-`live_trading.reconciler_interval_seconds`, records lifecycle transitions, and
-removes terminal orders from the backlog. Startup also rebuilds the backlog
-from completed live idempotency records so non-terminal orders remain tracked
-after a restart.
-
-The bundled Client Portal writer:
-
-- posts orders to `/iserver/account/{accountId}/orders` with `cOID` set to
-  the idempotency key for broker-side de-duplication;
-- handles the reply chain (`POST /iserver/reply/{replyId}`) up to a
-  configurable depth (default 5) so warning prompts are confirmed once;
-- refuses market orders and missing limit prices at the writer boundary,
-  in addition to the upstream risk gates;
-- returns the broker-generated order id or status in the lifecycle record;
-- maps `401` to `BROKER_SESSION_REQUIRED`, transport failures to
-  `BROKER_BACKEND_UNAVAILABLE`, and oversized responses to
-  `BROKER_RESPONSE_INVALID`.
-
-Validate the writer in a paper environment before promoting to live. The
-contract test suite
-(`tests/contract_cpapi_live_writer.rs`) covers the happy path, reply
-confirmation, depth limit, market/limit refusals, `401`, decimal
-serialization, broker error fields, and cancel response parsing.
-Contextual read CPAPI contracts
-(`tests/contract_cpapi_contextual_reads.rs`) cover the expected paths and query
-parameters for options, greeks, market depth, scanners, news, fundamentals,
-calendar/session, FX, transfer history, and encoded query values. Treat those
-paths as gateway adapter contracts, not proof that every endpoint exists in the
-currently deployed IBKR Client Portal Gateway build; verify contextual reads
-against the exact IBKR Gateway version and entitlements before enabling them for
-production operations.
-
-## Package Publication
-
-### Pre-Publish Runbook
-
-Run the full gate suite, confirm the tarball contents, then tag and publish:
+After all local release checks, inspect:
 
 ```bash
-# 1. Quality gates
-cargo fmt --check
-cargo clippy --workspace --all-targets --features unstable-internal-test-support -- -D warnings
-cargo test --workspace --features unstable-internal-test-support
-cargo test --workspace --features unstable-internal-test-support secret
-cargo doc --workspace --no-deps
-cargo audit
-
-# 2. Tarball contents
 cargo package --allow-dirty --no-verify --list
 cargo publish --dry-run --locked
-
-# 3. Tag and publish
-git tag -a vX.Y.Z -m "vX.Y.Z — release notes"
-git push origin vX.Y.Z
-cargo publish --locked
 ```
 
-### Tarball Contents
-
-The package must not include local agent directories, editor state, build
-outputs, private configs, broker session files, tokens, or machine-specific
-paths. The `include` list in `Cargo.toml` is the source of truth — it
-enumerates exactly what ships and fails closed for everything else.
-
-Verify after every change that touches the repo root:
-
-```bash
-cargo package --allow-dirty --no-verify --list | head
-```
+`Cargo.toml`'s package include list controls published contents. Exclude private
+configs, session material, secrets, agent/editor state and build artifacts.
+Tagging, publishing, deployment and broker enablement are separate authorized
+actions; this document does not perform them.

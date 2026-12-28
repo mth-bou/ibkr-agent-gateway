@@ -9,8 +9,8 @@ use crate::cli::runtime::CliRuntime;
 use crate::internal::audit::{AuditDecision, AuditEventType, AuditResultStatus};
 use crate::internal::auth::{
     ACCOUNTS_READ, AUDIT_READ, HEALTH_READ, MARKETDATA_READ, ORDERS_LIVE_CANCEL,
-    ORDERS_LIVE_SUBMIT, ORDERS_PAPER_CANCEL, ORDERS_PAPER_SUBMIT, ORDERS_PREVIEW, ORDERS_READ,
-    PORTFOLIO_READ, POSITIONS_READ,
+    ORDERS_LIVE_MODIFY, ORDERS_LIVE_SUBMIT, ORDERS_PAPER_CANCEL, ORDERS_PAPER_SUBMIT,
+    ORDERS_PREVIEW, ORDERS_READ, PORTFOLIO_READ, POSITIONS_READ,
 };
 use crate::internal::domain::{ErrorCode, GatewayError};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -46,9 +46,37 @@ pub enum LiveBrokerChoice {
     Refusing,
 }
 
+/// Paper writer explicitly selected by the operator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum PaperBrokerChoice {
+    /// Simulate paper writes without broker network calls.
+    LocalCandidate,
+    /// Submit to configured, allowlisted Client Portal paper accounts.
+    ClientPortal,
+    /// Refuse all paper writes.
+    Refusing,
+}
+
 /// Top-level commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Offline full-state backup and restoration; no broker backend is started.
+    State {
+        #[command(subcommand)]
+        command: StateCommand,
+    },
+    /// Diagnose a deployed OAuth MCP endpoint using a dedicated health-only token.
+    CompatProbe {
+        /// Canonical public HTTPS MCP resource URL.
+        #[arg(long)]
+        endpoint: String,
+        /// Expected OAuth issuer URL; never discovered from untrusted input.
+        #[arg(long)]
+        issuer: String,
+        /// Environment variable containing a dedicated health-only OAuth token.
+        #[arg(long)]
+        token_env: String,
+    },
     /// Gateway health.
     Health,
     /// Broker backend commands.
@@ -123,6 +151,12 @@ pub enum Command {
         #[command(subcommand)]
         command: AuditCommand,
     },
+    /// Durable live kill switch shared with running gateway processes.
+    KillSwitch {
+        /// Operator action.
+        #[command(subcommand)]
+        command: KillSwitchCommand,
+    },
     /// MCP commands.
     Mcp {
         /// MCP subcommand.
@@ -134,6 +168,23 @@ pub enum Command {
         /// Sidecar subcommand.
         #[command(subcommand)]
         command: SidecarCommand,
+    },
+}
+
+/// Operator actions on the durable live gate.
+#[derive(Debug, Subcommand)]
+pub enum KillSwitchCommand {
+    /// Inspect the persisted gate.
+    Status,
+    /// Permit future live writes after all other gates pass.
+    Open {
+        #[arg(long)]
+        reason: String,
+    },
+    /// Refuse future live writes immediately.
+    Close {
+        #[arg(long)]
+        reason: String,
     },
 }
 
@@ -172,7 +223,7 @@ pub enum AccountsCommand {
 /// Approval commands.
 #[derive(Debug, Subcommand)]
 pub enum ApprovalsCommand {
-    /// Create a local paper approval record.
+    /// Create an approval. Defaults to paper only.
     Create {
         /// Account id.
         #[arg(long)]
@@ -180,6 +231,15 @@ pub enum ApprovalsCommand {
         /// Preview id returned by `orders preview`.
         #[arg(long)]
         preview_id: String,
+        /// Approve one new live order.
+        #[arg(long,conflicts_with_all=["live_modify","live_bracket"])]
+        live_submit: bool,
+        /// Approve a replacement for this live broker order ID.
+        #[arg(long, conflicts_with = "live_bracket")]
+        live_modify: Option<String>,
+        /// Approve this leg of a live bracket.
+        #[arg(long)]
+        live_bracket: bool,
         /// Approval TTL in seconds.
         #[arg(long, default_value_t = 300)]
         ttl_seconds: i64,
@@ -215,28 +275,28 @@ pub enum ContractsCommand {
     Search {
         /// Query text.
         query: String,
-        /// Asset class, accepted for contract compatibility.
-        #[arg(long)]
-        asset_class: Option<String>,
-        /// Currency, accepted for contract compatibility.
-        #[arg(long)]
-        currency: Option<String>,
-        /// Exchange, accepted for contract compatibility.
-        #[arg(long)]
+        /// Filter stock or ETF candidates.
+        #[arg(long, value_parser = commands::contracts::parse_asset_class)]
+        asset_class: Option<crate::internal::domain::AssetClass>,
+        /// Filter the trading currency (case insensitive).
+        #[arg(long, value_parser = commands::contracts::parse_currency)]
+        currency: Option<crate::internal::domain::CurrencyCode>,
+        /// Filter the exchange or route (case insensitive).
+        #[arg(long, value_parser = commands::contracts::parse_exchange)]
         exchange: Option<String>,
     },
     /// Resolve a contract.
     Resolve {
         /// Symbol or query.
         query: String,
-        /// Asset class, accepted for contract compatibility.
-        #[arg(long)]
-        asset_class: Option<String>,
-        /// Currency, accepted for contract compatibility.
-        #[arg(long)]
-        currency: Option<String>,
-        /// Exchange, accepted for contract compatibility.
-        #[arg(long)]
+        /// Filter stock or ETF candidates.
+        #[arg(long, value_parser = commands::contracts::parse_asset_class)]
+        asset_class: Option<crate::internal::domain::AssetClass>,
+        /// Filter the trading currency (case insensitive).
+        #[arg(long, value_parser = commands::contracts::parse_currency)]
+        currency: Option<crate::internal::domain::CurrencyCode>,
+        /// Filter the exchange or route (case insensitive).
+        #[arg(long, value_parser = commands::contracts::parse_exchange)]
         exchange: Option<String>,
     },
 }
@@ -320,6 +380,9 @@ pub enum OrdersCommand {
         /// Explicitly enable paper submit.
         #[arg(long, default_value_t = false)]
         enable_paper: bool,
+        /// Paper writer backend.
+        #[arg(long, value_enum, default_value_t = PaperBrokerChoice::LocalCandidate)]
+        paper_broker: PaperBrokerChoice,
     },
     /// Cancel a paper order candidate when explicitly enabled.
     Cancel {
@@ -335,6 +398,9 @@ pub enum OrdersCommand {
         /// Explicitly enable paper cancel.
         #[arg(long, default_value_t = false)]
         enable_paper: bool,
+        /// Paper writer backend.
+        #[arg(long, value_enum, default_value_t = PaperBrokerChoice::LocalCandidate)]
+        paper_broker: PaperBrokerChoice,
     },
     /// Live order submit gated by explicit live flags.
     LiveSubmit {
@@ -353,7 +419,7 @@ pub enum OrdersCommand {
         /// Simulate the required live submit scope.
         #[arg(long, default_value_t = false)]
         live_scope: bool,
-        /// Simulate an open kill switch.
+        /// Deprecated: use kill-switch open --reason before this command.
         #[arg(long, default_value_t = false)]
         open_kill_switch: bool,
         /// Acknowledge the paper-to-live checklist.
@@ -380,7 +446,7 @@ pub enum OrdersCommand {
         /// Simulate the required live cancel scope.
         #[arg(long, default_value_t = false)]
         live_scope: bool,
-        /// Simulate an open kill switch.
+        /// Deprecated: use kill-switch open --reason before this command.
         #[arg(long, default_value_t = false)]
         open_kill_switch: bool,
         /// Acknowledge the paper-to-live checklist.
@@ -407,6 +473,29 @@ pub enum ExecutionsCommand {
         /// Optional from timestamp.
         #[arg(long)]
         from: Option<String>,
+    },
+}
+
+/// Offline runtime maintenance commands using explicit files and a key reference.
+#[derive(Debug, Subcommand)]
+pub enum StateCommand {
+    /// Back up an existing complete workflow database without overwriting files.
+    Backup {
+        #[arg(long)]
+        database: std::path::PathBuf,
+        #[arg(long)]
+        output: std::path::PathBuf,
+        #[arg(long)]
+        hmac_secret_env: String,
+    },
+    /// Restore an authenticated backup to a new, write-quarantined database.
+    Restore {
+        #[arg(long)]
+        input: std::path::PathBuf,
+        #[arg(long)]
+        output: std::path::PathBuf,
+        #[arg(long)]
+        hmac_secret_env: String,
     },
 }
 
@@ -462,7 +551,10 @@ pub enum McpCommand {
         /// Live writer backend for explicit live MCP tools.
         #[arg(long, value_enum, default_value_t = LiveBrokerChoice::LocalCandidate)]
         live_broker: LiveBrokerChoice,
-        /// Open the in-memory live kill switch for this MCP server process.
+        /// Paper writer backend for explicit paper MCP tools.
+        #[arg(long, value_enum, default_value_t = PaperBrokerChoice::LocalCandidate)]
+        paper_broker: PaperBrokerChoice,
+        /// Deprecated. Use the authorized kill-switch open command before startup.
         #[arg(long, default_value_t = false)]
         open_live_kill_switch: bool,
     },
@@ -471,6 +563,24 @@ pub enum McpCommand {
 /// Sidecar commands.
 #[derive(Debug, Subcommand)]
 pub enum SidecarCommand {
+    /// Run the private remote relay service behind HTTPS termination.
+    Serve {
+        /// Explicit relay settings file.
+        #[arg(long)]
+        settings: std::path::PathBuf,
+    },
+    /// Run the local outbound-only sidecar daemon.
+    Run {
+        /// Explicit daemon settings file.
+        #[arg(long)]
+        settings: std::path::PathBuf,
+    },
+    /// Revoke the configured pairing durably, including on running relays.
+    Revoke {
+        /// Explicit relay settings file.
+        #[arg(long)]
+        settings: std::path::PathBuf,
+    },
     /// Sidecar identity commands.
     Identity {
         /// Identity subcommand.
@@ -590,6 +700,30 @@ pub async fn run_from_args(
 
 /// Runs the parsed CLI.
 pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> {
+    if let Command::State { command } = &cli.command {
+        if cli.config.is_some() {
+            return Err(GatewayError::new(
+                ErrorCode::ConfigInvalid,
+                "State maintenance uses explicit files and does not accept --config",
+                false,
+                None,
+            ));
+        }
+        return commands::state::run(command, cli.json).await;
+    }
+    if let Command::CompatProbe {
+        endpoint,
+        issuer,
+        token_env,
+    } = &cli.command
+    {
+        return commands::compat::run(endpoint, issuer, token_env, cli.json).await;
+    }
+    if let Command::Sidecar { command } = &cli.command
+        && let Some(result) = commands::sidecar::network_command(command).await
+    {
+        return result;
+    }
     let runtime = CliRuntime::load(cli.config.as_deref()).await?;
     let audit_metadata = command_audit_metadata(&cli.command);
     if let Some(metadata) = audit_metadata
@@ -606,8 +740,27 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
         return attach_audit_event_id(result, audit_event_id);
     }
 
+    // Never delay an operator stop behind broker I/O or a backlog scan.
+    if !matches!(cli.command, Command::KillSwitch { .. }) {
+        runtime.recover_orders().await?;
+    }
     let result = match &cli.command {
+        Command::State { command } => commands::state::run(command, cli.json).await,
+        Command::CompatProbe {
+            endpoint,
+            issuer,
+            token_env,
+        } => commands::compat::run(endpoint, issuer, token_env, cli.json).await,
         Command::Health => commands::health::run(cli.json),
+        Command::KillSwitch { command } => {
+            commands::kill_switch::run(
+                &runtime.audit_writer,
+                command,
+                runtime.live_trading_config.enabled,
+                cli.json,
+            )
+            .await
+        }
         Command::Backend {
             command: BackendCommand::Status,
         } => commands::backend::status(runtime.backend.as_ref(), cli.json).await,
@@ -623,13 +776,51 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
                     account,
                     preview_id,
                     ttl_seconds,
+                    live_submit,
+                    live_modify,
+                    live_bracket,
                 },
         } => {
-            commands::approvals::create(
+            use crate::internal::approval::ApprovalPurpose;
+            let purpose = if let Some(id) = live_modify {
+                ApprovalPurpose::LiveModify(
+                    crate::internal::domain::BrokerOrderId::new(id.clone()).ok_or_else(|| {
+                        GatewayError::new(
+                            ErrorCode::OrderValidationFailed,
+                            "Invalid broker order ID",
+                            false,
+                            None,
+                        )
+                    })?,
+                )
+            } else if *live_submit {
+                ApprovalPurpose::LiveSubmit
+            } else if *live_bracket {
+                ApprovalPurpose::LiveBracket
+            } else {
+                ApprovalPurpose::Paper
+            };
+            if purpose != ApprovalPurpose::Paper
+                && (!runtime.live_trading_config.enabled
+                    || !runtime
+                        .live_trading_config
+                        .allowed_accounts
+                        .iter()
+                        .any(|a| a.as_str() == account))
+            {
+                return Err(GatewayError::new(
+                    ErrorCode::LiveTradingDisabled,
+                    "Live approval requires an enabled allowlisted account",
+                    false,
+                    None,
+                ));
+            }
+            commands::approvals::create_for(
                 &runtime.audit_writer,
                 account,
                 preview_id,
                 *ttl_seconds,
+                purpose,
                 cli.json,
             )
             .await
@@ -647,20 +838,44 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
             command:
                 ContractsCommand::Search {
                     query,
-                    asset_class: _,
-                    currency: _,
-                    exchange: _,
+                    asset_class,
+                    currency,
+                    exchange,
                 },
-        } => commands::contracts::search(runtime.backend.as_ref(), query, cli.json).await,
+        } => {
+            commands::contracts::search(
+                runtime.backend.as_ref(),
+                query,
+                commands::contracts::ContractFilters {
+                    asset_class: *asset_class,
+                    currency: currency.as_ref(),
+                    exchange: exchange.as_deref(),
+                },
+                cli.json,
+            )
+            .await
+        }
         Command::Contracts {
             command:
                 ContractsCommand::Resolve {
                     query,
-                    asset_class: _,
-                    currency: _,
-                    exchange: _,
+                    asset_class,
+                    currency,
+                    exchange,
                 },
-        } => commands::contracts::resolve(runtime.backend.as_ref(), query, cli.json).await,
+        } => {
+            commands::contracts::resolve(
+                runtime.backend.as_ref(),
+                query,
+                commands::contracts::ContractFilters {
+                    asset_class: *asset_class,
+                    currency: currency.as_ref(),
+                    exchange: exchange.as_deref(),
+                },
+                cli.json,
+            )
+            .await
+        }
         Command::Market {
             command: MarketCommand::Snapshot { contract_id },
         } => commands::market::snapshot(runtime.backend.as_ref(), contract_id, cli.json).await,
@@ -729,6 +944,7 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
                     approval_id,
                     idempotency_key,
                     enable_paper,
+                    paper_broker,
                 },
         } => match (
             account.as_deref(),
@@ -736,8 +952,13 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
             idempotency_key.as_deref(),
         ) {
             (Some(account), Some(approval_id), Some(idempotency_key)) => {
-                commands::orders_paper::submit(
-                    &runtime.audit_writer,
+                let writer = runtime.paper_order_writer(*paper_broker)?;
+                commands::orders_paper::submit_with_runtime(
+                    commands::orders_paper::PaperOrderCommandRuntime {
+                        audit_writer: &runtime.audit_writer,
+                        writer: writer.as_ref(),
+                        config: &runtime.paper_trading_config,
+                    },
                     account,
                     approval_id,
                     idempotency_key,
@@ -761,6 +982,7 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
                     broker_order_id,
                     idempotency_key,
                     enable_paper,
+                    paper_broker,
                 },
         } => match (
             account.as_deref(),
@@ -768,8 +990,13 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
             idempotency_key.as_deref(),
         ) {
             (Some(account), Some(broker_order_id), Some(idempotency_key)) => {
-                commands::orders_paper::cancel(
-                    &runtime.audit_writer,
+                let writer = runtime.paper_order_writer(*paper_broker)?;
+                commands::orders_paper::cancel_with_runtime(
+                    commands::orders_paper::PaperOrderCommandRuntime {
+                        audit_writer: &runtime.audit_writer,
+                        writer: writer.as_ref(),
+                        config: &runtime.paper_trading_config,
+                    },
                     account,
                     broker_order_id,
                     idempotency_key,
@@ -800,6 +1027,7 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
                     backend: runtime.backend.as_ref(),
                     writer: writer.as_ref(),
                     live_config: &runtime.live_trading_config,
+                    live_policy: runtime.live_limit_policy.as_ref(),
                 },
                 account,
                 approval_id,
@@ -834,6 +1062,7 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
                     backend: runtime.backend.as_ref(),
                     writer: writer.as_ref(),
                     live_config: &runtime.live_trading_config,
+                    live_policy: runtime.live_limit_policy.as_ref(),
                 },
                 account,
                 broker_order_id,
@@ -894,10 +1123,12 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
                     enable_remote_mcp,
                     bind,
                     live_broker,
+                    paper_broker,
                     open_live_kill_switch,
                 },
         } => {
             let live_writer = runtime.live_order_writer(*live_broker)?;
+            let paper_writer = runtime.paper_order_writer(*paper_broker)?;
             commands::mcp::serve(
                 runtime.backend.as_ref(),
                 &runtime.audit_writer,
@@ -913,10 +1144,20 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
                     json: cli.json,
                     live_reconciler_interval_seconds: runtime.live_reconciler_interval_seconds,
                     open_live_kill_switch: *open_live_kill_switch,
+                    live_limit_policy: runtime.live_limit_policy.as_ref(),
+                    paper_writer: paper_writer.as_ref(),
+                    paper_trading_config: &runtime.paper_trading_config,
+                    simulate_paper_groups: *paper_broker == PaperBrokerChoice::LocalCandidate,
                 },
             )
             .await
         }
+        Command::Sidecar {
+            command:
+                SidecarCommand::Serve { .. }
+                | SidecarCommand::Run { .. }
+                | SidecarCommand::Revoke { .. },
+        } => Err(crate::internal::sidecar::network::config::configuration_error()),
         Command::Sidecar {
             command:
                 SidecarCommand::Identity {
@@ -1009,6 +1250,18 @@ struct CommandAuditMetadata<'a> {
 
 fn command_audit_metadata(command: &Command) -> Option<CommandAuditMetadata<'_>> {
     match command {
+        Command::State { .. } => None,
+        Command::CompatProbe { .. } => None,
+        Command::KillSwitch { command } => Some(meta(
+            "ibkr_kill_switch_control",
+            match command {
+                KillSwitchCommand::Status => HEALTH_READ,
+                KillSwitchCommand::Open { .. } => ORDERS_LIVE_SUBMIT,
+                KillSwitchCommand::Close { .. } => ORDERS_LIVE_CANCEL,
+            },
+            AuditEventType::ToolCompleted,
+            None,
+        )),
         Command::Health => Some(meta(
             "ibkr_health",
             HEALTH_READ,
@@ -1032,6 +1285,25 @@ fn command_audit_metadata(command: &Command) -> Option<CommandAuditMetadata<'_>>
             ACCOUNTS_READ,
             AuditEventType::ToolCompleted,
             None,
+        )),
+        Command::Approvals {
+            command:
+                ApprovalsCommand::Create {
+                    account,
+                    live_submit,
+                    live_modify,
+                    live_bracket,
+                    ..
+                },
+        } if *live_submit || *live_bracket || live_modify.is_some() => Some(meta(
+            "ibkr_live_approval_create",
+            if live_modify.is_some() {
+                ORDERS_LIVE_MODIFY
+            } else {
+                ORDERS_LIVE_SUBMIT
+            },
+            AuditEventType::LiveApprovalRecorded,
+            Some(account),
         )),
         Command::Approvals {
             command: ApprovalsCommand::Create { account, .. },
@@ -1361,5 +1633,57 @@ mod tests {
             unreachable!("audit commands must be guarded by audit metadata");
         };
         assert_eq!(metadata.scope, AUDIT_READ);
+    }
+}
+
+#[cfg(test)]
+mod kill_switch_command_tests {
+    use super::*;
+    #[test]
+    fn live_approvals_use_matching_operator_scopes() -> Result<(), Box<dyn std::error::Error>> {
+        let args = [
+            "ibkr-agent",
+            "approvals",
+            "create",
+            "--account",
+            "U1234567",
+            "--preview-id",
+            "preview",
+        ];
+        for (extra, scope) in [
+            (vec![], ORDERS_PAPER_SUBMIT),
+            (vec!["--live-submit"], ORDERS_LIVE_SUBMIT),
+            (vec!["--live-bracket"], ORDERS_LIVE_SUBMIT),
+            (vec!["--live-modify", "123"], ORDERS_LIVE_MODIFY),
+        ] {
+            let cli = Cli::try_parse_from(args.into_iter().chain(extra))?;
+            assert_eq!(
+                command_audit_metadata(&cli.command).ok_or("scope")?.scope,
+                scope
+            );
+        }
+        assert!(
+            Cli::try_parse_from(
+                args.into_iter()
+                    .chain(["--live-submit", "--live-modify", "123"])
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn operator_can_address_the_running_gate_through_durable_control_commands() {
+        assert!(
+            Cli::try_parse_from([
+                "ibkr-agent",
+                "kill-switch",
+                "close",
+                "--reason",
+                "operator stop"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["ibkr-agent", "kill-switch", "status"]).is_ok());
     }
 }

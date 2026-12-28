@@ -1,6 +1,6 @@
 //! Contract tests for [`ClientPortalLiveWriter`] against a mocked Client
-//! Portal Gateway. Covers the happy path, the reply-chain protocol, the
-//! reply-chain depth limit, market-order refusal, missing-limit refusal,
+//! Portal Gateway. Covers the happy path, broker warning refusal, the
+//! market-order refusal, missing-limit refusal,
 //! and cancel-response parsing.
 
 use ibkr_agent_gateway::testing::cpapi::{ClientPortalClient, ClientPortalLiveWriter};
@@ -111,72 +111,47 @@ async fn submit_accepts_numeric_order_id() -> Result<(), Box<dyn std::error::Err
 }
 
 #[tokio::test]
-async fn submit_follows_reply_chain_to_confirmation() -> Result<(), Box<dyn std::error::Error>> {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/iserver/account/DU1234567/orders"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            {
-                "id": "reply-1",
-                "message": ["The price exceeds the daily NAV percentage limit"],
-                "isSuppressed": false
-            }
-        ])))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/iserver/reply/reply-1"))
-        .and(body_partial_json(json!({ "confirmed": true })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            { "order_id": "999", "order_status": "Submitted" }
-        ])))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let writer = ClientPortalLiveWriter::new(client(&server)?);
-    let order = limit_order()?;
-    let key = IdempotencyKey::new("idem-reply")?;
-    let receipt = writer.submit_live(&order, &key).await?;
-    assert_eq!(receipt.broker_order_id.as_str(), "999");
-    Ok(())
-}
-
-#[tokio::test]
-async fn submit_refuses_when_reply_chain_exceeds_limit() -> Result<(), Box<dyn std::error::Error>> {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/iserver/account/DU1234567/orders"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            { "id": "reply-a", "message": ["w1"], "isSuppressed": false }
-        ])))
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/iserver/reply/reply-a"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            { "id": "reply-b", "message": ["w2"], "isSuppressed": false }
-        ])))
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/iserver/reply/reply-b"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            { "id": "reply-c", "message": ["w3"], "isSuppressed": false }
-        ])))
-        .expect(0)
-        .mount(&server)
-        .await;
-
-    let writer = ClientPortalLiveWriter::with_max_reply_rounds(client(&server)?, 1);
-    let order = limit_order()?;
-    let key = IdempotencyKey::new("idem-loop")?;
-    let result = writer.submit_live(&order, &key).await;
-    let Err(error) = result else {
-        return Err("reply chain depth limit must refuse".into());
+async fn single_order_never_confirms_or_accepts_ambiguous_responses()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{
+        config::PaperTradingConfig, cpapi::ClientPortalPaperWriter, orders::PaperOrderWriter,
     };
-    assert_eq!(error.code, ErrorCode::BrokerResponseInvalid);
+    for body in [
+        json!([{"id":"warning","message":["warning"],"messageIds":["o163"]}]),
+        json!([{"id":"warning"}]),
+        json!([{"id":"warning","order_id":"123"}]),
+        json!([{"error":"rejected","order_id":"123"}]),
+        json!([{"order_id":"123"},{"id":"warning"}]),
+        json!([{"order_id":"123","messageIds":["o163"]}]),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/iserver/account/DU1234567/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let key = IdempotencyKey::new("warning")?;
+        let live = ClientPortalLiveWriter::new(client(&server)?);
+        let paper = ClientPortalPaperWriter::with_config(
+            client(&server)?,
+            PaperTradingConfig {
+                enabled: true,
+                allowed_accounts: vec![AccountId::from_static("DU1234567")],
+            },
+        );
+        let order = limit_order()?;
+        for err in [
+            live.submit_live(&order, &key).await.err(),
+            paper.submit_paper(&order, &key).await.err(),
+        ] {
+            assert_eq!(
+                err.ok_or("unexpected acceptance")?.code,
+                ErrorCode::BrokerResponseInvalid
+            );
+        }
+        assert_eq!(server.received_requests().await.ok_or("requests")?.len(), 2);
+    }
     Ok(())
 }
 
@@ -215,19 +190,18 @@ async fn modify_posts_bounded_changes() -> Result<(), Box<dyn std::error::Error>
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/iserver/account/DU1234567/order/1234567890"))
-        .and(body_partial_json(json!({
-            "orders": [{
+        .and(wiremock::matchers::body_json(json!({
                 "acctId": "DU1234567",
-                "cOID": "modify-key-1",
+                "cOID": "submit-before-modify",
+                "conid": 265598, "orderType": "LMT", "side": "BUY",
                 "quantity": 5,
                 "price": 125,
                 "tif": "GTC"
-            }]
         })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
             "order_id": "1234567890",
             "order_status": "Submitted"
-        })))
+        }])))
         .expect(1)
         .mount(&server)
         .await;
@@ -236,10 +210,91 @@ async fn modify_posts_bounded_changes() -> Result<(), Box<dyn std::error::Error>
         return Err("USD should be valid".into());
     };
     let writer = ClientPortalLiveWriter::new(client(&server)?);
+    let audit = ibkr_agent_gateway::testing::audit::SqliteAuditWriter::connect(
+        "sqlite::memory:",
+        std::sync::Arc::new(ibkr_agent_gateway::testing::audit::AuditHmacKey::ephemeral()?),
+    )
+    .await?;
+    let writer = writer.with_ticket_store(audit);
+    Mock::given(method("POST"))
+        .and(path("/iserver/account/DU1234567/orders"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"order_id":"1234567890","order_status":"Submitted"}])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    writer
+        .submit_live(
+            &limit_order()?,
+            &IdempotencyKey::new("submit-before-modify")?,
+        )
+        .await?;
     let key = IdempotencyKey::new("modify-key-1")?;
+    let mut approved = limit_order()?;
+    approved.quantity = Quantity::new(Decimal::new(5, 0));
+    approved.limit_price = Some(Money {
+        amount: Decimal::new(125, 0),
+        currency: currency.clone(),
+    });
+    approved.time_in_force = TimeInForce::GoodTillCancelled;
+    let changes = OrderModifyFields {
+        quantity: Some(approved.quantity.clone()),
+        limit_price: None,
+        stop_price: None,
+        time_in_force: None,
+        trailing_amount: None,
+        trailing_percent: None,
+    };
+    let mut same = limit_order()?;
+    same.quantity = approved.quantity.clone();
+    for wrong in [
+        ValidatedOrder {
+            side: OrderSide::Sell,
+            ..same.clone()
+        },
+        ValidatedOrder {
+            contract_id: ContractId::from_static("123"),
+            ..same.clone()
+        },
+        ValidatedOrder {
+            time_in_force: approved.time_in_force,
+            ..same.clone()
+        },
+        ValidatedOrder {
+            symbol: None,
+            ..same.clone()
+        },
+        ValidatedOrder {
+            asset_class: None,
+            ..same.clone()
+        },
+        ValidatedOrder {
+            quantity: Quantity::new(Decimal::ONE),
+            ..same.clone()
+        },
+        ValidatedOrder {
+            limit_price: approved.limit_price.clone(),
+            ..same
+        },
+    ] {
+        let err = writer
+            .modify_live(
+                &wrong,
+                &BrokerOrderId::from_static("1234567890"),
+                &changes,
+                &key,
+            )
+            .await
+            .err()
+            .ok_or("unapproved modification")?;
+        assert_eq!(err.code, ErrorCode::OrderValidationFailed);
+    }
+    assert_eq!(server.received_requests().await.ok_or("requests")?.len(), 1);
     let receipt = writer
         .modify_live(
-            &AccountId::from_static("DU1234567"),
+            &approved,
             &BrokerOrderId::from_static("1234567890"),
             &OrderModifyFields {
                 quantity: Some(Quantity::new(Decimal::new(5, 0))),
@@ -272,7 +327,7 @@ async fn modify_refuses_ambiguous_stop_and_trailing_fields()
     let writer = ClientPortalLiveWriter::new(client(&server)?);
     let error = writer
         .modify_live(
-            &AccountId::from_static("DU1234567"),
+            &limit_order()?,
             &BrokerOrderId::from_static("1234567890"),
             &OrderModifyFields {
                 quantity: None,
@@ -401,7 +456,7 @@ async fn submit_serializes_decimal_quantity_and_price_as_numbers()
 }
 
 #[tokio::test]
-async fn submit_surfaces_broker_error_response_with_explicit_error_field()
+async fn submit_rejects_broker_errors_without_echoing_untrusted_text()
 -> Result<(), Box<dyn std::error::Error>> {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -420,7 +475,112 @@ async fn submit_surfaces_broker_error_response_with_explicit_error_field()
         return Err("broker error field must surface".into());
     };
     assert_eq!(error.code, ErrorCode::BrokerResponseInvalid);
-    assert!(error.message.contains("off-hours"));
+    assert!(!error.message.contains("off-hours"));
+    assert!(error.message.contains("rejection"));
     let _: Value = json!({});
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_does_not_accept_arbitrary_messages_or_invalid_echoed_identifiers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{
+        config::PaperTradingConfig, cpapi::ClientPortalPaperWriter, orders::PaperOrderWriter,
+    };
+    for body in [
+        json!({"msg":null}),
+        json!({"msg":"Rejected"}),
+        json!({"msg":true}),
+        json!({"msg":"Request was submitted","order_id":null}),
+        json!({"order_id":"foreign","order_status":"Cancelled"}),
+        json!({"error":"refused","order_id":"123","order_status":"Cancelled"}),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/iserver/account/DU1234567/order/123"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let live = ClientPortalLiveWriter::new(client(&server)?);
+        let paper = ClientPortalPaperWriter::with_config(
+            client(&server)?,
+            PaperTradingConfig {
+                enabled: true,
+                allowed_accounts: vec![AccountId::from_static("DU1234567")],
+            },
+        );
+        let key = IdempotencyKey::new("cancel-validation")?;
+        let live_outcome = live
+            .cancel_live(
+                &AccountId::from_static("DU1234567"),
+                &BrokerOrderId::from_static("123"),
+                &key,
+            )
+            .await;
+        let paper_outcome = paper
+            .cancel_paper(
+                &AccountId::from_static("DU1234567"),
+                &BrokerOrderId::from_static("123"),
+                &key,
+            )
+            .await;
+        assert!(!live_outcome.is_ok_and(|receipt| receipt.accepted));
+        assert!(!paper_outcome.is_ok_and(|receipt| receipt.accepted));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cpapi_cancel_refuses_bulk_sentinel_and_nonpositive_or_ambiguous_targets()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{
+        config::PaperTradingConfig, cpapi::ClientPortalPaperWriter, orders::PaperOrderWriter,
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE")).respond_with(|request: &wiremock::Request| {
+        ResponseTemplate::new(200).set_body_json(json!({"order_id":request.url.path_segments().and_then(|mut parts| parts.next_back()),"order_status":"Cancelled"}))
+    }).mount(&server).await;
+    let live = ClientPortalLiveWriter::new(client(&server)?);
+    let paper = ClientPortalPaperWriter::with_config(
+        client(&server)?,
+        PaperTradingConfig {
+            enabled: true,
+            allowed_accounts: vec![AccountId::from_static("DU1234567")],
+        },
+    );
+    for id in [
+        "-1",
+        "0",
+        "000",
+        "-2",
+        "-01",
+        " 1",
+        "1.0",
+        "1e2",
+        "abc",
+        "18446744073709551615",
+    ] {
+        let id = BrokerOrderId::new(id).ok_or("id")?;
+        let key = IdempotencyKey::new("single-cancel-only")?;
+        assert!(
+            live.cancel_live(&AccountId::from_static("DU1234567"), &id, &key)
+                .await
+                .is_err()
+        );
+        assert!(
+            paper
+                .cancel_paper(&AccountId::from_static("DU1234567"), &id, &key)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        server
+            .received_requests()
+            .await
+            .ok_or("requests")?
+            .is_empty()
+    );
     Ok(())
 }

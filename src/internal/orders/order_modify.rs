@@ -33,8 +33,30 @@ impl OrderModifyFields {
             || self.trailing_percent.is_some()
     }
 
-    /// Validates combinations that would otherwise map to ambiguous broker fields.
+    /// Validates positive financial values, currencies and unambiguous fields.
     pub fn validate(&self) -> Result<(), GatewayError> {
+        if self
+            .quantity
+            .as_ref()
+            .is_some_and(|quantity| quantity.value <= Decimal::ZERO)
+            || self
+                .trailing_percent
+                .is_some_and(|percent| percent <= Decimal::ZERO || percent >= Decimal::ONE_HUNDRED)
+        {
+            return Err(invalid_financial_change());
+        }
+        let mut currency = None;
+        for price in [&self.limit_price, &self.stop_price, &self.trailing_amount]
+            .into_iter()
+            .flatten()
+        {
+            if price.amount <= Decimal::ZERO
+                || currency.is_some_and(|value| value != &price.currency)
+            {
+                return Err(invalid_financial_change());
+            }
+            currency = Some(&price.currency);
+        }
         if self.stop_price.is_some()
             && (self.trailing_amount.is_some() || self.trailing_percent.is_some())
         {
@@ -55,4 +77,13 @@ impl OrderModifyFields {
         }
         Ok(())
     }
+}
+
+fn invalid_financial_change() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::OrderValidationFailed,
+        "Order modify requires positive quantities/prices, matching currencies and a trailing percent below 100",
+        false,
+        Some("Correct the bounded financial changes".to_string()),
+    )
 }

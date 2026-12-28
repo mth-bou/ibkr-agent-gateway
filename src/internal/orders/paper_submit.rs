@@ -6,7 +6,7 @@ use super::paper_writer::PaperOrderWriter;
 use crate::internal::approval::{ApprovalRecord, ApprovalStatus};
 use crate::internal::config::PaperTradingConfig;
 use crate::internal::domain::{ErrorCode, GatewayError, ValidatedOrder};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 /// Paper submit request.
@@ -23,7 +23,7 @@ pub struct PaperSubmitRequest {
 }
 
 /// Paper submit result.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PaperSubmitResult {
     /// Lifecycle record.
     pub lifecycle: PaperOrderLifecycleRecord,
@@ -65,6 +65,7 @@ pub async fn submit_paper_order(
     super::approval_gate::validate_approved_preview(
         &request.approval,
         &request.order,
+        crate::internal::approval::ApprovalPurpose::Paper,
         now,
         ErrorCode::PaperApprovalRequired,
         "A matching approved preview is required",
@@ -79,7 +80,11 @@ pub async fn submit_paper_order(
         },
     )?;
     let idempotency_key = request.idempotency_key.clone();
-    idempotency_store.record_or_replay(idempotency_key.clone(), request_hash)?;
+    if let Some(result) =
+        idempotency_store.begin_or_replay(idempotency_key.clone(), request_hash)?
+    {
+        return Ok(result);
+    }
 
     let receipt = writer
         .submit_paper(&request.order, &idempotency_key)
@@ -89,7 +94,7 @@ pub async fn submit_paper_order(
     let mut consumed_approval = request.approval.clone();
     consumed_approval.status = ApprovalStatus::Consumed;
 
-    Ok(PaperSubmitResult {
+    let result = PaperSubmitResult {
         lifecycle: PaperOrderLifecycleRecord {
             account_id: request.order.account_id,
             broker_order_id: receipt.broker_order_id,
@@ -98,7 +103,9 @@ pub async fn submit_paper_order(
         },
         idempotency_key,
         consumed_approval,
-    })
+    };
+    idempotency_store.complete(&result.idempotency_key, &result)?;
+    Ok(result)
 }
 
 #[derive(Serialize)]

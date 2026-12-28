@@ -5,7 +5,7 @@ use super::tools::order_groups::{
 };
 use crate::cli::commands::account::parse_account_id;
 use crate::internal::{
-    approval::{ApprovalId, ApprovalRecord, ApprovalStatus},
+    approval::{ApprovalId, ApprovalPurpose, ApprovalRecord, ApprovalStatus},
     audit::{
         OrderIdempotencyOperation, OrderIdempotencyRecoveryContext, OrderIdempotencyWorkflow,
         SqliteAuditWriter,
@@ -126,7 +126,13 @@ pub async fn handle_paper_bracket_submit(
     {
         return Ok(payload);
     }
-    let approved_group = load_group_from_approvals(context.audit_writer, &account_id, args).await?;
+    let approved_group = load_group_from_approvals(
+        context.audit_writer,
+        &account_id,
+        args,
+        ApprovalPurpose::Paper,
+    )
+    .await?;
     let request = PaperGroupSubmitRequest {
         group: approved_group.group,
         idempotency_key: idempotency_key.clone(),
@@ -143,7 +149,12 @@ pub async fn handle_paper_bracket_submit(
     };
     context
         .audit_writer
-        .insert_order_pending_with_context(&idempotency_key, &request_hash, Some(&recovery_context))
+        .insert_order_pending_with_approvals(
+            &idempotency_key,
+            &request_hash,
+            Some(&recovery_context),
+            &approved_group.approvals,
+        )
         .await?;
     let mut idempotency_store = IdempotencyStore::default();
     let lifecycle = match submit_paper_group_order(
@@ -203,16 +214,14 @@ pub async fn handle_live_bracket_submit(
     {
         return Ok(payload);
     }
-    let approved_group = load_group_from_approvals(context.audit_writer, &account_id, args).await?;
-    let live_limit_contexts = group_limit_contexts(
-        context.backend,
+    let approved_group = load_group_from_approvals(
         context.audit_writer,
         &account_id,
-        &context.live_limit_policy,
-        &approved_group.group,
+        args,
+        ApprovalPurpose::LiveBracket,
     )
     .await?;
-    let request = LiveGroupSubmitRequest {
+    let mut request = LiveGroupSubmitRequest {
         group: approved_group.group,
         idempotency_key: idempotency_key.clone(),
         live_config: context.live_config.clone(),
@@ -220,7 +229,7 @@ pub async fn handle_live_bracket_submit(
         kill_switch: context.kill_switch.clone(),
         audit_available: true,
         live_limit_policy: context.live_limit_policy.clone(),
-        live_limit_contexts,
+        live_limit_contexts: Vec::new(),
         migration_checklist: context.migration_checklist.clone(),
     };
     let recovery_context = OrderIdempotencyRecoveryContext {
@@ -231,8 +240,34 @@ pub async fn handle_live_bracket_submit(
     };
     context
         .audit_writer
-        .insert_order_pending_with_context(&idempotency_key, &request_hash, Some(&recovery_context))
+        .insert_order_pending_with_approvals(
+            &idempotency_key,
+            &request_hash,
+            Some(&recovery_context),
+            &approved_group.approvals,
+        )
         .await?;
+    match group_limit_contexts(
+        context.backend,
+        context.audit_writer,
+        &account_id,
+        &context.live_limit_policy,
+        &request.group,
+    )
+    .await
+    {
+        Ok(contexts) => request.live_limit_contexts = contexts,
+        Err(error) => {
+            handle_pending_order_error(
+                context.audit_writer,
+                &idempotency_key,
+                &request_hash,
+                &error,
+            )
+            .await?;
+            return Err(error);
+        }
+    }
     let mut idempotency_store = IdempotencyStore::default();
     let lifecycle =
         match submit_live_group_order(request, context.live_group_writer, &mut idempotency_store)
@@ -391,6 +426,7 @@ async fn load_group_from_approvals(
     audit_writer: &SqliteAuditWriter,
     account_id: &AccountId,
     args: &Value,
+    expected: ApprovalPurpose,
 ) -> Result<ApprovedOrderGroup, GatewayError> {
     let (parent, parent_approval) =
         load_approved_order(audit_writer, account_id, "parent_approval_id", args).await?;
@@ -398,6 +434,12 @@ async fn load_group_from_approvals(
         load_approved_order(audit_writer, account_id, "take_profit_approval_id", args).await?;
     let (stop_loss, stop_loss_approval) =
         load_approved_order(audit_writer, account_id, "stop_loss_approval_id", args).await?;
+    if [&parent_approval, &take_profit_approval, &stop_loss_approval]
+        .iter()
+        .any(|a| a.purpose != expected || a.approved_at.is_none())
+    {
+        return Err(missing_approval());
+    }
     let group_record = audit_writer
         .load_order_group_for_previews(
             &parent.preview_id,
@@ -471,10 +513,19 @@ async fn group_limit_contexts(
 ) -> Result<Vec<LiveLimitContext>, GatewayError> {
     let mut contexts = Vec::with_capacity(3);
     let mut group_notional: Option<Money> = None;
+    let mut baseline = live_limit_context_for_order(&group.parent, None)?;
+    apply_live_rate_counters(audit_writer, account_id, policy, &mut baseline).await?;
+    let snapshot = backend.market_snapshot(&group.parent.contract_id).await?;
     for order in [&group.parent, &group.take_profit, &group.stop_loss] {
-        let market_snapshot = backend.market_snapshot(&order.contract_id).await?;
-        let mut context = live_limit_context_for_order(order, Some(market_snapshot))?;
-        apply_live_rate_counters(audit_writer, account_id, policy, &mut context).await?;
+        if order.contract_id != group.parent.contract_id {
+            return Err(missing_approval());
+        }
+        let mut context = live_limit_context_for_order(order, Some(snapshot.clone()))?;
+        context.submitted_in_window = baseline.submitted_in_window;
+        context.submitted_in_session = baseline.submitted_in_session;
+        context
+            .session_notional
+            .clone_from(&baseline.session_notional);
         context.submitted_in_window = context
             .submitted_in_window
             .saturating_add(u32::try_from(contexts.len()).unwrap_or(u32::MAX));
@@ -488,12 +539,26 @@ async fn group_limit_contexts(
         if let (Some(existing), Some(prior)) = (&mut context.session_notional, &group_notional)
             && existing.currency == prior.currency
         {
-            existing.amount += prior.amount;
+            existing.amount = existing.amount.checked_add(prior.amount).ok_or_else(|| {
+                GatewayError::new(
+                    ErrorCode::LiveLimitRefused,
+                    "Bracket exposure exceeds decimal range",
+                    false,
+                    None,
+                )
+            })?;
         }
         if let Some(notional) = live_order_notional(order) {
             match &mut group_notional {
                 Some(total) if total.currency == notional.currency => {
-                    total.amount += notional.amount
+                    total.amount = total.amount.checked_add(notional.amount).ok_or_else(|| {
+                        GatewayError::new(
+                            ErrorCode::LiveLimitRefused,
+                            "Bracket exposure exceeds decimal range",
+                            false,
+                            None,
+                        )
+                    })?;
                 }
                 Some(_) => {}
                 None => group_notional = Some(notional),
@@ -505,9 +570,11 @@ async fn group_limit_contexts(
 }
 
 fn live_order_notional(order: &crate::internal::domain::ValidatedOrder) -> Option<Money> {
-    order.limit_price.as_ref().map(|limit_price| Money {
-        amount: limit_price.amount * order.quantity.value,
-        currency: limit_price.currency.clone(),
+    order.limit_price.as_ref().and_then(|limit_price| {
+        Some(Money {
+            amount: limit_price.amount.checked_mul(order.quantity.value)?,
+            currency: limit_price.currency.clone(),
+        })
     })
 }
 

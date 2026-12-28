@@ -12,6 +12,8 @@ pub enum PaperOrderLifecycleStatus {
     Submitted,
     /// Paper order is open.
     Open,
+    /// Cancellation acknowledged, awaiting broker confirmation.
+    PendingCancel,
     /// Paper order filled.
     Filled,
     /// Paper order cancelled.
@@ -49,7 +51,7 @@ impl PaperOrderLifecycleStatus {
             Some("filled") => Self::Filled,
             Some("rejected" | "refused" | "inactive") => Self::Refused,
             Some("submitted" | "presubmitted" | "open") => Self::Open,
-            Some(_) | None if accepted => Self::Cancelled,
+            Some(_) | None if accepted => Self::PendingCancel,
             Some(_) | None => Self::Refused,
         }
     }
@@ -107,6 +109,17 @@ impl LiveOrderLifecycleStatus {
     #[must_use]
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Filled | Self::Cancelled | Self::Refused)
+    }
+
+    /// Preserves terminal broker submit outcomes; unknown responses await reconciliation.
+    #[must_use]
+    pub fn from_submit_receipt_status(broker_status: Option<&str>) -> Self {
+        match broker_status.map(normalize_broker_status).as_deref() {
+            Some("filled") => Self::Filled,
+            Some("cancelled" | "canceled" | "apicancelled") => Self::Cancelled,
+            Some("rejected" | "refused" | "inactive") => Self::Refused,
+            Some(_) | None => Self::Submitted,
+        }
     }
 
     /// Converts a read-only broker status into the live lifecycle model.

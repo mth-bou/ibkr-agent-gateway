@@ -22,31 +22,41 @@ pub struct OrderIdempotencyRecoveryReport {
     pub scanned: usize,
     /// Records completed from broker-side order state.
     pub completed: usize,
-    /// Records cleared because broker state says no order exists.
+    /// Records authoritatively cleared as absent (currently always zero).
+    /// A missing order in a bounded broker view is not authoritative absence.
     pub cleared_missing: usize,
-    /// Records left pending because they lack recovery context or backend access.
+    /// Records retained because broker evidence cannot prove the write outcome.
     pub unresolved: usize,
 }
 
-/// Scans `pending_writer` idempotency records and resolves broker-side state.
+/// Recovers pending or ambiguously failed submits by exact account and `cOID`.
 ///
-/// Submit records are looked up by their idempotency key, which is sent to IBKR
-/// as `cOID`. Cancel records are looked up by the known broker order id.
+/// Missing rows, unavailable capabilities, and broker failures keep ownership
+/// reserved. Cancel/modify records remain unresolved: the current order state
+/// alone does not prove that a particular operation was accepted.
 pub async fn recover_pending_order_idempotency(
     audit_writer: &SqliteAuditWriter,
     backend: &dyn IbkrBackend,
 ) -> Result<OrderIdempotencyRecoveryReport, GatewayError> {
+    if audit_writer.workflow_writes_blocked().await? {
+        return Ok(Default::default());
+    }
     let pending = audit_writer.pending_order_idempotency_records().await?;
     let mut report = OrderIdempotencyRecoveryReport {
         scanned: pending.len(),
         ..OrderIdempotencyRecoveryReport::default()
     };
 
+    let mut lookup = super::snapshot::OrderLookup::new(backend, true);
     for record in pending {
         let Some(context) = record.recovery_context else {
             report.unresolved += 1;
             continue;
         };
+        if context.operation != OrderIdempotencyOperation::Submit {
+            report.unresolved += 1;
+            continue;
+        }
         let idempotency_key = match IdempotencyKey::new(record.idempotency_key.clone()) {
             Ok(idempotency_key) => idempotency_key,
             Err(_) => {
@@ -54,19 +64,11 @@ pub async fn recover_pending_order_idempotency(
                 continue;
             }
         };
-        let lookup_id = lookup_id(&context, &idempotency_key);
-        let order = match backend
-            .order_status(&context.account_id, lookup_id.as_str())
+        let order = match lookup
+            .find(&context.account_id, idempotency_key.as_str())
             .await
         {
             Ok(order) => order,
-            Err(error) if error.code == ErrorCode::BrokerCapabilityUnavailable => {
-                audit_writer
-                    .delete_order_pending(&idempotency_key, &record.request_hash)
-                    .await?;
-                report.cleared_missing += 1;
-                continue;
-            }
             Err(error) => {
                 warn!(
                     target: "orders.recovery",
@@ -78,55 +80,67 @@ pub async fn recover_pending_order_idempotency(
                 continue;
             }
         };
-        let payload = recovered_payload(&context, order)?;
-        audit_writer
-            .complete_order_idempotency(&idempotency_key, &record.request_hash, &payload)
-            .await?;
+        if order.account_id != context.account_id
+            || order.client_order_id.as_deref() != Some(idempotency_key.as_str())
+        {
+            report.unresolved += 1;
+            continue;
+        }
+        let (payload, live_lifecycle) = recovered_payload(&context, order)?;
+        let approvals = audit_writer.reserved_approvals(&idempotency_key).await?;
+        if let Some(lifecycle) = live_lifecycle {
+            audit_writer
+                .complete_live_order_workflow(
+                    &idempotency_key,
+                    &record.request_hash,
+                    &payload,
+                    &lifecycle,
+                    &approvals,
+                )
+                .await?;
+        } else {
+            audit_writer
+                .complete_order_workflow(
+                    &idempotency_key,
+                    &record.request_hash,
+                    &payload,
+                    &approvals,
+                )
+                .await?;
+        }
         report.completed += 1;
     }
 
     Ok(report)
 }
 
-fn lookup_id(
-    context: &OrderIdempotencyRecoveryContext,
-    idempotency_key: &IdempotencyKey,
-) -> String {
-    match context.operation {
-        OrderIdempotencyOperation::Submit => idempotency_key.as_str().to_string(),
-        OrderIdempotencyOperation::Cancel | OrderIdempotencyOperation::Modify => context
-            .broker_order_id
-            .as_ref()
-            .map(|broker_order_id| broker_order_id.as_str().to_string())
-            .unwrap_or_else(|| idempotency_key.as_str().to_string()),
-    }
-}
-
 fn recovered_payload(
     context: &OrderIdempotencyRecoveryContext,
     order: ReadOnlyOrderRecord,
-) -> Result<serde_json::Value, GatewayError> {
+) -> Result<(serde_json::Value, Option<LiveOrderLifecycleRecord>), GatewayError> {
     let updated_at = order.updated_at.unwrap_or_else(OffsetDateTime::now_utc);
     match context.workflow {
         OrderIdempotencyWorkflow::Paper => {
-            let status = paper_status(context.operation, order.status);
+            let status = paper_status(order.status);
             serde_json::to_value(PaperOrderLifecycleRecord {
                 account_id: order.account_id,
                 broker_order_id: order.broker_order_id,
                 status,
                 updated_at,
             })
+            .map(|payload| (payload, None))
         }
         OrderIdempotencyWorkflow::Live => {
-            let status = live_status(context.operation, order.status);
-            serde_json::to_value(LiveOrderLifecycleRecord {
+            let status = LiveOrderLifecycleStatus::from_read_only_order_status(order.status);
+            let lifecycle = LiveOrderLifecycleRecord {
                 account_id: order.account_id,
                 broker_order_id: order.broker_order_id,
                 status,
                 notional: None,
                 execution_correlation: None,
                 updated_at,
-            })
+            };
+            serde_json::to_value(&lifecycle).map(|payload| (payload, Some(lifecycle)))
         }
     }
     .map_err(|_| {
@@ -139,35 +153,12 @@ fn recovered_payload(
     })
 }
 
-const fn paper_status(
-    operation: OrderIdempotencyOperation,
-    status: ReadOnlyOrderStatus,
-) -> PaperOrderLifecycleStatus {
+const fn paper_status(status: ReadOnlyOrderStatus) -> PaperOrderLifecycleStatus {
     match status {
         ReadOnlyOrderStatus::Open => PaperOrderLifecycleStatus::Open,
         ReadOnlyOrderStatus::Filled => PaperOrderLifecycleStatus::Filled,
         ReadOnlyOrderStatus::Cancelled => PaperOrderLifecycleStatus::Cancelled,
-        ReadOnlyOrderStatus::Unknown => match operation {
-            OrderIdempotencyOperation::Submit => PaperOrderLifecycleStatus::Submitted,
-            OrderIdempotencyOperation::Cancel => PaperOrderLifecycleStatus::Cancelled,
-            OrderIdempotencyOperation::Modify => PaperOrderLifecycleStatus::Open,
-        },
-    }
-}
-
-const fn live_status(
-    operation: OrderIdempotencyOperation,
-    status: ReadOnlyOrderStatus,
-) -> LiveOrderLifecycleStatus {
-    match status {
-        ReadOnlyOrderStatus::Open => LiveOrderLifecycleStatus::Open,
-        ReadOnlyOrderStatus::Filled => LiveOrderLifecycleStatus::Filled,
-        ReadOnlyOrderStatus::Cancelled => LiveOrderLifecycleStatus::Cancelled,
-        ReadOnlyOrderStatus::Unknown => match operation {
-            OrderIdempotencyOperation::Submit => LiveOrderLifecycleStatus::Submitted,
-            OrderIdempotencyOperation::Cancel => LiveOrderLifecycleStatus::Cancelled,
-            OrderIdempotencyOperation::Modify => LiveOrderLifecycleStatus::Open,
-        },
+        ReadOnlyOrderStatus::Unknown => PaperOrderLifecycleStatus::Submitted,
     }
 }
 
@@ -235,11 +226,14 @@ mod tests {
             .ok_or("recovered idempotency record must replay")?;
         assert_eq!(replayed["broker_order_id"], "broker-123");
         assert_eq!(replayed["status"], "open");
+        let backlog = writer.pending_live_orders().await?;
+        assert_eq!(backlog.len(), 1);
+        assert_eq!(backlog[0].broker_order_id.as_str(), "broker-123");
         Ok(())
     }
 
     #[tokio::test]
-    async fn recovery_clears_pending_when_broker_reports_missing()
+    async fn recovery_retains_pending_when_broker_lookup_cannot_prove_absence()
     -> Result<(), Box<dyn std::error::Error>> {
         let writer =
             SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
@@ -259,14 +253,291 @@ mod tests {
         let report =
             recover_pending_order_idempotency(&writer, &RecoveryBackend::missing()).await?;
         assert_eq!(report.scanned, 1);
-        assert_eq!(report.cleared_missing, 1);
-        assert!(writer.pending_order_idempotency_records().await?.is_empty());
+        assert_eq!(report.cleared_missing, 0);
+        assert_eq!(report.unresolved, 1);
+        assert_eq!(writer.pending_order_idempotency_records().await?.len(), 1);
         assert!(
             writer
                 .replay_order_idempotency(&idempotency_key, request_hash)
-                .await?
-                .is_none()
+                .await
+                .is_err()
         );
+        Ok(())
+    }
+
+    fn broker_order(
+        account: &str,
+        coid: &str,
+        status: ReadOnlyOrderStatus,
+    ) -> Result<ReadOnlyOrderRecord, Box<dyn std::error::Error>> {
+        Ok(ReadOnlyOrderRecord {
+            account_id: AccountId::new(account).ok_or("test account")?,
+            broker_order_id: BrokerOrderId::from_static("broker-recovered"),
+            client_order_id: Some(coid.to_string()),
+            status,
+            side: None,
+            quantity: None,
+            filled_quantity: None,
+            contract_id: None,
+            limit_price: None,
+            currency: None,
+            created_at: None,
+            updated_at: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn submit_recovery_holds_approval_through_ambiguity_then_consumes_it_atomically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::internal::approval::{ApprovalService, ApprovalStatus};
+        use crate::internal::domain::{LocalUserId, OrderPreviewId};
+        for failed_after_writer in [false, true] {
+            let writer =
+                SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                    .await?;
+            let key = IdempotencyKey::new("approval-recovery-owner")?;
+            let context = OrderIdempotencyRecoveryContext {
+                workflow: OrderIdempotencyWorkflow::Live,
+                operation: OrderIdempotencyOperation::Submit,
+                account_id: AccountId::from_static("U1234567"),
+                broker_order_id: None,
+            };
+            let approval = ApprovalService::default().create_approval(
+                OrderPreviewId::new(),
+                context.account_id.clone(),
+                LocalUserId::from_static("operator"),
+                300,
+            );
+            writer.append_approval(&approval).await?;
+            writer
+                .insert_order_pending_with_approvals(
+                    &key,
+                    "hash",
+                    Some(&context),
+                    std::slice::from_ref(&approval),
+                )
+                .await?;
+            if failed_after_writer {
+                writer
+                    .mark_order_failed_after_writer(
+                        &key,
+                        "hash",
+                        &GatewayError::new(
+                            ErrorCode::BrokerBackendUnavailable,
+                            "timeout after broker accepted submit",
+                            true,
+                            None,
+                        ),
+                    )
+                    .await?;
+            }
+            let backlog = writer.pending_order_idempotency_records().await?;
+            assert_eq!(
+                backlog.len(),
+                1,
+                "ambiguous failed submits must be recoverable too"
+            );
+            let missing =
+                recover_pending_order_idempotency(&writer, &RecoveryBackend::missing()).await?;
+            assert_eq!(missing.unresolved, 1);
+            assert_eq!(missing.cleared_missing, 0);
+            assert_eq!(writer.reserved_approvals(&key).await?.len(), 1);
+            let competing = IdempotencyKey::new("approval-recovery-competitor")?;
+            assert_eq!(
+                writer
+                    .insert_order_pending_with_approvals(
+                        &competing,
+                        "other",
+                        Some(&context),
+                        std::slice::from_ref(&approval)
+                    )
+                    .await
+                    .err()
+                    .ok_or("reserved approval reused")?
+                    .code,
+                ErrorCode::ApprovalConsumed
+            );
+            let backend = RecoveryBackend::found(
+                key.as_str(),
+                broker_order("U1234567", key.as_str(), ReadOnlyOrderStatus::Open)?,
+            );
+            let found = recover_pending_order_idempotency(&writer, &backend).await?;
+            assert_eq!(found.completed, 1);
+            assert_eq!(
+                writer
+                    .load_approval(&approval.approval_id)
+                    .await?
+                    .ok_or("approval missing")?
+                    .status,
+                ApprovalStatus::Consumed
+            );
+            assert_eq!(writer.pending_live_orders().await?.len(), 1);
+            assert!(
+                writer
+                    .replay_order_idempotency(&key, "hash")
+                    .await?
+                    .is_some()
+            );
+            assert!(writer.pending_order_idempotency_records().await?.is_empty());
+            assert_eq!(
+                recover_pending_order_idempotency(&writer, &backend)
+                    .await?
+                    .scanned,
+                0
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancel_and_modify_current_order_state_does_not_prove_operation_success()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for workflow in [
+            OrderIdempotencyWorkflow::Live,
+            OrderIdempotencyWorkflow::Paper,
+        ] {
+            for operation in [
+                OrderIdempotencyOperation::Cancel,
+                OrderIdempotencyOperation::Modify,
+            ] {
+                for status in [
+                    ReadOnlyOrderStatus::Open,
+                    ReadOnlyOrderStatus::Cancelled,
+                    ReadOnlyOrderStatus::Filled,
+                    ReadOnlyOrderStatus::Unknown,
+                ] {
+                    for failed_after_writer in [false, true] {
+                        let writer = SqliteAuditWriter::connect(
+                            "sqlite::memory:",
+                            Arc::new(AuditHmacKey::ephemeral()?),
+                        )
+                        .await?;
+                        let key = IdempotencyKey::new("ambiguous-operation")?;
+                        let context = OrderIdempotencyRecoveryContext {
+                            workflow,
+                            operation,
+                            account_id: AccountId::from_static("U1234567"),
+                            broker_order_id: Some(BrokerOrderId::from_static("broker-recovered")),
+                        };
+                        writer
+                            .insert_order_pending_with_context(&key, "hash", Some(&context))
+                            .await?;
+                        if failed_after_writer {
+                            writer
+                                .mark_order_failed_after_writer(
+                                    &key,
+                                    "hash",
+                                    &GatewayError::new(
+                                        ErrorCode::BrokerResponseInvalid,
+                                        "ambiguous result",
+                                        true,
+                                        None,
+                                    ),
+                                )
+                                .await?;
+                        }
+                        let backend = RecoveryBackend::found(
+                            "broker-recovered",
+                            broker_order("U1234567", "original-submit-coid", status)?,
+                        );
+                        let report = recover_pending_order_idempotency(&writer, &backend).await?;
+                        assert_eq!(report.completed, 0);
+                        assert_eq!(report.cleared_missing, 0);
+                        assert!(
+                            writer.replay_order_idempotency(&key, "hash").await.is_err(),
+                            "order state must not invent a cancel/modify receipt"
+                        );
+                        if failed_after_writer {
+                            assert_eq!(
+                                report.scanned, 0,
+                                "failed_after_writer backlog is submit-only"
+                            );
+                        } else {
+                            assert_eq!(report.unresolved, 1);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submit_recovery_requires_matching_account_and_exact_client_order_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (account, coid) in [("U9999999", "recovery-key"), ("U1234567", "different-key")] {
+            let writer =
+                SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                    .await?;
+            let key = IdempotencyKey::new("recovery-key")?;
+            let context = OrderIdempotencyRecoveryContext {
+                workflow: OrderIdempotencyWorkflow::Live,
+                operation: OrderIdempotencyOperation::Submit,
+                account_id: AccountId::from_static("U1234567"),
+                broker_order_id: None,
+            };
+            writer
+                .insert_order_pending_with_context(&key, "hash", Some(&context))
+                .await?;
+            let backend = RecoveryBackend::found(
+                key.as_str(),
+                broker_order(account, coid, ReadOnlyOrderStatus::Open)?,
+            );
+            let report = recover_pending_order_idempotency(&writer, &backend).await?;
+            assert_eq!(report.completed, 0);
+            assert_eq!(report.unresolved, 1);
+            assert_eq!(writer.pending_order_idempotency_records().await?.len(), 1);
+            assert!(writer.pending_live_orders().await?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminal_submit_recovery_removes_existing_live_reconciliation_backlog()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::internal::orders::{LiveOrderLifecycleRecord, LiveOrderLifecycleStatus};
+        for status in [ReadOnlyOrderStatus::Filled, ReadOnlyOrderStatus::Cancelled] {
+            let writer =
+                SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                    .await?;
+            let key = IdempotencyKey::new("terminal-recovery")?;
+            let context = OrderIdempotencyRecoveryContext {
+                workflow: OrderIdempotencyWorkflow::Live,
+                operation: OrderIdempotencyOperation::Submit,
+                account_id: AccountId::from_static("U1234567"),
+                broker_order_id: None,
+            };
+            writer
+                .insert_order_pending_with_context(&key, "hash", Some(&context))
+                .await?;
+            writer
+                .upsert_live_order_pending(&LiveOrderLifecycleRecord {
+                    account_id: context.account_id.clone(),
+                    broker_order_id: BrokerOrderId::from_static("broker-recovered"),
+                    status: LiveOrderLifecycleStatus::Submitted,
+                    notional: None,
+                    execution_correlation: None,
+                    updated_at: time::OffsetDateTime::now_utc(),
+                })
+                .await?;
+            let backend = RecoveryBackend::found(
+                key.as_str(),
+                broker_order("U1234567", key.as_str(), status)?,
+            );
+            assert_eq!(
+                recover_pending_order_idempotency(&writer, &backend)
+                    .await?
+                    .completed,
+                1
+            );
+            assert!(writer.pending_live_orders().await?.is_empty());
+            assert!(
+                writer
+                    .replay_order_idempotency(&key, "hash")
+                    .await?
+                    .is_some()
+            );
+        }
         Ok(())
     }
 

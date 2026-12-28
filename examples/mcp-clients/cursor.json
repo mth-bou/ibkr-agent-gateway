@@ -2,9 +2,17 @@
   "mcpServers": {
     "ibkr-agent-gateway": {
       "command": "ibkr-agent",
-      "args": ["mcp", "serve", "--transport", "stdio"],
+      "args": [
+        "--config",
+        "/absolute/path/to/ibkr-gateway.yaml",
+        "mcp",
+        "serve",
+        "--transport",
+        "stdio"
+      ],
+      "type": "stdio",
       "env": {
-        "IBKR_CONFIG": "./config/local.example.yaml"
+        "IBKR_AUDIT_HMAC_SECRET": "${env:IBKR_AUDIT_HMAC_SECRET}"
       }
     }
   }

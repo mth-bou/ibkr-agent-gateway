@@ -1,0 +1,17 @@
+# Standalone DaemonSettings for `ibkr-agent sidecar run --settings ...`.
+# Copy, review, provision the sidecar environment token, then explicitly enable.
+enabled: false
+# Must exactly match the operator-provisioned relay binding.
+sidecar_id: laptop-1
+remote_instance_id: gateway-1
+relay_url: https://relay.example.com/
+sidecar_token_env: IBKR_RELAY_SIDECAR_TOKEN
+# The daemon permits only a local Client Portal Gateway and never logs in for you.
+local_client_portal_base_url: https://localhost:5000/v1/api/
+verify_broker_tls: true
+# Set false only for a locally reviewed self-signed Client Portal certificate.
+# Set IBKR_CPAPI_LOCAL_CA_FILE for a private loopback broker CA.
+heartbeat_interval_seconds: 10
+max_concurrent_reads: 32
+# Relay URLs require HTTPS, except HTTP with a literal loopback IP for local tests.
+# No URL credentials, query, fragment or non-root relay path are accepted.

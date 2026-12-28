@@ -5,6 +5,8 @@ const EXPECTED_REDACTION: &str = "tokens,cookies,credentials,headers,local_paths
 const CLIENT_EXAMPLES: &[&str] = &[
     "examples/mcp-clients/continue.json",
     "examples/mcp-clients/cursor.json",
+    "examples/mcp-clients/continue.yaml",
+    "examples/mcp-clients/cursor-remote-oauth.json",
     "examples/mcp-clients/generic-inspector.json",
 ];
 const SECRET_MARKERS: &[&str] = &[
@@ -33,7 +35,17 @@ fn provider_visible_tool_schemas_keep_redaction_boundary() {
 fn provider_client_examples_do_not_embed_secrets() -> Result<(), Box<dyn std::error::Error>> {
     for example_path in CLIENT_EXAMPLES {
         let contents = std::fs::read_to_string(example_path)?;
-        let lower_contents = contents.to_lowercase();
+        // References and environment key names carry no credential value.
+        // Executable profile contracts separately require these exact references.
+        let lower_contents = contents
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("${env:IBKR_AUDIT_HMAC_SECRET}", "")
+            .replace("${{ secrets.IBKR_AUDIT_HMAC_SECRET }}", "")
+            .replace("IBKR_AUDIT_HMAC_SECRET", "")
+            .to_lowercase();
 
         for marker in SECRET_MARKERS {
             assert!(

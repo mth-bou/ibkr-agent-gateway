@@ -1,13 +1,16 @@
 //! Append-only audit models, redaction, HMAC identifiers, and persistence.
 
 pub mod account_hash;
+pub(crate) mod broker_ticket;
 pub mod event;
 pub mod export;
+mod live_usage;
 pub mod query;
 pub mod recorder;
 pub mod redaction;
 pub mod replay;
 pub mod sqlite;
+pub mod state_backup;
 
 pub use account_hash::{AuditHmacKey, MIN_AUDIT_HMAC_KEY_BYTES};
 pub use event::{AuditDecision, AuditEvent, AuditEventType, AuditResultStatus, RedactionRecord};
@@ -20,6 +23,7 @@ pub use sqlite::{
     LiveRateCounts, OrderIdempotencyOperation, OrderIdempotencyRecoveryContext,
     OrderIdempotencyWorkflow, OrderPreviewRecord, PendingOrderIdempotencyRecord, SqliteAuditWriter,
 };
+pub use state_backup::{StateBackupReport, StateRestoreReport, backup_state_file, restore_state};
 
 #[cfg(test)]
 mod tests {

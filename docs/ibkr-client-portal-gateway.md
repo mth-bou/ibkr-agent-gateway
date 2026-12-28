@@ -39,9 +39,14 @@ production.
   until manual login is restored.
 - If the local gateway is unreachable, check that the Client Portal Gateway
   process is running and that the configured URL is local.
-- `verify_tls=false` is only valid for the exact hosts `localhost`,
-  `127.0.0.1`, or `::1`; wider loopback ranges and IPv4-mapped IPv6 addresses
-  are intentionally not treated as local by the config validator.
+- HTTPS always verifies the certificate chain and hostname. Keep
+  `broker.allow_insecure_tls_for_localhost: false` and `verify_broker_tls: true`
+  for the sidecar. Omit `with_verify_tls(false)` in SDK clients.
+- For a private CA on `localhost` or a loopback IP, set
+  `IBKR_CPAPI_LOCAL_CA_FILE` to a trusted PEM CA bundle (maximum 64 KiB).
+  The file replaces public roots for that local broker client only. Use a
+  certificate with a subject alternative name matching the configured host.
+  Loopback calls bypass proxies. HTTP is restricted to loopback.
 - Broker cookies, raw headers, tokens, credential file paths, and raw session
   material must never appear in CLI, MCP, logs, fixtures, or audit output.
 

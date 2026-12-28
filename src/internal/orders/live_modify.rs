@@ -14,7 +14,7 @@ use crate::internal::risk::{
     LiveLimitContext, LivePolicyRegistry, LiveTradingGate, RiskDecision, RiskRefusal,
     evaluate_live_limits, missing_gate_refusals,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 /// Live modify request.
@@ -47,7 +47,7 @@ pub struct LiveModifyRequest {
 }
 
 /// Live modify result.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LiveModifyResult {
     /// Lifecycle record.
     pub lifecycle: LiveOrderLifecycleRecord,
@@ -80,7 +80,7 @@ async fn modify_live_order_inner(
     request: LiveModifyRequest,
     writer: &dyn LiveOrderWriter,
     policy_registry: &dyn LivePolicyRegistry,
-    idempotency_store: Option<&mut IdempotencyStore>,
+    mut idempotency_store: Option<&mut IdempotencyStore>,
 ) -> Result<LiveModifyResult, GatewayError> {
     let now = OffsetDateTime::now_utc();
     let Some(policy_id) = request.live_config.risk_policy_id.as_deref() else {
@@ -110,6 +110,7 @@ async fn modify_live_order_inner(
     let approval_record_result = super::approval_gate::validate_approved_preview(
         &request.approval,
         &request.approved_order,
+        crate::internal::approval::ApprovalPurpose::LiveModify(request.broker_order_id.clone()),
         now,
         ErrorCode::LiveGateMissing,
         "A matching approved preview is required for live modify",
@@ -178,17 +179,20 @@ async fn modify_live_order_inner(
         },
     )?;
     let idempotency_key = request.idempotency_key.clone();
-    if let Some(idempotency_store) = idempotency_store {
-        idempotency_store.record_or_replay(idempotency_key.clone(), request_hash)?;
+    if let Some(store) = idempotency_store.as_deref_mut()
+        && let Some(result) = store.begin_or_replay(idempotency_key.clone(), request_hash)?
+    {
+        return Ok(result);
     }
     let receipt = writer
         .modify_live(
-            &request.account_id,
+            &request.approved_order,
             &request.broker_order_id,
             &request.changes,
             &idempotency_key,
         )
         .await?;
+    super::live_writer::verify_target(&request.broker_order_id, &receipt.broker_order_id)?;
     let status = LiveOrderLifecycleStatus::from_modify_receipt_status(
         receipt.broker_status.as_deref(),
         receipt.accepted,
@@ -202,7 +206,10 @@ async fn modify_live_order_inner(
             Some("Inspect broker order status before retrying modify".to_string()),
         ));
     }
-    let notional = if status.is_terminal() {
+    let notional = if matches!(
+        status,
+        LiveOrderLifecycleStatus::Cancelled | LiveOrderLifecycleStatus::Refused
+    ) {
         None
     } else {
         live_order_notional(&request.approved_order)
@@ -210,7 +217,7 @@ async fn modify_live_order_inner(
     let mut consumed_approval = request.approval.clone();
     consumed_approval.status = ApprovalStatus::Consumed;
 
-    Ok(LiveModifyResult {
+    let result = LiveModifyResult {
         lifecycle: LiveOrderLifecycleRecord {
             account_id: request.account_id,
             broker_order_id: receipt.broker_order_id,
@@ -221,7 +228,11 @@ async fn modify_live_order_inner(
         },
         idempotency_key,
         consumed_approval,
-    })
+    };
+    if let Some(store) = idempotency_store {
+        store.complete(&result.idempotency_key, &result)?;
+    }
+    Ok(result)
 }
 
 #[derive(Serialize)]
@@ -240,13 +251,15 @@ fn live_error(code: ErrorCode, message: &str, user_action: &str) -> GatewayError
 }
 
 fn live_order_notional(order: &ValidatedOrder) -> Option<crate::internal::domain::Money> {
-    order
-        .limit_price
-        .as_ref()
-        .map(|limit_price| crate::internal::domain::Money {
-            amount: limit_price.amount * order.quantity.value,
-            currency: limit_price.currency.clone(),
-        })
+    order.limit_price.as_ref().and_then(|limit_price| {
+        limit_price
+            .amount
+            .checked_mul(order.quantity.value)
+            .map(|amount| crate::internal::domain::Money {
+                amount,
+                currency: limit_price.currency.clone(),
+            })
+    })
 }
 
 fn live_limit_error(refusals: &[RiskRefusal]) -> GatewayError {

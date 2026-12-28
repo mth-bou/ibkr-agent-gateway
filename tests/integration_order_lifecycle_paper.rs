@@ -57,6 +57,17 @@ async fn paper_submit_and_cancel_return_lifecycle_records() -> Result<(), Box<dy
 
     assert_eq!(
         cancel.lifecycle.status,
+        PaperOrderLifecycleStatus::PendingCancel
+    );
+    for status in [None, Some("PendingCancel")] {
+        assert!(!PaperOrderLifecycleStatus::from_cancel_receipt_status(status, true).is_terminal());
+    }
+    assert_eq!(
+        PaperOrderLifecycleStatus::from_cancel_receipt_status(Some("Filled"), true),
+        PaperOrderLifecycleStatus::Filled
+    );
+    assert_eq!(
+        PaperOrderLifecycleStatus::from_cancel_receipt_status(Some("Cancelled"), true),
         PaperOrderLifecycleStatus::Cancelled
     );
     Ok(())
@@ -214,6 +225,7 @@ fn paper_config(account_id: AccountId) -> PaperTradingConfig {
 fn approval(account_id: AccountId) -> ApprovalRecord {
     ApprovalRecord {
         approval_id: ApprovalId::new(),
+        purpose: Default::default(),
         preview_id: OrderPreviewId::new(),
         account_id,
         approved_by: LocalUserId::from_static("local-user"),

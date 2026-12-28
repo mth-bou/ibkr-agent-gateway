@@ -2,18 +2,23 @@
 
 use crate::internal::audit::{AuditHmacKey, SqliteAuditWriter};
 use crate::internal::auth::{LOCAL_SCOPES, ScopeSet};
-use crate::internal::backend::{BackendFactoryConfig, IbkrBackend, create_backend};
+use crate::internal::backend::{
+    BackendFactoryConfig, IbkrBackend, create_backend_with_market_policy,
+};
 use crate::internal::config::{
-    AuditRetentionConfig, LiveTradingConfig, RemoteMcpConfig, SidecarConfig,
-    validate_audit_retention_config, validate_live_trading_config, validate_remote_mcp_config,
-    validate_sidecar_config, validate_tls_bypass_localhost_only,
+    AuditRetentionConfig, LiveTradingConfig, PaperTradingConfig, RemoteMcpConfig, SidecarConfig,
+    validate_audit_retention_config, validate_client_portal_url, validate_live_trading_config,
+    validate_paper_trading_config, validate_remote_mcp_config, validate_sidecar_config,
 };
-use crate::internal::cpapi::{ClientPortalClient, ClientPortalLiveWriter};
-use crate::internal::domain::{AccountId, BrokerBackendKind, ErrorCode, GatewayError};
+use crate::internal::cpapi::{ClientPortalClient, ClientPortalLiveWriter, ClientPortalPaperWriter};
+use crate::internal::domain::{
+    AccountId, BrokerBackendKind, ErrorCode, GatewayError, MarketDataPolicy,
+};
 use crate::internal::orders::{
-    LiveOrderWriter, LocalCandidateLiveWriter, RefusingLiveWriter,
-    recover_pending_order_idempotency,
+    LiveOrderWriter, LocalCandidateLiveWriter, LocalCandidatePaperWriter, PaperOrderWriter,
+    RefusingLiveWriter, RefusingPaperWriter, recover_pending_order_idempotency,
 };
+use crate::internal::risk::LiveLimitPolicy;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,6 +42,10 @@ pub struct CliRuntime {
     pub live_reconciler_interval_seconds: u64,
     /// Validated live trading configuration.
     pub live_trading_config: LiveTradingConfig,
+    /// Explicit operator-owned limits; no policy is synthesized from its id.
+    pub live_limit_policy: Option<LiveLimitPolicy>,
+    /// Validated deployment-owned paper enablement and account allowlist.
+    pub paper_trading_config: PaperTradingConfig,
     /// Remote MCP configuration loaded from the CLI config file.
     pub remote_mcp_config: RemoteMcpConfig,
     /// Sidecar relay configuration loaded from the CLI config file.
@@ -55,20 +64,18 @@ impl CliRuntime {
         };
 
         let audit_hmac_key = Arc::new(AuditHmacKey::new(config.audit_hmac_secret)?);
-        let backend = create_backend(BackendFactoryConfig {
-            backend: config.backend,
-            fixture_root: config.fixture_root.clone(),
-            client_portal_base_url: config.client_portal_base_url.clone(),
-            verify_tls: config.verify_tls,
-            audit_hmac_key: audit_hmac_key.clone(),
-        })?;
+        let backend = create_backend_with_market_policy(
+            BackendFactoryConfig {
+                backend: config.backend,
+                fixture_root: config.fixture_root.clone(),
+                client_portal_base_url: config.client_portal_base_url.clone(),
+                verify_tls: config.verify_tls,
+                audit_hmac_key: audit_hmac_key.clone(),
+            },
+            config.market_data_policy,
+        )?;
         let audit_writer =
             SqliteAuditWriter::connect(&config.audit_database_url, audit_hmac_key.clone()).await?;
-        recover_pending_order_idempotency(&audit_writer, backend.as_ref()).await?;
-        audit_writer
-            .rebuild_live_order_pending_from_idempotency()
-            .await?;
-
         Ok(Self {
             backend,
             audit_writer,
@@ -76,12 +83,60 @@ impl CliRuntime {
             scopes: config.scopes,
             live_reconciler_interval_seconds: config.live_reconciler_interval_seconds,
             live_trading_config: config.live_trading_config,
+            live_limit_policy: config.live_limit_policy,
+            paper_trading_config: config.paper_trading_config,
             remote_mcp_config: config.remote_mcp_config,
             sidecar_config: config.sidecar_config,
             backend_kind: config.backend,
             client_portal_base_url: config.client_portal_base_url,
             verify_tls: config.verify_tls,
         })
+    }
+
+    pub(super) async fn recover_orders(&self) -> Result<(), GatewayError> {
+        recover_pending_order_idempotency(&self.audit_writer, self.backend.as_ref()).await?;
+        self.audit_writer
+            .rebuild_live_order_pending_from_idempotency()
+            .await?;
+        Ok(())
+    }
+
+    /// Builds an explicit paper writer; a real writer requires the real read backend.
+    pub fn paper_order_writer(
+        &self,
+        choice: crate::cli::PaperBrokerChoice,
+    ) -> Result<Box<dyn PaperOrderWriter>, GatewayError> {
+        match choice {
+            crate::cli::PaperBrokerChoice::LocalCandidate => {
+                Ok(Box::new(LocalCandidatePaperWriter))
+            }
+            crate::cli::PaperBrokerChoice::Refusing => Ok(Box::new(RefusingPaperWriter)),
+            crate::cli::PaperBrokerChoice::ClientPortal => {
+                if self.backend_kind != BrokerBackendKind::ClientPortalGateway {
+                    return Err(GatewayError::new(
+                        ErrorCode::ConfigInvalid,
+                        "Client Portal paper writer requires the Client Portal Gateway backend",
+                        false,
+                        Some("Configure broker.backend: client_portal_gateway".to_string()),
+                    ));
+                }
+                let base_url = self.client_portal_base_url.clone().ok_or_else(|| {
+                    GatewayError::new(
+                        ErrorCode::ConfigMissingBrokerBaseUrl,
+                        "Client Portal Gateway base URL is required for paper writer",
+                        false,
+                        Some("Configure broker.base_url".to_string()),
+                    )
+                })?;
+                Ok(Box::new(
+                    ClientPortalPaperWriter::with_config(
+                        ClientPortalClient::new(base_url, self.verify_tls)?,
+                        self.paper_trading_config.clone(),
+                    )
+                    .with_ticket_store(self.audit_writer.clone()),
+                ))
+            }
+        }
     }
 
     /// Builds the live order writer selected by the CLI.
@@ -109,15 +164,20 @@ impl CliRuntime {
                         Some("Configure broker.base_url".to_string()),
                     ));
                 };
-                Ok(Box::new(ClientPortalLiveWriter::new(
-                    ClientPortalClient::new(base_url, self.verify_tls)?,
-                )))
+                Ok(Box::new(
+                    ClientPortalLiveWriter::new(ClientPortalClient::new(
+                        base_url,
+                        self.verify_tls,
+                    )?)
+                    .with_ticket_store(self.audit_writer.clone()),
+                ))
             }
         }
     }
 }
 
 struct CliRuntimeConfig {
+    market_data_policy: MarketDataPolicy,
     backend: BrokerBackendKind,
     fixture_root: PathBuf,
     client_portal_base_url: Option<Url>,
@@ -127,6 +187,8 @@ struct CliRuntimeConfig {
     scopes: ScopeSet,
     live_reconciler_interval_seconds: u64,
     live_trading_config: LiveTradingConfig,
+    live_limit_policy: Option<LiveLimitPolicy>,
+    paper_trading_config: PaperTradingConfig,
     remote_mcp_config: RemoteMcpConfig,
     sidecar_config: SidecarConfig,
 }
@@ -136,6 +198,7 @@ impl CliRuntimeConfig {
         let audit_path = default_dev_audit_path();
         Ok(Self {
             backend: BrokerBackendKind::Fake,
+            market_data_policy: MarketDataPolicy::default(),
             fixture_root: PathBuf::from("tests/fixtures/cpapi"),
             client_portal_base_url: None,
             verify_tls: true,
@@ -144,6 +207,11 @@ impl CliRuntimeConfig {
             scopes: ScopeSet::local_with_live(LOCAL_SCOPES.iter().copied())?,
             live_reconciler_interval_seconds: default_live_reconciler_interval_seconds(),
             live_trading_config: LiveTradingConfig::default(),
+            live_limit_policy: None,
+            paper_trading_config: PaperTradingConfig {
+                enabled: true,
+                allowed_accounts: vec![AccountId::from_static("DU1234567")],
+            },
             remote_mcp_config: RemoteMcpConfig::default(),
             sidecar_config: SidecarConfig::default(),
         })
@@ -172,20 +240,20 @@ impl CliRuntimeConfig {
                 )
             })?;
 
+        let paper_trading_config = file_config.paper_trading.into_paper_config()?;
         let backend = parse_backend(&file_config.broker.backend)?;
         let client_portal_base_url = match backend {
             BrokerBackendKind::Fake => None,
-            BrokerBackendKind::ClientPortalGateway => Some(parse_url(
-                file_config.broker.base_url.as_deref(),
-                "broker.base_url",
-            )?),
+            BrokerBackendKind::ClientPortalGateway | BrokerBackendKind::SidecarRelay => Some(
+                parse_url(file_config.broker.base_url.as_deref(), "broker.base_url")?,
+            ),
         };
         let verify_tls = !file_config
             .broker
             .allow_insecure_tls_for_localhost
             .unwrap_or(false);
         if let Some(base_url) = &client_portal_base_url {
-            validate_tls_bypass_localhost_only(base_url, verify_tls)?;
+            validate_client_portal_url(base_url, verify_tls)?;
         }
         let audit_database_url = sqlite_url_from_config_path(&file_config.audit.sqlite_path)?;
         let audit_hmac_secret = secret_from_env(&file_config.audit.hmac_secret_env)?;
@@ -193,7 +261,14 @@ impl CliRuntimeConfig {
         let safety_live_enabled = file_config.safety.live_trading_enabled;
         let remote_mcp_safety_enabled = file_config.safety.remote_mcp_enabled;
         let sidecar_safety_enabled = file_config.safety.sidecar_enabled;
+        let live_limit_policy = file_config.live_trading.limit_policy.clone();
         let live_trading_config = file_config.live_trading.into_live_config()?;
+        if live_trading_config.enabled {
+            crate::cli::commands::orders_live::configured_live_limit_policy(
+                &live_trading_config,
+                live_limit_policy.as_ref(),
+            )?;
+        }
         validate_live_trading_config(&live_trading_config, safety_live_enabled)?;
         let audit_retention = file_config.audit.audit_retention_config();
         validate_audit_retention_config(
@@ -213,6 +288,7 @@ impl CliRuntimeConfig {
 
         Ok(Self {
             backend,
+            market_data_policy: file_config.market_data,
             fixture_root: file_config
                 .broker
                 .fixture_root
@@ -225,6 +301,8 @@ impl CliRuntimeConfig {
             scopes,
             live_reconciler_interval_seconds,
             live_trading_config,
+            live_limit_policy,
+            paper_trading_config,
             remote_mcp_config,
             sidecar_config,
         })
@@ -256,12 +334,16 @@ fn running_under_cargo_test() -> bool {
 #[serde(deny_unknown_fields)]
 struct CliConfigFile {
     broker: BrokerConfigFile,
+    #[serde(default)]
+    market_data: MarketDataPolicy,
     auth: AuthConfigFile,
     audit: AuditConfigFile,
     #[serde(default)]
     safety: SafetyConfigFile,
     #[serde(default)]
     live_trading: LiveTradingConfigFile,
+    #[serde(default)]
+    paper_trading: PaperTradingConfigFile,
     #[serde(default)]
     remote_mcp: RemoteMcpConfigFile,
     #[serde(default)]
@@ -328,7 +410,36 @@ struct SafetyConfigFile {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PaperTradingConfigFile {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    allowed_accounts: Vec<String>,
+}
+
+impl PaperTradingConfigFile {
+    fn into_paper_config(self) -> Result<PaperTradingConfig, GatewayError> {
+        let allowed_accounts = self.allowed_accounts.into_iter().map(|value| {
+            let account = AccountId::new(value).ok_or_else(|| GatewayError::new(ErrorCode::ConfigInvalid,"Invalid paper account allowlist",false,None))?;
+            if !crate::internal::cpapi::orders_write::is_paper_account(&account) {
+                return Err(GatewayError::new(ErrorCode::ConfigInvalid,"paper_trading.allowed_accounts requires explicit DU paper account identifiers",false,None));
+            }
+            Ok(account)
+        }).collect::<Result<Vec<_>,GatewayError>>()?;
+        let config = PaperTradingConfig {
+            enabled: self.enabled,
+            allowed_accounts,
+        };
+        validate_paper_trading_config(&config)?;
+        Ok(config)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LiveTradingConfigFile {
+    #[serde(default)]
+    limit_policy: Option<LiveLimitPolicy>,
     #[serde(default)]
     enabled: bool,
     #[serde(default)]
@@ -371,7 +482,7 @@ impl LiveTradingConfigFile {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RemoteMcpConfigFile {
     #[serde(default)]
@@ -402,6 +513,14 @@ struct RemoteMcpConfigFile {
     token_id_hmac_secret_env: Option<String>,
     #[serde(default)]
     token_id_hmac_secret: Option<String>,
+}
+impl std::fmt::Debug for RemoteMcpConfigFile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RemoteMcpConfigFile")
+            .field("token_id_hmac_secret", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl RemoteMcpConfigFile {
@@ -494,6 +613,7 @@ fn parse_backend(value: &str) -> Result<BrokerBackendKind, GatewayError> {
     match value {
         "fake" => Ok(BrokerBackendKind::Fake),
         "client_portal_gateway" => Ok(BrokerBackendKind::ClientPortalGateway),
+        "sidecar_relay" => Ok(BrokerBackendKind::SidecarRelay),
         _ => Err(GatewayError::new(
             ErrorCode::ConfigInvalid,
             format!("Unsupported broker backend: {value}"),
@@ -616,14 +736,87 @@ mod tests {
         SidecarConfigFile, parse_url,
     };
     use crate::internal::config::{
-        validate_audit_retention_config, validate_sidecar_config,
-        validate_tls_bypass_localhost_only,
+        validate_audit_retention_config, validate_client_portal_url, validate_sidecar_config,
     };
     use crate::internal::domain::{AccountId, ErrorCode};
+
+    #[tokio::test]
+    async fn real_paper_writer_requires_real_backend() -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = super::CliRuntime::load(None).await?;
+        let error = runtime
+            .paper_order_writer(crate::cli::PaperBrokerChoice::ClientPortal)
+            .err()
+            .ok_or("real writer accepted fake backend")?;
+        assert_eq!(error.code, ErrorCode::ConfigInvalid);
+        Ok(())
+    }
+
+    #[test]
+    fn market_data_yaml_preserves_configured_policy_and_missing_section_defaults()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = "broker:\n  backend: fake\nauth:\n  enabled_scopes: [ibkr:health:read]\naudit:\n  sqlite_path: ./audit.sqlite3\n  hmac_secret_env: FIXTURE_UNUSED_ENV\n";
+        let parse = |yaml: &str| {
+            config::Config::builder()
+                .add_source(config::File::from_str(yaml, config::FileFormat::Yaml))
+                .build()
+                .and_then(config::Config::try_deserialize::<CliConfigFile>)
+        };
+        assert_eq!(
+            parse(base)?.market_data,
+            crate::internal::domain::MarketDataPolicy::default()
+        );
+        let yaml = format!(
+            "{base}market_data:\n  max_snapshot_age_seconds: 15\n  allow_delayed: false\n  stale_policy: refuse\n  missing_timestamp_policy: refuse\n"
+        );
+        let policy = parse(&yaml)?.market_data;
+        assert_eq!(policy.max_snapshot_age_seconds, 15);
+        assert!(!policy.allow_delayed);
+        assert_eq!(
+            policy.stale_policy,
+            crate::internal::domain::StalePolicy::Refuse
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn paper_config_requires_explicit_du_allowlist_and_preserves_disabled_default()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(
+            !super::PaperTradingConfigFile::default()
+                .into_paper_config()?
+                .enabled
+        );
+        for accounts in [
+            Vec::new(),
+            vec!["U1234567".to_string()],
+            vec!["DU".to_string()],
+            vec!["DU12abc".to_string()],
+        ] {
+            assert!(
+                super::PaperTradingConfigFile {
+                    enabled: true,
+                    allowed_accounts: accounts
+                }
+                .into_paper_config()
+                .is_err()
+            );
+        }
+        let config = super::PaperTradingConfigFile {
+            enabled: true,
+            allowed_accounts: vec!["DU1234567".to_string()],
+        }
+        .into_paper_config()?;
+        assert_eq!(
+            config.allowed_accounts,
+            vec![AccountId::from_static("DU1234567")]
+        );
+        Ok(())
+    }
 
     #[test]
     fn live_config_file_preserves_operator_allowlist() -> Result<(), Box<dyn std::error::Error>> {
         let config = LiveTradingConfigFile {
+            limit_policy: None,
             enabled: true,
             allowed_accounts: vec!["U1111111".to_string()],
             risk_policy_id: Some("configured-policy".to_string()),
@@ -660,7 +853,9 @@ mod tests {
             rate_limit_window_seconds: Some(30),
             max_connections: Some(8),
             token_id_hmac_secret_env: None,
-            token_id_hmac_secret: Some("remote-token-hmac-secret".to_string()),
+            token_id_hmac_secret: Some(
+                "remote-token-hmac-secret-synthetic-only-0123456789".to_string(),
+            ),
         }
         .into_remote_mcp_config()?;
 
@@ -668,7 +863,7 @@ mod tests {
         assert_eq!(config.bind_address, "0.0.0.0:8080");
         assert_eq!(
             config.token_id_hmac_secret.as_deref(),
-            Some("remote-token-hmac-secret")
+            Some("remote-token-hmac-secret-synthetic-only-0123456789")
         );
         assert_eq!(config.rate_limit_max_requests, 10);
         assert_eq!(config.rate_limit_window_seconds, 30);
@@ -750,10 +945,9 @@ safety:
     }
 
     #[test]
-    fn cli_runtime_reuses_tls_bypass_localhost_validation() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn cli_runtime_rejects_remote_tls_bypass() -> Result<(), Box<dyn std::error::Error>> {
         let remote_url = parse_url(Some("https://broker.example.com"), "broker.base_url")?;
-        let error = validate_tls_bypass_localhost_only(&remote_url, false);
+        let error = validate_client_portal_url(&remote_url, false);
         let Err(error) = error else {
             return Err("remote TLS bypass must be rejected".into());
         };

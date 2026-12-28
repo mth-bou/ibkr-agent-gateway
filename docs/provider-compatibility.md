@@ -1,55 +1,106 @@
 # Provider Compatibility
 
-Provider compatibility is a test and configuration layer around MCP. It does
-not add provider SDKs to broker, risk, auth, audit, backend, or MCP core crates,
-and it does not change broker execution semantics.
+The gateway exposes provider-neutral MCP tools. Production modules have no
+OpenAI or Anthropic SDK dependency. The official Rust MCP SDK `rmcp` is a
+development-only dependency for protocol tests.
 
-Supported targets:
+## Integration modes
 
-- generic MCP inspector over stdio
-- Cursor MCP client over stdio
-- Continue MCP client over stdio
-- OpenAI remote MCP over HTTP with OAuth bearer auth
-- Anthropic MCP connector over HTTP with OAuth bearer auth
+| Mode | Requirements |
+|------|--------------|
+| Embedded Rust SDK | Public `Gateway` facade and supported backend configuration |
+| Local CLI or MCP stdio | Local configuration, scopes, backend and audit |
+| Remote MCP HTTP | Explicit activation, HTTPS, OAuth issuer/JWKS, audiences, scopes and audit |
+| Sidecar read backend | Private relay/daemon and local Client Portal Gateway |
 
-Local clients use the same stdio command shape:
+Local CLI/stdio and the embedded SDK require no MCP OAuth service. Remote MCP
+is disabled by default. The configured issuer supplies tokens; the gateway
+verifies them and does not implement an OAuth authorization server. Broker
+session authentication is separate from MCP authorization. Sidecar role
+credentials are also separate from MCP OAuth.
+
+## Qualification status
+
+| Client/transport | Automated evidence | Remaining validation |
+|------------------|--------------------|----------------------|
+| Cursor CLI stdio | Tool discovery exercised with the shipped profile and a fake backend | Health calls and scope-denial session evidence |
+| Cursor IDE / Continue stdio | Launch profiles exercised with mock CPAPI; stdio protocol tested with the official MCP SDK | Actual application sessions |
+| Generic MCP HTTP/OAuth | Production TCP listener exercised with synthetic RS256 credentials and the official MCP SDK | External issuer and TLS deployment |
+| OpenAI / Anthropic remote connectors | Local protocol/schema contracts | Actual connector sessions against HTTPS/OAuth test infrastructure |
+
+Automated tests cover initialization, scope-filtered discovery, JSON Schemas,
+structured results, authorization denials and selected configuration/audit.
+They do not authenticate actual providers or IBKR. Dated measurements are in
+the source checkout's `specs/012-provider-qualification/validation.md`.
+
+## Client profiles
+
+Profiles are under `examples/mcp-clients/`:
+
+| Profile | Usage |
+|---------|-------|
+| `generic-inspector.json` | Inspector command/arguments |
+| `cursor.json` | Cursor stdio server entry |
+| `continue.yaml` | Native Continue MCP block |
+| `continue.json` | Cursor-compatible JSON import in `.continue/mcpServers/` |
+| `cursor-remote-oauth.json` | Remote HTTPS/public OAuth client template |
+
+Set the executable and absolute gateway config path. `--config` selects the
+configuration; the CLI does not read `IBKR_CONFIG`. Profiles explicitly pass
+`IBKR_AUDIT_HMAC_SECRET` to the MCP child process: Cursor uses
+`${env:IBKR_AUDIT_HMAC_SECRET}`; Continue uses
+`${{ secrets.IBKR_AUDIT_HMAC_SECRET }}` through its local secret resolution.
+Match this name to `audit.hmac_secret_env` in the gateway configuration. For the
+inspector, configure the child-process environment through the client settings.
+Keep credential values outside profiles. The Continue YAML and JSON profiles
+are alternative configurations.
 
 ```bash
-ibkr-agent mcp serve --transport stdio --describe --json
-ibkr-agent mcp serve --transport stdio
+ibkr-agent --config /absolute/path/gateway.yaml mcp serve --transport stdio --describe --json
+ibkr-agent --config /absolute/path/gateway.yaml mcp serve --transport stdio
 ```
 
-Use `--describe` only for smoke checks. Real local clients should omit it so
-the command stays attached to stdio. Local discovery is filtered by enabled
-scopes, and every tool call is audited.
+`--describe` prints a description and exits; omit it in actual MCP clients.
+Health indicates process liveness, not an authenticated IBKR session.
 
-Example client configuration files are available under `examples/mcp-clients/`:
+The remote Cursor template interpolates a public `CLIENT_ID` from environment.
+Customize its HTTPS endpoint. Interactive OAuth in Continue has not been
+validated. Profile references: [Cursor MCP](https://cursor.com/docs/mcp) and
+[Continue MCP](https://docs.continue.dev/customize/deep-dives/mcp).
 
-- `generic-inspector.json`
-- `cursor.json`
-- `continue.json`
+## Deployment diagnostic
 
-These examples reference `IBKR_CONFIG` only. They must not embed IBKR
-credentials, Client Portal Gateway cookies, OAuth tokens, refresh tokens,
-broker session ids, or local absolute paths.
+With a configured [remote MCP service](remote-mcp-oauth.md), supply a dedicated
+OAuth token carrying only `ibkr:health:read` through the named environment variable:
 
-Remote provider connectors should use the remote MCP HTTP endpoint documented
-in `docs/remote-mcp-oauth.md`. The provider receives the gateway protected
-resource metadata and sends an OAuth bearer token for the MCP request. The
-gateway validates issuer, audience, expiry, signature, and tool scope before
-any broker access. MCP bearer tokens are never forwarded to IBKR and are never
-written to audit payloads.
+```bash
+ibkr-agent compat-probe --endpoint https://gateway.example.com/mcp --issuer https://auth.example.com/ --token-env IBKR_COMPAT_TOKEN --json
+```
 
-Provider-specific behavior belongs in `src/internal/provider_compat/` tests or
-examples. Core implementation stays provider-neutral; compatibility is proven
-through:
+The diagnostic checks missing-token rejection, canonical metadata and issuer,
+invalid-signature rejection, initialization, health-only discovery, a health
+call and account-scope denial. It verifies metadata before sending credentials,
+requires HTTPS, rejects redirects, limits requests to 5 seconds and the overall
+run to 30 seconds, and caps JSON bodies at 256 KiB, including chunked responses.
 
-- schema snapshots generated from the broker MCP tool registry
-- auth denial snapshots for missing token and missing scope
-- redaction snapshots for provider-visible outputs and example configs
-- dependency checks that forbid provider SDK dependencies in production crates
+The report includes UTC time, endpoint, issuer, probe/server versions,
+correlation id, check results and duration. It excludes credentials, remote
+error bodies and tool payloads. Failures exit nonzero. The report always sets
+`provider_qualification: false`; it does not prove a provider/client session.
 
-The provider compatibility harness exercises representative tool discovery,
-schema, redaction, auth denial, and provider-visible output behavior. Order
-preview, paper order, and live trading provider flows remain governed by their
-own policy, approval, scope, idempotency, risk, kill-switch, and audit gates.
+## Session evidence
+
+Record client/version, transport, model when applicable, gateway commit/version,
+UTC time, granted scopes, schema hashes, call outcomes and correlation ids.
+Remote sessions also require resource/issuer and authentication-denial evidence.
+Use `not_applicable` for OAuth-only fields in stdio records. Store redacted
+summaries and evidence references, not headers, credentials or account data.
+The [session record template](provider-session-record.example.json) starts with
+`status: not_run` and does not establish qualification.
+
+Actual application/provider sessions are required for qualification; snapshots
+and direct protocol probes are separate evidence. Remote connector references:
+[OpenAI MCP](https://developers.openai.com/api/docs/guides/tools-connectors-mcp)
+and [Anthropic MCP](https://platform.claude.com/docs/en/agents-and-tools/mcp-connector).
+Provider qualification does not establish broker authentication or authorize
+paper/live trading.

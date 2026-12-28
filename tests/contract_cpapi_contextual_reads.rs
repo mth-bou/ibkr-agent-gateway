@@ -1,259 +1,131 @@
-//! Contract tests for contextual Client Portal Gateway read endpoints.
-//!
-//! These tests lock the concrete HTTP paths and query parameters used by
-//! `ClientPortalClient` for Spec 009 market/contextual reads. Fake-backend
-//! integration tests cover domain mapping; these contracts cover the CPAPI
-//! boundary itself.
-
+//! Live contextual reads must either implement an official IBKR contract or
+//! refuse before network access. Fake fixtures are not broker contract evidence.
 #![cfg(feature = "unstable-internal-test-support")]
 
 use ibkr_agent_gateway::testing::cpapi::ClientPortalClient;
-use serde_json::{Value, json};
+use ibkr_agent_gateway::testing::domain::{CurrencyRate, ErrorCode, OptionGreeks};
+use serde_json::json;
 use url::Url;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn client(server: &MockServer) -> Result<ClientPortalClient, Box<dyn std::error::Error>> {
-    let base = Url::parse(&format!("{}/", server.uri()))?;
-    Ok(ClientPortalClient::new(base, false)?)
+    Ok(ClientPortalClient::new(
+        Url::parse(&format!("{}/", server.uri()))?,
+        false,
+    )?)
 }
 
 #[tokio::test]
-async fn options_chain_uses_secdef_options_endpoint() -> Result<(), Box<dyn std::error::Error>> {
+async fn unsupported_contextual_reads_refuse_without_any_http_request()
+-> Result<(), Box<dyn std::error::Error>> {
     let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/iserver/secdef/options"))
-        .and(query_param("symbol", "AAPL"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "symbol": "AAPL",
-            "expirations": ["2026-06-19"]
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let payload = client(&server)?.options_chain("AAPL").await?;
-
-    assert_eq!(payload["symbol"], "AAPL");
-    Ok(())
-}
-
-#[tokio::test]
-async fn option_greeks_use_market_snapshot_fields() -> Result<(), Box<dyn std::error::Error>> {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/iserver/marketdata/snapshot"))
-        .and(query_param("conids", "700001"))
-        .and(query_param("fields", "delta,gamma,theta,vega,iv"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            {
-                "conid": "700001",
-                "delta": "0.52",
-                "gamma": "0.03",
-                "theta": "-0.01",
-                "vega": "0.12",
-                "iv": "0.24"
-            }
-        ])))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let payload = client(&server)?.option_greeks("700001").await?;
-
-    assert_eq!(payload[0]["conid"], "700001");
-    Ok(())
-}
-
-#[tokio::test]
-async fn market_depth_uses_depth_endpoint() -> Result<(), Box<dyn std::error::Error>> {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/iserver/marketdata/depth"))
-        .and(query_param("conid", "265598"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "conid": "265598",
-            "bids": [],
-            "asks": []
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let payload = client(&server)?.market_depth("265598").await?;
-
-    assert_eq!(payload["conid"], "265598");
-    Ok(())
-}
-
-#[tokio::test]
-async fn scanner_run_uses_scanner_code_query() -> Result<(), Box<dyn std::error::Error>> {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/iserver/scanner/run"))
-        .and(query_param("scanner", "TOP_PERC_GAIN"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "scanner": "TOP_PERC_GAIN",
-            "contracts": []
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let payload = client(&server)?.scanner_run("TOP_PERC_GAIN").await?;
-
-    assert_eq!(payload["scanner"], "TOP_PERC_GAIN");
-    Ok(())
-}
-
-#[tokio::test]
-async fn news_list_uses_symbol_query() -> Result<(), Box<dyn std::error::Error>> {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/iserver/news/list"))
-        .and(query_param("symbol", "AAPL"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "articles": [{"article_id": "article-1"}]
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let payload = client(&server)?.news_list("AAPL").await?;
-
-    assert_eq!(payload["articles"][0]["article_id"], "article-1");
-    Ok(())
-}
-
-#[tokio::test]
-async fn news_article_uses_article_id_query() -> Result<(), Box<dyn std::error::Error>> {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/iserver/news/article"))
-        .and(query_param("article_id", "article-1"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "article_id": "article-1",
-            "body": "redacted fixture body"
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let payload = client(&server)?.news_article("article-1").await?;
-
-    assert_eq!(payload["article_id"], "article-1");
-    Ok(())
-}
-
-#[tokio::test]
-async fn fundamentals_get_uses_symbol_query() -> Result<(), Box<dyn std::error::Error>> {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/iserver/fundamentals"))
-        .and(query_param("symbol", "AAPL"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "symbol": "AAPL",
-            "ratios": {}
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let payload = client(&server)?.fundamentals_get("AAPL").await?;
-
-    assert_eq!(payload["symbol"], "AAPL");
-    Ok(())
-}
-
-#[tokio::test]
-async fn market_calendar_reads_use_exchange_query() -> Result<(), Box<dyn std::error::Error>> {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/iserver/marketdata/session"))
-        .and(query_param("exchange", "NASDAQ"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "exchange": "NASDAQ",
-            "is_open": true
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/iserver/marketdata/holidays"))
-        .and(query_param("exchange", "NYSE"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "exchange": "NYSE",
-            "holidays": []
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
     let cpapi = client(&server)?;
-    let session = cpapi.market_session("NASDAQ").await?;
-    let holidays = cpapi.market_holidays("NYSE").await?;
-
-    assert_eq!(session["exchange"], "NASDAQ");
-    assert_eq!(holidays["exchange"], "NYSE");
+    let results = [
+        cpapi.options_chain("AAPL").await,
+        cpapi.market_depth("265598").await,
+        cpapi.scanner_run("TOP_PERC_GAIN").await,
+        cpapi.news_list("AAPL").await,
+        cpapi.news_article("article-1").await,
+        cpapi.fundamentals_get("AAPL").await,
+        cpapi.market_session("NASDAQ").await,
+        cpapi.market_holidays("NYSE").await,
+        cpapi.transfer_history("DU123").await,
+        cpapi.pnl_daily("DU123").await,
+        cpapi.pnl_realtime("DU123").await,
+        cpapi.orders_history("DU123", 10, None, None).await,
+    ];
+    for result in results {
+        let error = result.err().ok_or("unsupported read succeeded")?;
+        assert_eq!(error.code, ErrorCode::BrokerCapabilityUnavailable);
+        assert!(!error.retryable);
+    }
+    assert!(
+        server
+            .received_requests()
+            .await
+            .ok_or("requests unavailable")?
+            .is_empty()
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn currency_rate_uses_base_and_quote_queries() -> Result<(), Box<dyn std::error::Error>> {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/iserver/currency/rate"))
-        .and(query_param("base", "USD"))
-        .and(query_param("quote", "EUR"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "base": "USD",
-            "quote": "EUR",
-            "rate": "0.92"
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let payload = client(&server)?.currency_rate("USD", "EUR").await?;
-
-    assert_eq!(payload["quote"], "EUR");
-    Ok(())
-}
-
-#[tokio::test]
-async fn transfer_history_uses_portfolio_account_path() -> Result<(), Box<dyn std::error::Error>> {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/portfolio/DU1234567/transfers"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "transfers": [{"transfer_id": "transfer-1"}]
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let payload = client(&server)?.transfer_history("DU1234567").await?;
-
-    assert_eq!(payload["transfers"][0]["transfer_id"], "transfer-1");
-    Ok(())
-}
-
-#[tokio::test]
-async fn contextual_read_query_values_are_encoded_not_interpolated()
+async fn currency_rate_uses_documented_exchange_rate_contract()
 -> Result<(), Box<dyn std::error::Error>> {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/iserver/news/list"))
-        .and(query_param("symbol", "BRK B"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "articles": []
-        })))
+        .and(path("/iserver/exchangerate"))
+        .and(query_param("source", "USD"))
+        .and(query_param("target", "EUR"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"rate":0.92})))
         .expect(1)
         .mount(&server)
         .await;
+    let rate: CurrencyRate =
+        serde_json::from_value(client(&server)?.currency_rate("USD", "EUR").await?)?;
+    assert_eq!(rate.rate.to_string(), "0.92");
+    assert_eq!(rate.base.as_str(), "USD");
+    assert_eq!(rate.quote.as_str(), "EUR");
+    Ok(())
+}
 
-    let payload: Value = client(&server)?.news_list("BRK B").await?;
+#[tokio::test]
+async fn option_greeks_use_numeric_fields_and_broker_timestamp()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/iserver/accounts"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"accounts":["DU123"],"selectedAccount":"DU123"})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET")).and(path("/iserver/marketdata/snapshot"))
+        .and(query_param("conids","700001")).and(query_param("fields","7308,7309,7310,7311,7633,6509"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"conid":700001,"7308":"0.52","7309":"0.03","7310":"-0.01","7311":"0.12","7633":"24","6509":"RpB","_updated":1712596911593i64}])))
+        .expect(1).mount(&server).await;
+    let greeks: OptionGreeks =
+        serde_json::from_value(client(&server)?.option_greeks("700001").await?)?;
+    assert_eq!(greeks.delta.ok_or("delta")?.to_string(), "0.52");
+    assert_eq!(greeks.implied_volatility.ok_or("iv")?.to_string(), "0.24");
+    assert_eq!(
+        greeks.timestamp.unix_timestamp_nanos() / 1_000_000,
+        1712596911593
+    );
+    Ok(())
+}
 
-    assert_eq!(payload["articles"], json!([]));
+#[tokio::test]
+async fn metadata_uses_meta_and_preserves_unknown_capabilities()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::domain::{
+        AccountCapabilityProfile, AccountMarginProfile, AccountMode,
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/portfolio/accounts"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"accountId":"DU123","currency":"USD"}])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET")).and(path("/portfolio/DU123/meta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"accountId":"DU123","currency":"USD","type":"DEMO","tradingType":"PMRGN","noClientTrading":true,"accountTitle":"private name"})))
+        .expect(1).mount(&server).await;
+    let profile: AccountCapabilityProfile =
+        serde_json::from_value(client(&server)?.account_metadata("DU123").await?)?;
+    assert_eq!(profile.account_mode, AccountMode::Unknown);
+    assert_eq!(profile.margin_profile, AccountMarginProfile::Margin);
+    assert_eq!(profile.shorting_allowed, None);
+    assert!(
+        profile
+            .restrictions
+            .contains(&"client_trading_disabled".to_string())
+    );
+    assert!(!serde_json::to_string(&profile)?.contains("private name"));
     Ok(())
 }

@@ -6,7 +6,7 @@ use super::models::{
     CpapiOrdersHistoryResponse, CpapiOrdersResponse, CpapiPnlResponse, CpapiSessionResponse,
     CpapiTickleResponse,
 };
-use crate::internal::config::validate_tls_bypass_localhost_only;
+use crate::internal::config::{validate_client_portal_url, validation::is_loopback};
 use crate::internal::domain::{ErrorCode, GatewayError};
 use std::time::Duration as StdDuration;
 use url::Url;
@@ -14,11 +14,46 @@ use url::Url;
 const DEFAULT_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
 
+fn local_ca_error() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::ConfigInvalid,
+        "Invalid Client Portal loopback CA file",
+        false,
+        Some("Set IBKR_CPAPI_LOCAL_CA_FILE to a readable PEM CA bundle (up to 64 KiB)".into()),
+    )
+}
+
+fn with_local_ca(
+    builder: reqwest::ClientBuilder,
+    path: &std::path::Path,
+) -> Result<reqwest::ClientBuilder, GatewayError> {
+    use std::io::Read;
+    const MAX_PEM_BYTES: usize = 64 * 1024;
+    let file = std::fs::File::open(path).map_err(|_| local_ca_error())?;
+    let mut pem = Vec::new();
+    file.take((MAX_PEM_BYTES + 1) as u64)
+        .read_to_end(&mut pem)
+        .map_err(|_| local_ca_error())?;
+    if pem.len() > MAX_PEM_BYTES {
+        return Err(local_ca_error());
+    }
+    let roots = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| local_ca_error())?;
+    if roots.is_empty() {
+        return Err(local_ca_error());
+    }
+    // A configured private CA replaces public roots for this loopback client only.
+    Ok(roots.into_iter().fold(
+        builder.tls_built_in_root_certs(false),
+        reqwest::ClientBuilder::add_root_certificate,
+    ))
+}
+
 /// Client Portal Gateway HTTP client.
 #[derive(Clone)]
 pub struct ClientPortalClient {
     base_url: Url,
     http: reqwest::Client,
+    timeout: StdDuration,
     max_body_bytes: usize,
 }
 
@@ -44,41 +79,69 @@ impl ClientPortalClient {
         timeout: StdDuration,
         max_body_bytes: usize,
     ) -> Result<Self, GatewayError> {
-        validate_tls_bypass_localhost_only(&base_url, verify_tls)?;
+        validate_client_portal_url(&base_url, verify_tls)?;
 
-        let http = reqwest::Client::builder()
-            .danger_accept_invalid_certs(!verify_tls)
+        let https = base_url.scheme() == "https";
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(https)
             .timeout(timeout)
-            .connect_timeout(timeout)
-            .build()
-            .map_err(|_| {
-                GatewayError::new(
-                    ErrorCode::ConfigInvalid,
-                    "Unable to initialize Client Portal Gateway HTTP client",
-                    true,
-                    Some("Check Client Portal Gateway HTTP client configuration".to_string()),
-                )
-            })?;
+            .connect_timeout(timeout);
+        if is_loopback(&base_url) {
+            builder = builder.no_proxy();
+            if https && let Some(path) = std::env::var_os("IBKR_CPAPI_LOCAL_CA_FILE") {
+                builder = with_local_ca(builder, std::path::Path::new(&path))?;
+            }
+        }
+        let http = builder.build().map_err(|_| {
+            GatewayError::new(
+                ErrorCode::ConfigInvalid,
+                "Unable to initialize Client Portal Gateway HTTP client",
+                true,
+                Some("Check Client Portal Gateway HTTP client configuration".to_string()),
+            )
+        })?;
         Ok(Self {
             base_url,
             http,
+            timeout,
             max_body_bytes,
         })
     }
 
+    pub(super) fn ticket_namespace(&self) -> &str {
+        self.base_url.as_str()
+    }
+
     /// Calls the session status endpoint family.
     pub async fn session_status(&self) -> Result<CpapiSessionResponse, GatewayError> {
-        self.get_json(&["iserver", "auth", "status"], &[]).await
+        self.post_json(&["iserver", "auth", "status"], &serde_json::json!({}))
+            .await
     }
 
     /// Calls the keepalive endpoint family.
     pub async fn tickle(&self) -> Result<CpapiTickleResponse, GatewayError> {
-        self.get_json(&["tickle"], &[]).await
+        let response: serde_json::Value =
+            self.post_json(&["tickle"], &serde_json::json!({})).await?;
+        let status: CpapiSessionResponse = serde_json::from_value(
+            response
+                .pointer("/iserver/authStatus")
+                .cloned()
+                .ok_or_else(invalid_broker_response)?,
+        )
+        .map_err(map_json_error)?;
+        Ok(CpapiTickleResponse {
+            ok: status.authenticated
+                && status.competing != Some(true)
+                && status.connected != Some(false),
+            message: None,
+        })
     }
 
     /// Calls the account discovery endpoint family.
     pub async fn accounts(&self) -> Result<CpapiAccountsResponse, GatewayError> {
-        self.get_json(&["portfolio", "accounts"], &[]).await
+        let accounts = self.get_json(&["portfolio", "accounts"], &[]).await?;
+        Ok(CpapiAccountsResponse { accounts })
     }
 
     /// Calls the account summary endpoint family.
@@ -86,14 +149,30 @@ impl ClientPortalClient {
         &self,
         account_id: &str,
     ) -> Result<CpapiJsonResponse, GatewayError> {
-        self.get_json(&["portfolio", account_id, "summary"], &[])
-            .await
+        let value = self
+            .get_json(&["portfolio", account_id, "summary"], &[])
+            .await?;
+        Ok(CpapiJsonResponse { value })
     }
 
     /// Calls the positions endpoint family.
     pub async fn positions(&self, account_id: &str) -> Result<CpapiJsonResponse, GatewayError> {
-        self.get_json(&["portfolio", account_id, "positions"], &[])
-            .await
+        let mut positions = Vec::new();
+        // Never silently return a truncated portfolio if the broker fails to terminate paging.
+        for page in 0..100 {
+            let page = page.to_string();
+            let batch: Vec<serde_json::Value> = self
+                .get_json(&["portfolio", account_id, "positions", &page], &[])
+                .await?;
+            let complete = batch.len() < 100;
+            positions.extend(batch);
+            if complete {
+                return Ok(CpapiJsonResponse {
+                    value: serde_json::Value::Array(positions),
+                });
+            }
+        }
+        Err(invalid_broker_response())
     }
 
     /// Calls the portfolio snapshot endpoint family.
@@ -101,8 +180,11 @@ impl ClientPortalClient {
         &self,
         account_id: &str,
     ) -> Result<CpapiJsonResponse, GatewayError> {
-        self.get_json(&["portfolio", account_id, "snapshot"], &[])
-            .await
+        let summary = self.account_summary(account_id).await?.value;
+        let positions = self.positions(account_id).await?.value;
+        Ok(CpapiJsonResponse {
+            value: serde_json::json!({ "account_id": account_id, "summary": summary, "positions": positions }),
+        })
     }
 
     /// Calls the contract search endpoint family.
@@ -110,90 +192,272 @@ impl ClientPortalClient {
         &self,
         query: &str,
     ) -> Result<CpapiContractsResponse, GatewayError> {
-        self.get_json(&["iserver", "secdef", "search"], &[("symbol", query)])
+        tokio::time::timeout(self.timeout, self.search_with_details(query))
             .await
+            .map_err(|_| {
+                GatewayError::new(
+                    ErrorCode::BrokerBackendUnavailable,
+                    "Contract search deadline expired",
+                    true,
+                    None,
+                )
+            })?
     }
 
-    /// Calls the market snapshot endpoint family.
+    async fn search_with_details(
+        &self,
+        query: &str,
+    ) -> Result<CpapiContractsResponse, GatewayError> {
+        use super::mapper::{invalid_wire_response, wire_id};
+        use futures_util::{StreamExt, TryStreamExt, stream};
+        let hits: Vec<serde_json::Value> = self
+            .get_json(&["iserver", "secdef", "search"], &[("symbol", query)])
+            .await?;
+        if hits.len() > 50 {
+            return Err(invalid_wire_response());
+        }
+        let mut stocks = Vec::new();
+        for hit in hits {
+            let stock = hit["secType"].as_str() == Some("STK")
+                || hit["sections"].as_array().is_some_and(|sections| {
+                    sections
+                        .iter()
+                        .any(|section| section["secType"].as_str() == Some("STK"))
+                });
+            if !stock {
+                continue;
+            }
+            let contract_id = wire_id(&hit["conid"]).ok_or_else(invalid_wire_response)?;
+            stocks.push((hit, contract_id));
+        }
+        // Pace detail calls, overlap slow responses, preserve search order.
+        let mut cadence = tokio::time::interval(StdDuration::from_millis(125));
+        cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut candidates: Vec<_> = stream::unfold(
+            (stocks.into_iter(), cadence),
+            |(mut stocks, mut cadence)| async move {
+                let item = stocks.next()?;
+                cadence.tick().await;
+                Some((item, (stocks, cadence)))
+            },
+        )
+        .map(|(hit, contract_id)| async move {
+            let details = self.contract_info(&contract_id).await?;
+            let currency = self.contract_currency_from(&details)?;
+            Ok::<_, GatewayError>(super::models::CpapiContractCandidate {
+                contract_id,
+                symbol: hit["symbol"]
+                    .as_str()
+                    .ok_or_else(invalid_wire_response)?
+                    .to_string(),
+                description: hit["companyName"].as_str().map(str::to_string),
+                // IBKR classifies both stocks and ETFs as STK here.
+                asset_class: "stock".to_string(),
+                exchange: details["exchange"].as_str().map(str::to_string),
+                currency: currency.as_str().to_string(),
+                is_unique_match: false,
+            })
+        })
+        .buffered(4)
+        .try_collect()
+        .await?;
+        if candidates.len() == 1 {
+            candidates[0].is_unique_match = true;
+        }
+        Ok(candidates)
+    }
+
+    async fn contract_info(&self, contract_id: &str) -> Result<serde_json::Value, GatewayError> {
+        let value: serde_json::Value = self
+            .get_json(&["iserver", "contract", contract_id, "info"], &[])
+            .await?;
+        let id = value
+            .get("con_id")
+            .or_else(|| value.get("conid"))
+            .and_then(super::mapper::wire_id);
+        if id.as_deref() != Some(contract_id) {
+            return Err(invalid_broker_response());
+        }
+        Ok(value)
+    }
+
+    fn contract_currency_from(
+        &self,
+        value: &serde_json::Value,
+    ) -> Result<crate::internal::domain::CurrencyCode, GatewayError> {
+        value["currency"]
+            .as_str()
+            .and_then(crate::internal::domain::CurrencyCode::new)
+            .ok_or_else(invalid_broker_response)
+    }
+
+    async fn initialize_trading(&self) -> Result<serde_json::Value, GatewayError> {
+        self.get_json(&["iserver", "accounts"], &[]).await
+    }
+
+    /// Requests explicit numbered quote fields and preserves broker source time.
     pub async fn market_snapshot(
         &self,
         contract_id: &str,
     ) -> Result<CpapiMarketSnapshotResponse, GatewayError> {
-        self.get_json(
-            &["iserver", "marketdata", "snapshot"],
-            &[("conids", contract_id)],
-        )
-        .await
+        self.initialize_trading().await?;
+        let details = self.contract_info(contract_id).await?;
+        let currency = self.contract_currency_from(&details)?;
+        let value: serde_json::Value = self
+            .get_json(
+                &["iserver", "marketdata", "snapshot"],
+                &[("conids", contract_id), ("fields", "31,84,86,6509")],
+            )
+            .await?;
+        let snapshot = super::mapper::map_market_snapshot(&value, contract_id, currency)?;
+        serde_json::to_value(snapshot).map_err(map_json_error)
     }
 
-    /// Calls the historical bars endpoint family.
+    /// Requests historical bars during regular trading hours.
     pub async fn historical_bars(
         &self,
         contract_id: &str,
         duration: &str,
         bar_size: &str,
     ) -> Result<CpapiHistoricalBarsResponse, GatewayError> {
-        self.get_json(
-            &["iserver", "marketdata", "history"],
-            &[
-                ("conid", contract_id),
-                ("period", duration),
-                ("bar", bar_size),
-            ],
-        )
-        .await
+        self.historical_bars_with_rth(contract_id, duration, bar_size, false)
+            .await
+    }
+
+    /// Requests historical bars while honoring the outside regular-hours option.
+    pub async fn historical_bars_with_rth(
+        &self,
+        contract_id: &str,
+        duration: &str,
+        bar_size: &str,
+        outside_rth: bool,
+    ) -> Result<CpapiHistoricalBarsResponse, GatewayError> {
+        self.initialize_trading().await?;
+        let details = self.contract_info(contract_id).await?;
+        let currency = self.contract_currency_from(&details)?;
+        let duration = normalize_history_size(duration)?;
+        let bar_size = normalize_history_size(bar_size)?;
+        let value: serde_json::Value = self
+            .get_json(
+                &["iserver", "marketdata", "history"],
+                &[
+                    ("conid", contract_id),
+                    ("period", &duration),
+                    ("bar", &bar_size),
+                    ("outsideRth", if outside_rth { "true" } else { "false" }),
+                ],
+            )
+            .await?;
+        let bars = super::mapper::map_historical_bars(&value, currency)?;
+        serde_json::to_value(bars).map_err(map_json_error)
     }
 
     /// Calls the orders endpoint family.
     pub async fn orders(&self, account_id: &str) -> Result<CpapiOrdersResponse, GatewayError> {
-        self.get_json(&["iserver", "account", account_id, "orders"], &[])
-            .await
+        self.require_selected_account(account_id).await?;
+        let value: serde_json::Value = self
+            .get_json(&["iserver", "account", "orders"], &[])
+            .await?;
+        if value["snapshot"] != true {
+            return Err(GatewayError::new(
+                ErrorCode::BrokerCapabilityUnavailable,
+                "Broker order snapshot is not ready",
+                true,
+                Some("Retry after the broker order pre-flight completes".to_string()),
+            ));
+        }
+        let rows = value["orders"]
+            .as_array()
+            .ok_or_else(invalid_broker_response)?;
+        if rows.len() >= 1000 {
+            return Err(invalid_broker_response());
+        }
+        let mut orders = Vec::new();
+        for row in rows {
+            let account = row["acct"].as_str().ok_or_else(invalid_broker_response)?;
+            if account == account_id {
+                orders.push(super::mapper::map_order(row, account_id)?);
+            }
+        }
+        serde_json::to_value(orders).map_err(map_json_error)
     }
 
-    /// Calls the executions endpoint family.
+    async fn require_selected_account(&self, account_id: &str) -> Result<(), GatewayError> {
+        let context = self.initialize_trading().await?;
+        if context["selectedAccount"].as_str() != Some(account_id) {
+            return Err(GatewayError::new(ErrorCode::BrokerCapabilityUnavailable,"Requested account is not the broker's selected account",false,Some("Select this account manually in the broker session before reading orders or executions".to_string())));
+        }
+        Ok(())
+    }
+
+    /// Reads recent trades for the broker's selected account (today and six previous days).
     pub async fn executions(
         &self,
         account_id: &str,
     ) -> Result<CpapiExecutionsResponse, GatewayError> {
-        self.get_json(&["iserver", "account", account_id, "executions"], &[])
-            .await
+        use super::mapper::{wire_decimal, wire_id, wire_timestamp};
+        self.require_selected_account(account_id).await?;
+        let rows: Vec<serde_json::Value> = self
+            .get_json(&["iserver", "account", "trades"], &[])
+            .await?;
+        let mut currencies: std::collections::HashMap<
+            String,
+            crate::internal::domain::CurrencyCode,
+        > = std::collections::HashMap::new();
+        let mut trades = Vec::new();
+        for row in rows {
+            let account = row["account"]
+                .as_str()
+                .ok_or_else(invalid_broker_response)?;
+            if account != account_id {
+                continue;
+            }
+            let conid = wire_id(&row["conid"]).ok_or_else(invalid_broker_response)?;
+            let currency = if let Some(currency) = currencies.get(&conid) {
+                currency.clone()
+            } else {
+                let currency = self.contract_currency_from(&self.contract_info(&conid).await?)?;
+                currencies.insert(conid.clone(), currency.clone());
+                currency
+            };
+            let timestamp = wire_timestamp(
+                row["trade_time_r"]
+                    .as_i64()
+                    .ok_or_else(invalid_broker_response)?,
+            )?;
+            trades.push(serde_json::json!({
+                "execution_id": row["execution_id"].as_str().ok_or_else(invalid_broker_response)?,
+                "account_id": account_id,
+                "contract_id": conid,
+                "client_order_id": row["order_ref"].as_str(),
+                "quantity": wire_decimal(&row["size"] )?.to_string(),
+                "price": wire_decimal(&row["price"] )?.to_string(),
+                "currency": currency.as_str(),
+                "executed_at": timestamp.format(&time::format_description::well_known::Rfc3339).map_err(|_| invalid_broker_response())?,
+            }));
+        }
+        Ok(serde_json::Value::Array(trades))
     }
 
-    /// Calls the daily PnL endpoint family.
-    pub async fn pnl_daily(&self, account_id: &str) -> Result<CpapiPnlResponse, GatewayError> {
-        self.get_json(&["iserver", "account", account_id, "pnl", "daily"], &[])
-            .await
+    /// Refuses: partitioned PnL does not provide the daily realized/period contract required here.
+    pub async fn pnl_daily(&self, _account_id: &str) -> Result<CpapiPnlResponse, GatewayError> {
+        Err(unsupported_capability("pnl_daily"))
     }
 
-    /// Calls the realtime PnL endpoint family.
-    pub async fn pnl_realtime(&self, account_id: &str) -> Result<CpapiPnlResponse, GatewayError> {
-        self.get_json(&["iserver", "account", account_id, "pnl", "realtime"], &[])
-            .await
+    /// Refuses until the partitioned PnL response is explicitly mapped to the domain contract.
+    pub async fn pnl_realtime(&self, _account_id: &str) -> Result<CpapiPnlResponse, GatewayError> {
+        Err(unsupported_capability("pnl_realtime"))
     }
 
-    /// Calls the bounded order history endpoint family.
+    /// Refuses: today's live-order snapshot is not arbitrary bounded order history.
     pub async fn orders_history(
         &self,
-        account_id: &str,
-        limit: u32,
-        from_unix: Option<i64>,
-        to_unix: Option<i64>,
+        _account_id: &str,
+        _limit: u32,
+        _from_unix: Option<i64>,
+        _to_unix: Option<i64>,
     ) -> Result<CpapiOrdersHistoryResponse, GatewayError> {
-        let limit = limit.to_string();
-        let from = from_unix.map(|value| value.to_string());
-        let to = to_unix.map(|value| value.to_string());
-        let mut pairs = vec![("limit", limit.as_str())];
-        if let Some(from) = from.as_deref() {
-            pairs.push(("from", from));
-        }
-        if let Some(to) = to.as_deref() {
-            pairs.push(("to", to));
-        }
-        self.get_json(
-            &["iserver", "account", account_id, "orders", "history"],
-            &pairs,
-        )
-        .await
+        Err(unsupported_capability("orders_history"))
     }
 
     /// Calls the safe account metadata endpoint family.
@@ -201,14 +465,54 @@ impl ClientPortalClient {
         &self,
         account_id: &str,
     ) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(&["portfolio", account_id, "metadata"], &[])
-            .await
+        use crate::internal::domain::{
+            AccountCapabilityProfile, AccountId, AccountMarginProfile, AccountMode,
+        };
+        let accounts = self.accounts().await?;
+        if !accounts
+            .accounts
+            .iter()
+            .any(|account| account.account_id == account_id)
+        {
+            return Err(invalid_broker_response());
+        }
+        let value: serde_json::Value = self
+            .get_json(&["portfolio", account_id, "meta"], &[])
+            .await?;
+        if value["accountId"].as_str() != Some(account_id) {
+            return Err(invalid_broker_response());
+        }
+        let margin_profile = match value["tradingType"].as_str() {
+            Some("CASH") => AccountMarginProfile::Cash,
+            Some("MARGIN" | "MARGN" | "PMRGN") => AccountMarginProfile::Margin,
+            _ => AccountMarginProfile::Unknown,
+        };
+        let profile = AccountCapabilityProfile {
+            account_id: AccountId::new(account_id).ok_or_else(invalid_broker_response)?,
+            // No paper/live attestation or product/shorting permissions are provided here.
+            account_mode: AccountMode::Unknown,
+            base_currency: value["currency"]
+                .as_str()
+                .and_then(crate::internal::domain::CurrencyCode::new),
+            margin_profile,
+            product_permissions: Vec::new(),
+            option_level: None,
+            shorting_allowed: None,
+            pdt_status: None,
+            gfv_status: None,
+            restrictions: if value["noClientTrading"] == true {
+                vec!["client_trading_disabled".to_string()]
+            } else {
+                Vec::new()
+            },
+            metadata_redacted: true,
+        };
+        serde_json::to_value(profile).map_err(map_json_error)
     }
 
-    /// Calls a bounded options-chain endpoint family.
-    pub async fn options_chain(&self, symbol: &str) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(&["iserver", "secdef", "options"], &[("symbol", symbol)])
-            .await
+    /// Refuses until the search/strikes/secdef-info option discovery workflow is implemented.
+    pub async fn options_chain(&self, _symbol: &str) -> Result<serde_json::Value, GatewayError> {
+        Err(unsupported_capability("options_chain"))
     }
 
     /// Calls an option greek snapshot endpoint family.
@@ -216,68 +520,62 @@ impl ClientPortalClient {
         &self,
         contract_id: &str,
     ) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(
-            &["iserver", "marketdata", "snapshot"],
-            &[
-                ("conids", contract_id),
-                ("fields", "delta,gamma,theta,vega,iv"),
-            ],
-        )
-        .await
+        self.initialize_trading().await?;
+        let value: serde_json::Value = self
+            .get_json(
+                &["iserver", "marketdata", "snapshot"],
+                &[
+                    ("conids", contract_id),
+                    ("fields", "7308,7309,7310,7311,7633,6509"),
+                ],
+            )
+            .await?;
+        serde_json::to_value(super::mapper::map_option_greeks(&value, contract_id)?)
+            .map_err(map_json_error)
     }
 
-    /// Calls a bounded market-depth endpoint family.
-    pub async fn market_depth(&self, contract_id: &str) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(
-            &["iserver", "marketdata", "depth"],
-            &[("conid", contract_id)],
-        )
-        .await
+    /// Refuses: no documented HTTP market-depth adapter is implemented.
+    pub async fn market_depth(
+        &self,
+        _contract_id: &str,
+    ) -> Result<serde_json::Value, GatewayError> {
+        Err(unsupported_capability("market_depth"))
     }
 
-    /// Calls a broker scanner endpoint family.
-    pub async fn scanner_run(&self, scanner_code: &str) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(&["iserver", "scanner", "run"], &[("scanner", scanner_code)])
-            .await
+    /// Refuses: scanner POST needs instrument/location parameters absent from this interface.
+    pub async fn scanner_run(
+        &self,
+        _scanner_code: &str,
+    ) -> Result<serde_json::Value, GatewayError> {
+        Err(unsupported_capability("scanner_run"))
     }
 
-    /// Calls a broker news metadata endpoint family.
-    pub async fn news_list(&self, symbol: &str) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(&["iserver", "news", "list"], &[("symbol", symbol)])
-            .await
+    /// Refuses: no documented news-list adapter is implemented.
+    pub async fn news_list(&self, _symbol: &str) -> Result<serde_json::Value, GatewayError> {
+        Err(unsupported_capability("news_list"))
     }
 
-    /// Calls a broker news article endpoint family.
-    pub async fn news_article(&self, article_id: &str) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(
-            &["iserver", "news", "article"],
-            &[("article_id", article_id)],
-        )
-        .await
+    /// Refuses: no documented article adapter is implemented.
+    pub async fn news_article(&self, _article_id: &str) -> Result<serde_json::Value, GatewayError> {
+        Err(unsupported_capability("news_article"))
     }
 
-    /// Calls a fundamentals endpoint family.
-    pub async fn fundamentals_get(&self, symbol: &str) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(&["iserver", "fundamentals"], &[("symbol", symbol)])
-            .await
+    /// Refuses: no documented fundamental-report adapter is implemented.
+    pub async fn fundamentals_get(&self, _symbol: &str) -> Result<serde_json::Value, GatewayError> {
+        Err(unsupported_capability("fundamentals_get"))
     }
 
-    /// Calls a market session endpoint family.
-    pub async fn market_session(&self, exchange: &str) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(
-            &["iserver", "marketdata", "session"],
-            &[("exchange", exchange)],
-        )
-        .await
+    /// Refuses: the broker contract schedule cannot be resolved from an exchange alone.
+    pub async fn market_session(&self, _exchange: &str) -> Result<serde_json::Value, GatewayError> {
+        Err(unsupported_capability("market_session"))
     }
 
-    /// Calls a market holidays endpoint family.
-    pub async fn market_holidays(&self, exchange: &str) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(
-            &["iserver", "marketdata", "holidays"],
-            &[("exchange", exchange)],
-        )
-        .await
+    /// Refuses: no documented exchange-holiday adapter is implemented.
+    pub async fn market_holidays(
+        &self,
+        _exchange: &str,
+    ) -> Result<serde_json::Value, GatewayError> {
+        Err(unsupported_capability("market_holidays"))
     }
 
     /// Calls a currency-rate endpoint family.
@@ -286,20 +584,28 @@ impl ClientPortalClient {
         base: &str,
         quote: &str,
     ) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(
-            &["iserver", "currency", "rate"],
-            &[("base", base), ("quote", quote)],
-        )
-        .await
+        use crate::internal::domain::{CurrencyCode, CurrencyRate};
+        let base = CurrencyCode::new(base).ok_or_else(invalid_endpoint)?;
+        let quote = CurrencyCode::new(quote).ok_or_else(invalid_endpoint)?;
+        let value: serde_json::Value = self
+            .get_json(
+                &["iserver", "exchangerate"],
+                &[("source", base.as_str()), ("target", quote.as_str())],
+            )
+            .await?;
+        let rate = super::mapper::wire_decimal(&value["rate"])?;
+        if rate <= rust_decimal::Decimal::ZERO {
+            return Err(invalid_broker_response());
+        }
+        serde_json::to_value(CurrencyRate { base, quote, rate }).map_err(map_json_error)
     }
 
-    /// Calls a transfer-history endpoint family.
+    /// Refuses: no documented transfer-history adapter is implemented.
     pub async fn transfer_history(
         &self,
-        account_id: &str,
+        _account_id: &str,
     ) -> Result<serde_json::Value, GatewayError> {
-        self.get_json(&["portfolio", account_id, "transfers"], &[])
-            .await
+        Err(unsupported_capability("transfer_history"))
     }
 
     /// Posts a JSON body to a path and decodes the JSON response.
@@ -353,12 +659,10 @@ impl ClientPortalClient {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<T, GatewayError> {
-        let mut response = request
-            .send()
-            .await
-            .map_err(map_transport_error)?
-            .error_for_status()
-            .map_err(map_status_error)?;
+        let mut response = request.send().await.map_err(map_transport_error)?;
+        if !response.status().is_success() {
+            return Err(map_status_error(response.status()));
+        }
 
         if response
             .content_length()
@@ -401,6 +705,34 @@ impl ClientPortalClient {
         }
         Ok(url)
     }
+}
+
+fn unsupported_capability(capability: &str) -> GatewayError {
+    GatewayError::new(
+        ErrorCode::BrokerCapabilityUnavailable,
+        format!("{capability} has no implemented Client Portal broker contract"),
+        false,
+        Some(
+            "Use a supported broker capability; fake fixtures do not establish live support"
+                .to_string(),
+        ),
+    )
+}
+
+fn normalize_history_size(value: &str) -> Result<String, GatewayError> {
+    let compact: String = value
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let compact = compact.replace("mins", "min");
+    if compact.is_empty()
+        || !compact.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        || !compact.chars().all(|ch| ch.is_ascii_alphanumeric())
+    {
+        return Err(invalid_endpoint());
+    }
+    Ok(compact)
 }
 
 fn validate_path_segment(value: &str) -> Result<&str, GatewayError> {
@@ -451,8 +783,8 @@ fn map_transport_error(_error: reqwest::Error) -> GatewayError {
     )
 }
 
-fn map_status_error(error: reqwest::Error) -> GatewayError {
-    if error.status().is_some_and(|status| status.as_u16() == 401) {
+fn map_status_error(status: reqwest::StatusCode) -> GatewayError {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
         GatewayError::new(
             ErrorCode::BrokerSessionRequired,
             "Broker session requires manual authentication",
@@ -478,6 +810,15 @@ fn map_json_error(_error: serde_json::Error) -> GatewayError {
     )
 }
 
+fn invalid_broker_response() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::BrokerResponseInvalid,
+        "Client Portal Gateway response is incomplete or invalid",
+        true,
+        Some("Retry or inspect broker response safely".to_string()),
+    )
+}
+
 fn map_body_too_large() -> GatewayError {
     GatewayError::new(
         ErrorCode::BrokerResponseInvalid,
@@ -497,6 +838,23 @@ mod tests {
             Url::parse("https://localhost:5000/v1/api/")?,
             true,
         )?)
+    }
+
+    #[test]
+    fn loopback_ca_requires_a_readable_bounded_certificate_bundle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!("ibkr-ca-{}.pem", uuid::Uuid::new_v4()));
+        let builder = || super::with_local_ca(reqwest::Client::builder(), &path);
+        assert!(builder().is_err());
+        std::fs::write(&path, "no certificates")?;
+        assert!(builder().is_err());
+        let pem = include_bytes!("../../../tests/fixtures/loopback-ca.pem");
+        std::fs::write(&path, pem.repeat(1 + 65536 / pem.len()))?;
+        assert!(builder().is_err());
+        std::fs::write(&path, pem)?;
+        builder()?.build()?;
+        std::fs::remove_file(path)?;
+        Ok(())
     }
 
     #[test]
@@ -541,6 +899,573 @@ mod tests {
         };
 
         assert_eq!(empty.code, control.code);
+        Ok(())
+    }
+    // Broker fixtures follow the official Web API v1 endpoint reference,
+    // not the normalized payloads used by FakeBackend.
+    async fn mock_client()
+    -> Result<(wiremock::MockServer, ClientPortalClient), Box<dyn std::error::Error>> {
+        let server = wiremock::MockServer::start().await;
+        let client =
+            ClientPortalClient::new(Url::parse(&format!("{}/v1/api/", server.uri()))?, false)?;
+        Ok((server, client))
+    }
+
+    #[tokio::test]
+    async fn official_session_accounts_and_portfolio_contracts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, cpapi) = mock_client().await?;
+        Mock::given(method("POST"))
+            .and(path("/v1/api/iserver/auth/status"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"authenticated":true,"competing":false,"connected":true}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path("/v1/api/tickle"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"session":"secret-never-exposed","iserver":{"authStatus":{"authenticated":true,"competing":false,"connected":true}}})))
+            .expect(1).mount(&server).await;
+        Mock::given(method("GET")).and(path("/v1/api/portfolio/accounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"accountId":"DU123","accountAlias":"Paper","currency":"EUR","type":"DEMO"}])))
+            .expect(1).mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/api/portfolio/DU123/summary"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"netliquidation":{"amount":123,"currency":"EUR"}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(cpapi.session_status().await?.authenticated);
+        let tickle = cpapi.tickle().await?;
+        assert!(tickle.ok);
+        assert!(!serde_json::to_string(&tickle)?.contains("secret-never-exposed"));
+        let accounts = cpapi.accounts().await?;
+        assert_eq!(accounts.accounts[0].account_id, "DU123");
+        assert_eq!(accounts.accounts[0].base_currency.as_deref(), Some("EUR"));
+        assert_eq!(
+            cpapi.account_summary("DU123").await?.value["netliquidation"]["amount"],
+            123
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn positions_collect_all_pages_and_snapshot_composes_documented_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, cpapi) = mock_client().await?;
+        Mock::given(method("GET"))
+            .and(path("/v1/api/portfolio/DU123/positions/0"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(vec![json!({"conid":265598,"position":1}); 100]),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/api/portfolio/DU123/positions/1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!([{"conid":8314,"position":2}])),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/api/portfolio/DU123/summary"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"netliquidation":{"amount":123}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            cpapi
+                .positions("DU123")
+                .await?
+                .value
+                .as_array()
+                .ok_or("expected positions")?
+                .len(),
+            101
+        );
+        let portfolio = cpapi.portfolio_snapshot("DU123").await?.value;
+        assert_eq!(
+            portfolio["positions"]
+                .as_array()
+                .ok_or("expected positions")?
+                .len(),
+            101
+        );
+        assert_eq!(portfolio["summary"]["netliquidation"]["amount"], 123);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn official_contract_snapshot_and_history_are_normalized()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, cpapi) = mock_client().await?;
+        Mock::given(method("GET"))
+            .and(path("/v1/api/iserver/accounts"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"accounts":["DU123"],"selectedAccount":"DU123"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET")).and(path("/v1/api/iserver/secdef/search")).and(query_param("symbol","AAPL"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"conid":"265598","symbol":"AAPL","companyName":"APPLE INC","sections":[{"secType":"STK","exchange":"NASDAQ"},{"secType":"OPT"}]}])))
+            .expect(1).mount(&server).await;
+        Mock::given(method("GET")).and(path("/v1/api/iserver/contract/265598/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"con_id":265598,"symbol":"AAPL","instrument_type":"STK","currency":"USD","exchange":"SMART"})))
+            .mount(&server).await;
+        Mock::given(method("GET")).and(path("/v1/api/iserver/marketdata/snapshot"))
+            .and(query_param("conids","265598")).and(query_param("fields","31,84,86,6509"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"conid":265598,"84":"168.41","86":"168.42","31":"168.42","6509":"RpB","_updated":1712596911593i64}])))
+            .expect(1).mount(&server).await;
+        Mock::given(method("GET")).and(path("/v1/api/iserver/marketdata/history"))
+            .and(query_param("period","1d")).and(query_param("bar","5min")).and(query_param("outsideRth","true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"volumeFactor":100,"data":[{"t":1712596800000i64,"o":168.4,"h":169,"l":168,"c":168.42,"v":12.5}]})))
+            .expect(1).mount(&server).await;
+        let contracts = cpapi.contracts_search("AAPL").await?;
+        assert_eq!(contracts[0].currency, "USD");
+        assert_eq!(contracts[0].asset_class, "stock");
+        assert!(contracts[0].is_unique_match);
+        let snapshot: crate::internal::domain::MarketSnapshot =
+            serde_json::from_value(cpapi.market_snapshot("265598").await?)?;
+        assert_eq!(
+            snapshot.source_timestamp.unix_timestamp_nanos() / 1_000_000,
+            1712596911593
+        );
+        assert_eq!(snapshot.last.ok_or("last")?.amount.to_string(), "168.42");
+        assert_eq!(
+            snapshot.data_status,
+            crate::internal::domain::MarketDataStatus::Live
+        );
+        let bars: Vec<crate::internal::domain::HistoricalBar> = serde_json::from_value(
+            cpapi
+                .historical_bars_with_rth("265598", "1 D", "5 mins", true)
+                .await?,
+        )?;
+        assert_eq!(bars[0].volume.value.to_string(), "1250.0");
+        assert_eq!(bars[0].timestamp.unix_timestamp(), 1712596800);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn official_orders_and_trades_are_scoped_and_normalized()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, cpapi) = mock_client().await?;
+        Mock::given(method("GET"))
+            .and(path("/v1/api/iserver/accounts"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"accounts":["DU123","DU456"],"selectedAccount":"DU123"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET")).and(path("/v1/api/iserver/account/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"snapshot":true,"orders":[{"acct":"DU123","orderId":123,"conid":265598,"cashCcy":"USD","status":"Submitted","side":"BUY","totalSize":5,"filledQuantity":2,"order_ref":"correlation","lastExecutionTime_r":1702317649000i64},{"acct":"DU456","orderId":456,"status":"Filled"}]})))
+            .expect(1).mount(&server).await;
+        Mock::given(method("GET")).and(path("/v1/api/iserver/account/trades"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"account":"DU123","execution_id":"exec1","conid":265598,"size":2,"price":"192.26","trade_time_r":1702317649000i64,"submitter":"private-username"},{"account":"DU456","execution_id":"other"}])))
+            .expect(1).mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/api/iserver/contract/265598/info"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"con_id":265598,"currency":"USD"})),
+            )
+            .mount(&server)
+            .await;
+        let orders: Vec<crate::internal::domain::ReadOnlyOrderRecord> =
+            serde_json::from_value(cpapi.orders("DU123").await?)?;
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].broker_order_id.as_str(), "123");
+        assert_eq!(orders[0].client_order_id.as_deref(), Some("correlation"));
+        assert_eq!(
+            orders[0].status,
+            crate::internal::domain::ReadOnlyOrderStatus::Open
+        );
+        assert_eq!(
+            orders[0].updated_at.ok_or("updated")?.unix_timestamp(),
+            1702317649
+        );
+        let trades = cpapi.executions("DU123").await?;
+        assert_eq!(trades.as_array().ok_or("trades")?.len(), 1);
+        assert_eq!(trades[0]["execution_id"], "exec1");
+        assert!(!serde_json::to_string(&trades)?.contains("private-username"));
+        // No orders/trades call is allowed for a different currently selected account.
+        assert_eq!(
+            cpapi
+                .orders("DU456")
+                .await
+                .err()
+                .ok_or("wrong selected account accepted")?
+                .code,
+            crate::internal::domain::ErrorCode::BrokerCapabilityUnavailable
+        );
+        assert_eq!(
+            cpapi
+                .executions("DU456")
+                .await
+                .err()
+                .ok_or("wrong selected account accepted")?
+                .code,
+            crate::internal::domain::ErrorCode::BrokerCapabilityUnavailable
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod read_failure_boundaries {
+    use super::*;
+    use serde_json::{Value, json};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    async fn setup() -> Result<(MockServer, ClientPortalClient), Box<dyn std::error::Error>> {
+        let server = MockServer::start().await;
+        let client = ClientPortalClient::new(Url::parse(&format!("{}/", server.uri()))?, false)?;
+        Ok((server, client))
+    }
+    async fn body(server: &MockServer, endpoint: &str, value: Value) {
+        Mock::given(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_json(value))
+            .mount(server)
+            .await;
+    }
+    fn invalid<T>(result: Result<T, GatewayError>) {
+        assert_eq!(
+            result.err().map(|e| e.code),
+            Some(ErrorCode::BrokerResponseInvalid)
+        );
+    }
+
+    #[test]
+    fn endpoint_rejects_malformed_components_and_nonhierarchical_urls() -> TestResult {
+        let client = ClientPortalClient::new(Url::parse("https://localhost/v1/")?, true)?;
+        for segment in [
+            "",
+            " account",
+            "account ",
+            "bad?query",
+            "bad#fragment",
+            "bad\n",
+        ] {
+            assert!(client.endpoint(&[segment], &[]).is_err());
+        }
+        for key in ["", "bad&key", "bad=key", "bad?key", "bad#key", "bad\n"] {
+            assert!(client.endpoint(&["accounts"], &[(key, "valid")]).is_err());
+        }
+        assert_eq!(
+            client.endpoint(&["accounts"], &[])?.as_str(),
+            "https://localhost/v1/accounts"
+        );
+        for unsafe_base in [
+            "mailto:broker@example.com",
+            "https://localhost/v1/?old=1",
+            "https://localhost/#fragment",
+            "http://broker.example/",
+            "https://user:pass@broker.example/",
+            "ftp://localhost",
+        ] {
+            assert!(ClientPortalClient::new(Url::parse(unsafe_base)?, true).is_err());
+        }
+        ClientPortalClient::new(Url::parse("http://[::1]:5000/")?, false)?;
+
+        for size in ["", "days", "1/day", "2;drop"] {
+            assert!(normalize_history_size(size).is_err());
+        }
+        assert_eq!(normalize_history_size(" 5 MINS ")?, "5min");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn contract_details_share_the_search_deadline() -> TestResult {
+        let server = MockServer::start().await;
+        let client = ClientPortalClient::with_timeout(
+            Url::parse(&server.uri())?,
+            true,
+            StdDuration::from_millis(200),
+        )?;
+        body(&server,"/iserver/secdef/search",json!([{"conid":1,"symbol":"A","secType":"STK"},{"conid":2,"symbol":"B","secType":"STK"},{"conid":3,"symbol":"C","secType":"STK"}])).await;
+        for id in 1..=3 {
+            body(
+                &server,
+                &format!("/iserver/contract/{id}/info"),
+                json!({"conid":id,"currency":"USD"}),
+            )
+            .await;
+        }
+        assert_eq!(
+            client.contracts_search("A").await.err().map(|e| e.code),
+            Some(ErrorCode::BrokerBackendUnavailable)
+        );
+        assert!(server.received_requests().await.ok_or("requests")?.len() < 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn distributed_gateway_bases_preserve_the_standard_api_prefix() -> TestResult {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/api/iserver/auth/status"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"authenticated":true,"connected":true,"competing":false}),
+                ),
+            )
+            .expect(3)
+            .mount(&server)
+            .await;
+        for example in [
+            include_str!("../../../config/local.example.yaml"),
+            include_str!("../../../config/remote.example.yaml"),
+            include_str!("../../../config/sidecar-daemon.example.yaml"),
+        ] {
+            let base = example
+                .lines()
+                .find(|line| {
+                    line.trim_start().starts_with("base_url:")
+                        || line.starts_with("local_client_portal_base_url:")
+                })
+                .ok_or("gateway base")?
+                .split_once(": ")
+                .ok_or("url")?
+                .1;
+            let mock = base.replace("https://localhost:5000", &server.uri());
+            ClientPortalClient::new(Url::parse(&mock)?, true)?
+                .session_status()
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn malformed_tickle_and_http_failures_preserve_safe_error_codes() -> TestResult {
+        let (server, client) = setup().await?;
+        for value in [
+            json!({}),
+            json!({"iserver":{"authStatus":{"authenticated":"yes"}}}),
+        ] {
+            body(&server, "/tickle", value).await;
+            invalid(client.tickle().await);
+            server.reset().await;
+        }
+        Mock::given(path("/iserver/auth/status"))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", "/unexpected"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client.session_status().await.err().map(|e| e.code),
+            Some(ErrorCode::BrokerBackendUnavailable)
+        );
+        assert_eq!(server.received_requests().await.ok_or("requests")?.len(), 1);
+        server.reset().await;
+        for status in [302, 304, 403, 500, 503] {
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            assert_eq!(
+                client.session_status().await.err().map(|e| e.code),
+                Some(ErrorCode::BrokerBackendUnavailable)
+            );
+            server.reset().await;
+        }
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not JSON"))
+            .mount(&server)
+            .await;
+        invalid(client.session_status().await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn positions_never_return_a_silently_truncated_hundred_page_portfolio() -> TestResult {
+        let (server, client) = setup().await?;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![json!({"conid":1}); 100]))
+            .expect(100)
+            .mount(&server)
+            .await;
+        invalid(client.positions("DU123").await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_rejects_unbounded_incomplete_and_mismatched_contracts() -> TestResult {
+        let (server, client) = setup().await?;
+        body(
+            &server,
+            "/iserver/secdef/search",
+            json!(vec![json!({}); 51]),
+        )
+        .await;
+        invalid(client.contracts_search("AAPL").await);
+        server.reset().await;
+        body(
+            &server,
+            "/iserver/secdef/search",
+            json!([{"secType":"OPT"}]),
+        )
+        .await;
+        assert!(client.contracts_search("OPTION").await?.is_empty());
+        server.reset().await;
+        body(
+            &server,
+            "/iserver/secdef/search",
+            json!([{"secType":"STK"}]),
+        )
+        .await;
+        invalid(client.contracts_search("AAPL").await);
+        for detail in [
+            json!({"conid":2,"currency":"USD"}),
+            json!({"conid":1,"currency":"INVALID"}),
+            json!({"conid":1,"currency":"USD"}),
+        ] {
+            server.reset().await;
+            body(
+                &server,
+                "/iserver/secdef/search",
+                json!([{"secType":"STK","conid":1}]),
+            )
+            .await;
+            body(&server, "/iserver/contract/1/info", detail).await;
+            invalid(client.contracts_search("AAPL").await);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn order_snapshots_require_readiness_bounded_rows_and_explicit_accounts() -> TestResult {
+        let (server, client) = setup().await?;
+        for snapshot in [
+            json!({"snapshot":false}),
+            json!({"snapshot":true,"orders":{}}),
+            json!({"snapshot":true,"orders":vec![json!({});1000]}),
+            json!({"snapshot":true,"orders":[{}]}),
+        ] {
+            body(
+                &server,
+                "/iserver/accounts",
+                json!({"selectedAccount":"DU123"}),
+            )
+            .await;
+            let not_ready = snapshot["snapshot"] == false;
+            body(&server, "/iserver/account/orders", snapshot).await;
+            let error = client
+                .orders("DU123")
+                .await
+                .err()
+                .ok_or("invalid order snapshot accepted")?;
+            assert_eq!(
+                error.code,
+                if not_ready {
+                    ErrorCode::BrokerCapabilityUnavailable
+                } else {
+                    ErrorCode::BrokerResponseInvalid
+                }
+            );
+            server.reset().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metadata_does_not_attest_permissions_and_checks_discovery_and_identity() -> TestResult
+    {
+        let (server, client) = setup().await?;
+        body(&server, "/portfolio/accounts", json!([])).await;
+        invalid(client.account_metadata("DU123").await);
+        for (mode, expected) in [
+            ("MARGIN", "margin"),
+            ("PMRGN", "margin"),
+            ("unknown", "unknown"),
+        ] {
+            server.reset().await;
+            body(
+                &server,
+                "/portfolio/accounts",
+                json!([{"accountId":"DU123"}]),
+            )
+            .await;
+            body(
+                &server,
+                "/portfolio/DU123/meta",
+                json!({"accountId":"DU123","tradingType":mode,"noClientTrading":true}),
+            )
+            .await;
+            let metadata = client.account_metadata("DU123").await?;
+            assert_eq!(metadata["margin_profile"], expected);
+            assert_eq!(metadata["account_mode"], "unknown");
+            assert_eq!(metadata["restrictions"], json!(["client_trading_disabled"]));
+            assert!(metadata["shorting_allowed"].is_null());
+        }
+        server.reset().await;
+        body(
+            &server,
+            "/portfolio/accounts",
+            json!([{"accountId":"DU123"}]),
+        )
+        .await;
+        body(
+            &server,
+            "/portfolio/DU123/meta",
+            json!({"accountId":"DU456"}),
+        )
+        .await;
+        invalid(client.account_metadata("DU123").await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_default_honors_regular_hours_and_fx_rejects_nonpositive_rates() -> TestResult {
+        let (server, client) = setup().await?;
+        body(&server, "/iserver/accounts", json!({})).await;
+        body(
+            &server,
+            "/iserver/contract/1/info",
+            json!({"conid":1,"currency":"USD"}),
+        )
+        .await;
+        Mock::given(path("/iserver/marketdata/history"))
+            .and(wiremock::matchers::query_param("outsideRth", "false"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"volumeFactor":1,"data":[]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client.historical_bars("1", "1 D", "5 mins").await?,
+            json!([])
+        );
+        assert!(client.historical_bars("1", "bad", "5 mins").await.is_err());
+        assert!(client.currency_rate("invalid", "USD").await.is_err());
+        assert!(client.currency_rate("USD", "invalid").await.is_err());
+        for rate in [0, -1] {
+            body(&server, "/iserver/exchangerate", json!({"rate":rate})).await;
+            invalid(client.currency_rate("USD", "EUR").await);
+            server.reset().await;
+        }
         Ok(())
     }
 }

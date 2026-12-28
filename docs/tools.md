@@ -118,32 +118,33 @@ inputs is refused.
 
 MCP also exposes `ibkr_approvals_create` under
 `ibkr:approvals:create`. It creates a gateway approval record only for an
-existing, unexpired order preview stored by the server and does not represent a
-broker-side write.
+existing, unexpired order preview stored by the server. Its scope is paper only.
 
 ## Live-Gated Candidates
 
+Use an [operation-specific decision](live-runbook.md#approval-scope) from
+`approvals create --live-submit` on the same account and preview. The following
+examples select the offline candidate writer.
+
 ```bash
-ibkr-agent orders live-submit \
+ibkr-agent --config <live-config.yaml> orders live-submit \
   --account DU1234567 \
   --approval-id <approval_id> \
   --idempotency-key live-submit-001 \
   --enable-live \
   --live-scope \
-  --open-kill-switch \
   --acknowledge-paper-to-live \
   --live-broker local-candidate \
   --json
 ```
 
 ```bash
-ibkr-agent orders live-cancel \
+ibkr-agent --config <live-config.yaml> orders live-cancel \
   --account DU1234567 \
   --broker-order-id local-candidate-live-submit-001 \
   --idempotency-key live-cancel-001 \
   --enable-live \
   --live-scope \
-  --open-kill-switch \
   --acknowledge-paper-to-live \
   --live-broker local-candidate \
   --json
@@ -156,9 +157,10 @@ Live submit, cancel, and modify run the full gate stack and then call a
 `broker.backend: client_portal_gateway`.
 
 When `--config` is supplied, live commands use the validated
-`live_trading.allowed_accounts` and `live_trading.risk_policy_id` from that
-runtime config. The CLI invocation flags (`--enable-live`, `--live-scope`,
-`--open-kill-switch`, and `--acknowledge-paper-to-live`) do not add the target
+`live_trading.allowed_accounts` and the full `live_trading.limit_policy` from
+that runtime config; its `policy_id` must match `risk_policy_id`. No live policy
+is synthesized when config is absent. The CLI invocation flags (`--enable-live`,
+`--live-scope`, and `--acknowledge-paper-to-live`) do not add the target
 account to the allowlist and cannot replace the configured live policy.
 
 Live submit rate counters and session notional are derived from durable audit
@@ -177,7 +179,9 @@ MCP exposes explicit bracket tools for grouped entry, take-profit, and stop-loss
 workflows: `ibkr_bracket_order_preview`,
 `ibkr_paper_bracket_order_submit`, and `ibkr_live_bracket_order_submit`. See
 [bracket-orders.md](bracket-orders.md). OCA is not exposed as an MCP tool in
-this release.
+this release. The bundled Client Portal writer refuses grouped submission
+until broker-native linkage is implemented; local-candidate simulation remains
+available.
 
 ## Audit and MCP
 
@@ -210,12 +214,21 @@ and [sidecar-relay.md](sidecar-relay.md).
 ## Sidecar Relay
 
 ```bash
-ibkr-agent sidecar identity create --public-key <public-key> --display-name laptop --json
-ibkr-agent sidecar pairing create --remote-instance-id remote-1 --sidecar-id sidecar-example --user-id local-user --ttl-seconds 300 --json
-ibkr-agent sidecar session create --remote-instance-id remote-1 --sidecar-id sidecar-example --ttl-seconds 300 --json
-ibkr-agent sidecar relay accept --remote-instance-id remote-1 --sidecar-id sidecar-example --tool-name ibkr_accounts_list --scope ibkr:accounts:read --payload-json '{}' --json
+ibkr-agent sidecar serve --settings /private/relay-server.yaml
+ibkr-agent sidecar run --settings /private/sidecar-daemon.yaml
+ibkr-agent sidecar revoke --settings /private/relay-server.yaml
 ```
 
-The sidecar commands expose the relay primitives: identity, pairing, session
-creation, and sensitive-payload rejection for forwarded requests. They are not a
-long-running daemon and do not automate Client Portal Gateway login.
+`serve` runs the private loopback relay behind HTTPS termination; `run` keeps an
+outbound authenticated daemon connected to it. Both require explicit enabled
+standalone settings and separate environment role credentials. The gateway
+selects `broker.backend: sidecar_relay` and supplies
+`IBKR_RELAY_GATEWAY_TOKEN`. The protocol carries typed reads only; broker login
+stays manual and local. MCP OAuth remains an independent client boundary.
+
+`revoke --settings` durably revokes the configured binding in the relay's shared
+SQLite database, including for running sessions and after restart. The older
+identity/pairing/session/relay-accept commands remain state/protocol primitives;
+the legacy `pairing revoke` output does not revoke a running network binding.
+See [sidecar-relay.md](sidecar-relay.md) for settings examples, bounds and the
+local-network evidence versus target-host qualification.

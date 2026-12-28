@@ -3,24 +3,46 @@
 use crate::internal::domain::{ErrorCode, GatewayError};
 use url::Url;
 
-/// Validates that TLS bypass is only accepted for localhost CP Gateway URLs.
-pub fn validate_tls_bypass_localhost_only(
-    base_url: &Url,
-    verify_tls: bool,
-) -> Result<(), GatewayError> {
-    if verify_tls {
-        return Ok(());
+pub(crate) fn is_loopback(base_url: &Url) -> bool {
+    match base_url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain("localhost")) => true,
+        _ => false,
     }
+}
 
-    let host = base_url.host_str().unwrap_or_default();
-    if matches!(host, "localhost" | "127.0.0.1" | "::1") {
-        Ok(())
-    } else {
-        Err(GatewayError::new(
-            ErrorCode::ConfigTlsBypassNonLocalhost,
-            "TLS verification can only be disabled for localhost Client Portal Gateway URLs",
+/// Validates the broker URL and forbids unverified HTTPS, including on loopback.
+pub fn validate_client_portal_url(base_url: &Url, verify_tls: bool) -> Result<(), GatewayError> {
+    let local = is_loopback(base_url);
+    if !base_url.has_host()
+        || !(base_url.scheme() == "https" || (local && base_url.scheme() == "http"))
+        || !base_url.username().is_empty()
+        || base_url.password().is_some()
+        || base_url.query().is_some()
+        || base_url.fragment().is_some()
+    {
+        return Err(GatewayError::new(
+            ErrorCode::ConfigInvalid,
+            "Client Portal requires HTTPS outside loopback and a base URL without credentials, query or fragment",
             false,
-            Some("Enable TLS verification or use a localhost broker base URL".to_string()),
-        ))
+            None,
+        ));
     }
+    if !verify_tls && base_url.scheme() == "https" {
+        return Err(GatewayError::new(
+            if local {
+                ErrorCode::ConfigInvalid
+            } else {
+                ErrorCode::ConfigTlsBypassNonLocalhost
+            },
+            "Client Portal HTTPS requires certificate verification",
+            false,
+            Some(
+                "Enable TLS verification. For a private loopback CA, set IBKR_CPAPI_LOCAL_CA_FILE"
+                    .to_string(),
+            ),
+        ));
+    }
+    Ok(())
 }

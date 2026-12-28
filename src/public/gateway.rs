@@ -17,7 +17,7 @@ pub struct GatewayConfig {
     pub fixture_root: PathBuf,
     /// Client Portal Gateway base URL used when the real backend is selected.
     pub client_portal_base_url: Option<Url>,
-    /// Whether TLS certificates are verified for Client Portal Gateway calls.
+    /// Must be true for HTTPS, including local Client Portal Gateway calls.
     pub verify_tls: bool,
     /// Optional override for the audit HMAC key. When `None`, [`Gateway::new`]
     /// generates a fresh ephemeral key for the process lifetime.
@@ -55,7 +55,17 @@ impl GatewayConfig {
         }
     }
 
-    /// Overrides TLS verification for Client Portal Gateway calls.
+    /// Creates an authenticated read-only relay backend. The credential is read
+    /// from `IBKR_RELAY_GATEWAY_TOKEN`; HTTPS is required except literal loopback.
+    #[must_use]
+    pub fn sidecar_relay(base_url: Url) -> Self {
+        Self {
+            backend: BrokerBackendKind::SidecarRelay,
+            ..Self::client_portal(base_url)
+        }
+    }
+
+    /// Sets the legacy TLS flag. HTTPS rejects false, including on loopback.
     #[must_use]
     pub const fn with_verify_tls(mut self, verify_tls: bool) -> Self {
         self.verify_tls = verify_tls;

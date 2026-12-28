@@ -24,9 +24,9 @@ use crate::internal::{
     mcp::enforce_scope,
     orders::{
         IdempotencyKey, IdempotencyStore, LocalCandidatePaperWriter, OrderModifyFields,
-        PaperCancelRequest, PaperModifyRequest, PaperSubmitRequest, build_validated_order,
-        cancel_paper_order, create_order_preview, handle_pending_order_error, modify_paper_order,
-        stable_request_hash, submit_paper_order,
+        PaperCancelRequest, PaperModifyRequest, PaperOrderWriter, PaperSubmitRequest,
+        build_validated_order, cancel_paper_order, create_order_preview,
+        handle_pending_order_error, modify_paper_order, stable_request_hash, submit_paper_order,
     },
     risk::{RiskDecision, RiskPolicy, validate_order_intent},
 };
@@ -44,7 +44,43 @@ pub struct McpOrderWorkflowContext<'a> {
     pub audit_writer: &'a SqliteAuditWriter,
 }
 
-/// Dispatches one explicit preview or paper MCP order tool.
+/// Server-owned paper execution capability and deployment policy.
+pub struct McpPaperOrderRuntime<'a> {
+    /// Enabled account allowlist loaded from configuration, never request arguments.
+    pub config: &'a PaperTradingConfig,
+    /// Explicitly selected broker or simulation writer.
+    pub writer: &'a dyn PaperOrderWriter,
+}
+
+/// Dispatches paper tools through the selected writer and deployment policy.
+pub async fn handle_order_workflow_tool_with_runtime(
+    context: &McpOrderWorkflowContext<'_>,
+    paper: &McpPaperOrderRuntime<'_>,
+    scopes: &ScopeSet,
+    tool_name: &str,
+    args: &Value,
+) -> Result<Value, GatewayError> {
+    match tool_name {
+        ORDER_PREVIEW_TOOL => handle_order_preview(context, scopes, args).await,
+        PAPER_ORDER_SUBMIT_TOOL => {
+            handle_paper_submit_with_runtime(context, paper, scopes, args).await
+        }
+        PAPER_ORDER_CANCEL_TOOL => {
+            handle_paper_cancel_with_runtime(context, paper, scopes, args).await
+        }
+        PAPER_ORDER_MODIFY_TOOL => {
+            handle_paper_modify_with_runtime(context, paper, scopes, args).await
+        }
+        _ => Err(GatewayError::new(
+            ErrorCode::ReadonlyWriteForbidden,
+            "Unknown preview or paper tool",
+            false,
+            None,
+        )),
+    }
+}
+
+/// Compatibility dispatcher for offline local-candidate simulations.
 pub async fn handle_order_workflow_tool(
     context: &McpOrderWorkflowContext<'_>,
     scopes: &ScopeSet,
@@ -153,9 +189,30 @@ pub async fn handle_order_preview(
     serde_json::to_value(preview).map_err(output_error)
 }
 
-/// Handles `ibkr_paper_order_submit`.
+/// Offline simulation helper for `ibkr_paper_order_submit`.
 pub async fn handle_paper_submit(
     context: &McpOrderWorkflowContext<'_>,
+    scopes: &ScopeSet,
+    args: &Value,
+) -> Result<Value, GatewayError> {
+    enforce_scope(scopes, ORDERS_PAPER_SUBMIT)?;
+    let config = offline_paper_config(args)?;
+    handle_paper_submit_with_runtime(
+        context,
+        &McpPaperOrderRuntime {
+            config: &config,
+            writer: &LocalCandidatePaperWriter,
+        },
+        scopes,
+        args,
+    )
+    .await
+}
+
+/// Handles paper submit with an explicit server-owned writer and policy.
+pub async fn handle_paper_submit_with_runtime(
+    context: &McpOrderWorkflowContext<'_>,
+    paper: &McpPaperOrderRuntime<'_>,
     scopes: &ScopeSet,
     args: &Value,
 ) -> Result<Value, GatewayError> {
@@ -172,6 +229,14 @@ pub async fn handle_paper_submit(
         .load_order_preview(&approval.preview_id)
         .await?
         .ok_or_else(missing_preview)?;
+    if preview_record.validated_order.account_id != account_id {
+        return Err(GatewayError::new(
+            ErrorCode::PaperApprovalRequired,
+            "Requested account does not match the approved paper preview",
+            false,
+            None,
+        ));
+    }
     let idempotency_key = IdempotencyKey::new(arg_string(args, "idempotency_key")?)?;
     let request_hash = stable_request_hash(
         "mcp.paper.submit",
@@ -192,10 +257,7 @@ pub async fn handle_paper_submit(
         order: preview_record.validated_order,
         approval,
         idempotency_key: idempotency_key.clone(),
-        paper_config: PaperTradingConfig {
-            enabled: true,
-            allowed_accounts: vec![account_id],
-        },
+        paper_config: paper.config.clone(),
     };
     let recovery_context = OrderIdempotencyRecoveryContext {
         workflow: OrderIdempotencyWorkflow::Paper,
@@ -205,25 +267,28 @@ pub async fn handle_paper_submit(
     };
     context
         .audit_writer
-        .insert_order_pending_with_context(&idempotency_key, &request_hash, Some(&recovery_context))
+        .insert_order_pending_with_approvals(
+            &idempotency_key,
+            &request_hash,
+            Some(&recovery_context),
+            std::slice::from_ref(&request.approval),
+        )
         .await?;
 
     let mut idempotency_store = IdempotencyStore::default();
-    let result =
-        match submit_paper_order(request, &LocalCandidatePaperWriter, &mut idempotency_store).await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                handle_pending_order_error(
-                    context.audit_writer,
-                    &idempotency_key,
-                    &request_hash,
-                    &error,
-                )
-                .await?;
-                return Err(error);
-            }
-        };
+    let result = match submit_paper_order(request, paper.writer, &mut idempotency_store).await {
+        Ok(result) => result,
+        Err(error) => {
+            handle_pending_order_error(
+                context.audit_writer,
+                &idempotency_key,
+                &request_hash,
+                &error,
+            )
+            .await?;
+            return Err(error);
+        }
+    };
     let payload = serde_json::to_value(&result.lifecycle).map_err(output_error)?;
     context
         .audit_writer
@@ -237,9 +302,30 @@ pub async fn handle_paper_submit(
     Ok(payload)
 }
 
-/// Handles `ibkr_paper_order_cancel`.
+/// Offline simulation helper for `ibkr_paper_order_cancel`.
 pub async fn handle_paper_cancel(
     context: &McpOrderWorkflowContext<'_>,
+    scopes: &ScopeSet,
+    args: &Value,
+) -> Result<Value, GatewayError> {
+    enforce_scope(scopes, ORDERS_PAPER_CANCEL)?;
+    let config = offline_paper_config(args)?;
+    handle_paper_cancel_with_runtime(
+        context,
+        &McpPaperOrderRuntime {
+            config: &config,
+            writer: &LocalCandidatePaperWriter,
+        },
+        scopes,
+        args,
+    )
+    .await
+}
+
+/// Handles paper cancel with an explicit server-owned writer and policy.
+pub async fn handle_paper_cancel_with_runtime(
+    context: &McpOrderWorkflowContext<'_>,
+    paper: &McpPaperOrderRuntime<'_>,
     scopes: &ScopeSet,
     args: &Value,
 ) -> Result<Value, GatewayError> {
@@ -266,10 +352,7 @@ pub async fn handle_paper_cancel(
         account_id: account_id.clone(),
         broker_order_id: broker_order_id.clone(),
         idempotency_key: idempotency_key.clone(),
-        paper_config: PaperTradingConfig {
-            enabled: true,
-            allowed_accounts: vec![account_id],
-        },
+        paper_config: paper.config.clone(),
     };
     let recovery_context = OrderIdempotencyRecoveryContext {
         workflow: OrderIdempotencyWorkflow::Paper,
@@ -283,21 +366,19 @@ pub async fn handle_paper_cancel(
         .await?;
 
     let mut idempotency_store = IdempotencyStore::default();
-    let result =
-        match cancel_paper_order(request, &LocalCandidatePaperWriter, &mut idempotency_store).await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                handle_pending_order_error(
-                    context.audit_writer,
-                    &idempotency_key,
-                    &request_hash,
-                    &error,
-                )
-                .await?;
-                return Err(error);
-            }
-        };
+    let result = match cancel_paper_order(request, paper.writer, &mut idempotency_store).await {
+        Ok(result) => result,
+        Err(error) => {
+            handle_pending_order_error(
+                context.audit_writer,
+                &idempotency_key,
+                &request_hash,
+                &error,
+            )
+            .await?;
+            return Err(error);
+        }
+    };
     let payload = serde_json::to_value(&result.lifecycle).map_err(output_error)?;
     context
         .audit_writer
@@ -306,9 +387,30 @@ pub async fn handle_paper_cancel(
     Ok(payload)
 }
 
-/// Handles `ibkr_paper_order_modify`.
+/// Offline simulation helper for `ibkr_paper_order_modify`.
 pub async fn handle_paper_modify(
     context: &McpOrderWorkflowContext<'_>,
+    scopes: &ScopeSet,
+    args: &Value,
+) -> Result<Value, GatewayError> {
+    enforce_scope(scopes, ORDERS_PAPER_MODIFY)?;
+    let config = offline_paper_config(args)?;
+    handle_paper_modify_with_runtime(
+        context,
+        &McpPaperOrderRuntime {
+            config: &config,
+            writer: &LocalCandidatePaperWriter,
+        },
+        scopes,
+        args,
+    )
+    .await
+}
+
+/// Handles paper modify with an explicit server-owned writer and policy.
+pub async fn handle_paper_modify_with_runtime(
+    context: &McpOrderWorkflowContext<'_>,
+    paper: &McpPaperOrderRuntime<'_>,
     scopes: &ScopeSet,
     args: &Value,
 ) -> Result<Value, GatewayError> {
@@ -338,10 +440,7 @@ pub async fn handle_paper_modify(
         broker_order_id: broker_order_id.clone(),
         changes,
         idempotency_key: idempotency_key.clone(),
-        paper_config: PaperTradingConfig {
-            enabled: true,
-            allowed_accounts: vec![account_id],
-        },
+        paper_config: paper.config.clone(),
     };
     let recovery_context = OrderIdempotencyRecoveryContext {
         workflow: OrderIdempotencyWorkflow::Paper,
@@ -355,27 +454,34 @@ pub async fn handle_paper_modify(
         .await?;
 
     let mut idempotency_store = IdempotencyStore::default();
-    let result =
-        match modify_paper_order(request, &LocalCandidatePaperWriter, &mut idempotency_store).await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                handle_pending_order_error(
-                    context.audit_writer,
-                    &idempotency_key,
-                    &request_hash,
-                    &error,
-                )
-                .await?;
-                return Err(error);
-            }
-        };
+    let result = match modify_paper_order(request, paper.writer, &mut idempotency_store).await {
+        Ok(result) => result,
+        Err(error) => {
+            handle_pending_order_error(
+                context.audit_writer,
+                &idempotency_key,
+                &request_hash,
+                &error,
+            )
+            .await?;
+            return Err(error);
+        }
+    };
     let payload = serde_json::to_value(&result.lifecycle).map_err(output_error)?;
     context
         .audit_writer
         .insert_order_idempotency(&idempotency_key, &request_hash, &payload)
         .await?;
     Ok(payload)
+}
+
+// Legacy direct handler entrypoints are explicit offline simulation helpers.
+// Served MCP tools must use handle_order_workflow_tool_with_runtime instead.
+fn offline_paper_config(args: &Value) -> Result<PaperTradingConfig, GatewayError> {
+    Ok(PaperTradingConfig {
+        enabled: true,
+        allowed_accounts: vec![parse_account_id(arg_string(args, "account_id")?)?],
+    })
 }
 
 #[derive(Serialize)]
