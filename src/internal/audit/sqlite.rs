@@ -1456,6 +1456,22 @@ impl SqliteAuditWriter {
                 .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(|e| map_audit_error(e, "begin backlog migration"))?;
+            let first_upgrade = query(
+                "INSERT OR IGNORE INTO gateway_controls(control_name,payload_json)
+                VALUES ('typed_backlog_v1','true')",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_audit_error(e, "record backlog upgrade"))?;
+            if first_upgrade.rows_affected() == 1 {
+                // Older rebuilds treated paper receipts as live. Preserve mixed and
+                // unclassified evidence, and never modify the original receipts.
+                query("DELETE FROM live_orders_pending WHERE (account_id,broker_order_id) IN (
+                    SELECT json_extract(payload_json,'$.account_id'), json_extract(payload_json,'$.broker_order_id')
+                    FROM order_idempotency_records WHERE status='submitted' AND json_valid(payload_json)
+                    GROUP BY 1,2 HAVING MIN(workflow_kind IS 'paper')=1
+                )").execute(&mut *tx).await.map_err(|e|map_audit_error(e,"retire paper-only tracking entries"))?;
+            }
             let rows = query(
                 "SELECT rowid, payload_json, created_at FROM order_idempotency_records
                 WHERE status='submitted' AND workflow_kind IS NULL AND tracking_indexed=0

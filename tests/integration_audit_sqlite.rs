@@ -691,3 +691,57 @@ async fn audit_append_does_not_lend_its_transaction_to_workflow_writes()
     assert_eq!(writer.pending_order_idempotency_records().await?.len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn upgrade_removes_only_paper_tracking_and_keeps_replay_evidence()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::audit::{
+        OrderIdempotencyOperation, OrderIdempotencyRecoveryContext, OrderIdempotencyWorkflow,
+    };
+    let writer =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let account = AccountId::from_static("DU1234567");
+    let context = OrderIdempotencyRecoveryContext {
+        workflow: OrderIdempotencyWorkflow::Paper,
+        operation: OrderIdempotencyOperation::Submit,
+        account_id: account.clone(),
+        broker_order_id: None,
+    };
+    let key = IdempotencyKey::new("paper-tracking")?;
+    let payload = json!({"account_id":account.as_str(),"broker_order_id":"123","status":"submitted","updated_at":"2026-05-01T00:00:00Z"});
+    writer
+        .insert_order_pending_with_context(&key, "hash", Some(&context))
+        .await?;
+    writer
+        .complete_order_workflow(&key, "hash", &payload, &[])
+        .await?;
+    for id in ["123", "456"] {
+        writer
+            .upsert_live_order_pending(&LiveOrderLifecycleRecord {
+                account_id: account.clone(),
+                broker_order_id: BrokerOrderId::from_static(id),
+                status: LiveOrderLifecycleStatus::Submitted,
+                notional: None,
+                execution_correlation: None,
+                updated_at: OffsetDateTime::now_utc(),
+            })
+            .await?;
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            writer.rebuild_live_order_pending_from_idempotency().await?,
+            1
+        );
+        assert_eq!(
+            writer.pending_live_orders().await?[0]
+                .broker_order_id
+                .as_str(),
+            "456"
+        );
+    }
+    assert_eq!(
+        writer.replay_order_idempotency(&key, "hash").await?,
+        Some(payload)
+    );
+    Ok(())
+}
