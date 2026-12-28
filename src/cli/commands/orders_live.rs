@@ -12,9 +12,9 @@ use crate::internal::domain::{
     BrokerOrderId, ErrorCode, GatewayError, LocalUserId, MarketSnapshot, ValidatedOrder,
 };
 use crate::internal::orders::{
-    IdempotencyKey, IdempotencyStore, KillSwitch, LiveCancelRequest, LiveOrderWriter,
-    LiveSubmitRequest, PaperToLiveMigrationChecklist, cancel_live_order,
-    handle_pending_order_error, stable_request_hash, submit_live_order,
+    IdempotencyKey, IdempotencyStore, LiveCancelRequest, LiveOrderWriter, LiveSubmitRequest,
+    PaperToLiveMigrationChecklist, cancel_live_order, handle_pending_order_error,
+    stable_request_hash, submit_live_order,
 };
 use crate::internal::risk::{
     LiveLimitContext, LiveLimitPolicy, StaticPolicyRegistry, apply_live_rate_counters,
@@ -304,7 +304,9 @@ fn live_config_for_invocation(
     config
 }
 
-pub(crate) fn kill_switch(open: bool) -> KillSwitch {
+#[cfg(test)]
+pub(crate) fn kill_switch(open: bool) -> crate::internal::orders::KillSwitch {
+    use crate::internal::orders::KillSwitch;
     if open {
         KillSwitch::open(LocalUserId::from_static("local-user"), "cli live smoke")
     } else {

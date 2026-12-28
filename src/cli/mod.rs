@@ -545,7 +545,7 @@ pub enum McpCommand {
         /// Paper writer backend for explicit paper MCP tools.
         #[arg(long, value_enum, default_value_t = PaperBrokerChoice::LocalCandidate)]
         paper_broker: PaperBrokerChoice,
-        /// Open the durable live kill switch shared with this MCP server.
+        /// Deprecated. Use the authorized kill-switch open command before startup.
         #[arg(long, default_value_t = false)]
         open_live_kill_switch: bool,
     },

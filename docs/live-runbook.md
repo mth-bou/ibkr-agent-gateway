@@ -33,9 +33,8 @@ Status requires `ibkr:health:read`, opening requires
 `ibkr:orders:live:submit`, and closing requires `ibkr:orders:live:cancel`.
 Opening also requires live configuration to be enabled. Each live CLI/MCP call
 reads the shared SQLite state, so a close is observed by subsequent calls
-without restarting the server. A new database defaults closed. The explicit
-MCP `--open-live-kill-switch` startup flag opens that gate; `--describe` does
-not change it. Preserve the database across restarts and do not use another
+without restarting the server. A new database defaults closed. MCP startup preserves the gate. The deprecated
+`--open-live-kill-switch` flag is refused outside describe-only mode. Preserve the database across restarts and do not use another
 temporary development database for incident control.
 
 The former order-command `--open-kill-switch` flag is deprecated and refused

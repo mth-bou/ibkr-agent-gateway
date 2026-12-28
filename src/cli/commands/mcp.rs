@@ -72,7 +72,7 @@ pub struct McpServeOptions<'a> {
     pub json: bool,
     /// Live lifecycle reconciliation interval in seconds.
     pub live_reconciler_interval_seconds: u64,
-    /// Whether the server-owned live kill switch starts open.
+    /// Deprecated startup override, refused outside describe-only mode.
     pub open_live_kill_switch: bool,
     /// Explicit live policy loaded from operator configuration.
     pub live_limit_policy: Option<&'a crate::internal::risk::LiveLimitPolicy>,
@@ -94,17 +94,12 @@ pub async fn serve(
     options: McpServeOptions<'_>,
 ) -> Result<(), GatewayError> {
     if options.open_live_kill_switch && !options.describe {
-        if !live_config.enabled {
-            return Err(GatewayError::new(
-                ErrorCode::LiveTradingDisabled,
-                "Cannot open live gate while live trading is disabled",
-                false,
-                None,
-            ));
-        }
-        audit_writer
-            .set_live_kill_switch(&crate::cli::commands::orders_live::kill_switch(true))
-            .await?;
+        return Err(GatewayError::new(
+            ErrorCode::ConfigInvalid,
+            "MCP startup cannot change the live kill switch",
+            false,
+            Some("Use the authorized kill-switch open command with a reason".to_string()),
+        ));
     }
     let status = match options.transport {
         "stdio" => {
@@ -3810,7 +3805,7 @@ mod runtime_regression_tests {
         for (transport, enable_remote, open, code) in [
             ("unsupported", false, false, ErrorCode::ConfigInvalid),
             ("http", false, false, ErrorCode::ConfigRemoteMcpForbidden),
-            ("stdio", false, true, ErrorCode::LiveTradingDisabled),
+            ("stdio", false, true, ErrorCode::ConfigInvalid),
         ] {
             let error = serve(
                 &harness.backend,
@@ -3868,13 +3863,13 @@ mod runtime_regression_tests {
     }
 
     #[tokio::test]
-    async fn public_http_serve_binds_handles_metadata_and_persists_the_operator_gate()
+    async fn public_http_serve_binds_handles_metadata_and_preserves_a_closed_gate()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut harness = Harness::new().await?;
         let reserved = TcpListener::bind("127.0.0.1:0").await?;
         let address = reserved.local_addr()?;
         harness.remote.bind_address = address.to_string();
-        let options = McpServeOptions {
+        let mut options = McpServeOptions {
             transport: "http",
             describe: false,
             enable_remote_mcp: true,
@@ -3888,6 +3883,22 @@ mod runtime_regression_tests {
             paper_trading_config: &harness.paper,
             simulate_paper_groups: false,
         };
+        harness.live.enabled = true;
+        let health = ScopeSet::read_only([crate::internal::auth::HEALTH_READ])?;
+        let err = serve(
+            &harness.backend,
+            &harness.audit,
+            &health,
+            &harness.live,
+            &LocalCandidateLiveWriter,
+            McpServeOptions { ..options },
+        )
+        .await
+        .err()
+        .ok_or("startup opened gate")?;
+        assert_eq!(err.code, ErrorCode::ConfigInvalid);
+        assert!(!harness.audit.live_kill_switch().await?.is_open());
+        options.open_live_kill_switch = false;
         // Binding errors are reported without replacing the already-open listener.
         let error = serve_http(
             &harness.backend,
@@ -3924,7 +3935,7 @@ mod runtime_regression_tests {
             result=serve(&harness.backend,&harness.audit,&harness.scopes,&harness.live,&LocalCandidateLiveWriter,options)=>{result?;return Err("listener exited unexpectedly".into());}
             result=clients=>result?,
         }
-        assert!(harness.audit.live_kill_switch().await?.is_open());
+        assert!(!harness.audit.live_kill_switch().await?.is_open());
         let missing = RemoteMcpConfig::default();
         let options = McpServeOptions {
             transport: "http",
