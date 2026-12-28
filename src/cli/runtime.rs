@@ -76,11 +76,6 @@ impl CliRuntime {
         )?;
         let audit_writer =
             SqliteAuditWriter::connect(&config.audit_database_url, audit_hmac_key.clone()).await?;
-        recover_pending_order_idempotency(&audit_writer, backend.as_ref()).await?;
-        audit_writer
-            .rebuild_live_order_pending_from_idempotency()
-            .await?;
-
         Ok(Self {
             backend,
             audit_writer,
@@ -96,6 +91,14 @@ impl CliRuntime {
             client_portal_base_url: config.client_portal_base_url,
             verify_tls: config.verify_tls,
         })
+    }
+
+    pub(super) async fn recover_orders(&self) -> Result<(), GatewayError> {
+        recover_pending_order_idempotency(&self.audit_writer, self.backend.as_ref()).await?;
+        self.audit_writer
+            .rebuild_live_order_pending_from_idempotency()
+            .await?;
+        Ok(())
     }
 
     /// Builds an explicit paper writer; a real writer requires the real read backend.

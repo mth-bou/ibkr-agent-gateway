@@ -731,6 +731,10 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
         return attach_audit_event_id(result, audit_event_id);
     }
 
+    // Never delay an operator stop behind broker I/O or a backlog scan.
+    if !matches!(cli.command, Command::KillSwitch { .. }) {
+        runtime.recover_orders().await?;
+    }
     let result = match &cli.command {
         Command::State { command } => commands::state::run(command, cli.json).await,
         Command::CompatProbe {

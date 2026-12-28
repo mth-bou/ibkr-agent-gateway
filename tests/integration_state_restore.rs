@@ -293,6 +293,15 @@ async fn concurrent_cli_processes_share_one_approval_and_a_verifiable_audit_chai
         .fetch_one(&pool)
         .await?;
     assert_eq!(row.try_get::<i64, _>(0)?, 1);
+    // A damaged pending record must not prevent an emergency shutdown.
+    query("INSERT INTO order_idempotency_records (idempotency_key, request_hash, created_at, payload_json, status) VALUES ('broken', 'hash', 0, 'not-json', 'pending_writer')").execute(&pool).await?;
+    assert!(writer.pending_order_idempotency_records().await.is_err());
+    writer
+        .set_live_kill_switch(&KillSwitch::open(
+            LocalUserId::from_static("operator"),
+            "test",
+        ))
+        .await?;
     let closed = Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
         .arg("--config")
         .arg(&config)
