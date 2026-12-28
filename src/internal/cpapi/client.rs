@@ -19,6 +19,7 @@ const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
 pub struct ClientPortalClient {
     base_url: Url,
     http: reqwest::Client,
+    timeout: StdDuration,
     max_body_bytes: usize,
 }
 
@@ -63,6 +64,7 @@ impl ClientPortalClient {
         Ok(Self {
             base_url,
             http,
+            timeout,
             max_body_bytes,
         })
     }
@@ -150,14 +152,31 @@ impl ClientPortalClient {
         &self,
         query: &str,
     ) -> Result<CpapiContractsResponse, GatewayError> {
+        tokio::time::timeout(self.timeout, self.search_with_details(query))
+            .await
+            .map_err(|_| {
+                GatewayError::new(
+                    ErrorCode::BrokerBackendUnavailable,
+                    "Contract search deadline expired",
+                    true,
+                    None,
+                )
+            })?
+    }
+
+    async fn search_with_details(
+        &self,
+        query: &str,
+    ) -> Result<CpapiContractsResponse, GatewayError> {
         use super::mapper::{invalid_wire_response, wire_id};
+        use futures_util::{StreamExt, TryStreamExt, stream};
         let hits: Vec<serde_json::Value> = self
             .get_json(&["iserver", "secdef", "search"], &[("symbol", query)])
             .await?;
         if hits.len() > 50 {
             return Err(invalid_wire_response());
         }
-        let mut candidates = Vec::new();
+        let mut stocks = Vec::new();
         for hit in hits {
             let stock = hit["secType"].as_str() == Some("STK")
                 || hit["sections"].as_array().is_some_and(|sections| {
@@ -169,9 +188,23 @@ impl ClientPortalClient {
                 continue;
             }
             let contract_id = wire_id(&hit["conid"]).ok_or_else(invalid_wire_response)?;
+            stocks.push((hit, contract_id));
+        }
+        // Pace detail calls, overlap slow responses, preserve search order.
+        let mut cadence = tokio::time::interval(StdDuration::from_millis(125));
+        cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut candidates: Vec<_> = stream::unfold(
+            (stocks.into_iter(), cadence),
+            |(mut stocks, mut cadence)| async move {
+                let item = stocks.next()?;
+                cadence.tick().await;
+                Some((item, (stocks, cadence)))
+            },
+        )
+        .map(|(hit, contract_id)| async move {
             let details = self.contract_info(&contract_id).await?;
             let currency = self.contract_currency_from(&details)?;
-            candidates.push(super::models::CpapiContractCandidate {
+            Ok::<_, GatewayError>(super::models::CpapiContractCandidate {
                 contract_id,
                 symbol: hit["symbol"]
                     .as_str()
@@ -183,8 +216,11 @@ impl ClientPortalClient {
                 exchange: details["exchange"].as_str().map(str::to_string),
                 currency: currency.as_str().to_string(),
                 is_unique_match: false,
-            });
-        }
+            })
+        })
+        .buffered(4)
+        .try_collect()
+        .await?;
         if candidates.len() == 1 {
             candidates[0].is_unique_match = true;
         }
@@ -1100,6 +1136,31 @@ mod read_failure_boundaries {
             assert!(normalize_history_size(size).is_err());
         }
         assert_eq!(normalize_history_size(" 5 MINS ")?, "5min");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn contract_details_share_the_search_deadline() -> TestResult {
+        let server = MockServer::start().await;
+        let client = ClientPortalClient::with_timeout(
+            Url::parse(&server.uri())?,
+            true,
+            StdDuration::from_millis(200),
+        )?;
+        body(&server,"/iserver/secdef/search",json!([{"conid":1,"symbol":"A","secType":"STK"},{"conid":2,"symbol":"B","secType":"STK"},{"conid":3,"symbol":"C","secType":"STK"}])).await;
+        for id in 1..=3 {
+            body(
+                &server,
+                &format!("/iserver/contract/{id}/info"),
+                json!({"conid":id,"currency":"USD"}),
+            )
+            .await;
+        }
+        assert_eq!(
+            client.contracts_search("A").await.err().map(|e| e.code),
+            Some(ErrorCode::BrokerBackendUnavailable)
+        );
+        assert!(server.received_requests().await.ok_or("requests")?.len() < 4);
         Ok(())
     }
 
