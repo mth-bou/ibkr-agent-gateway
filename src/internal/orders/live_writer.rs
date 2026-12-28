@@ -25,6 +25,21 @@ use crate::internal::orders::OrderModifyFields;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+pub(super) fn verify_target(
+    expected: &BrokerOrderId,
+    received: &BrokerOrderId,
+) -> Result<(), GatewayError> {
+    if expected != received {
+        return Err(GatewayError::new(
+            ErrorCode::BrokerResponseInvalid,
+            "Live receipt identifies a different broker order",
+            false,
+            Some("Reconcile the requested order before retrying".to_string()),
+        ));
+    }
+    Ok(())
+}
+
 /// Receipt returned by [`LiveOrderWriter::submit_live`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LiveSubmitReceipt {
@@ -98,7 +113,7 @@ pub trait LiveOrderWriter: Send + Sync {
     /// Modifies a previously-submitted live order at the broker.
     async fn modify_live(
         &self,
-        account_id: &ValidatedOrder,
+        approved_order: &ValidatedOrder,
         broker_order_id: &BrokerOrderId,
         changes: &OrderModifyFields,
         idempotency_key: &IdempotencyKey,
@@ -156,7 +171,7 @@ impl LiveOrderWriter for LocalCandidateLiveWriter {
 
     async fn modify_live(
         &self,
-        _account_id: &ValidatedOrder,
+        _approved_order: &ValidatedOrder,
         broker_order_id: &BrokerOrderId,
         _changes: &OrderModifyFields,
         _idempotency_key: &IdempotencyKey,
@@ -195,7 +210,7 @@ impl LiveOrderWriter for RefusingLiveWriter {
 
     async fn modify_live(
         &self,
-        _account_id: &ValidatedOrder,
+        _approved_order: &ValidatedOrder,
         _broker_order_id: &BrokerOrderId,
         _changes: &OrderModifyFields,
         _idempotency_key: &IdempotencyKey,
@@ -232,6 +247,18 @@ mod tests {
     use crate::internal::orders::IdempotencyKey;
     use rust_decimal::Decimal;
     use time::{Duration, OffsetDateTime};
+
+    #[test]
+    fn foreign_live_receipts_cannot_complete_a_cancel_or_modification() {
+        let expected = BrokerOrderId::from_static("123");
+        let received = BrokerOrderId::from_static("124");
+        assert_eq!(
+            super::verify_target(&expected, &received)
+                .err()
+                .map(|error| error.code),
+            Some(ErrorCode::BrokerResponseInvalid)
+        );
+    }
 
     fn order() -> ValidatedOrder {
         let Some(currency) = CurrencyCode::new("USD") else {
