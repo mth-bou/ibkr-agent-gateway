@@ -82,25 +82,22 @@ pub async fn reconcile_live_orders_once(
         }
 
         let lifecycle = lifecycle_from_broker_order(broker_order);
-        if lifecycle.status != pending_order.last_status {
-            audit_writer
-                .append(&build_live_lifecycle_event(
-                    &lifecycle,
-                    pending_order.last_status,
-                ))
-                .await?;
+        let event = (lifecycle.status != pending_order.last_status)
+            .then(|| build_live_lifecycle_event(&lifecycle, pending_order.last_status));
+        if !audit_writer
+            .record_poll(&pending_order, lifecycle.status, event.as_ref())
+            .await?
+        {
+            report.unresolved += 1;
+            continue;
+        }
+        if event.is_some() {
             report.transitions += 1;
         } else {
             report.unchanged += 1;
         }
-
         if lifecycle.status.is_terminal() {
-            audit_writer
-                .remove_live_order_pending(&lifecycle.account_id, &lifecycle.broker_order_id)
-                .await?;
             report.completed += 1;
-        } else {
-            audit_writer.upsert_live_order_pending(&lifecycle).await?;
         }
     }
 
@@ -189,12 +186,20 @@ mod tests {
             ..lifecycle.clone()
         };
         writer.upsert_live_order_pending(&second).await?;
+        let stale = writer.pending_live_orders().await?.remove(0);
         let backend = StaticOrderBackend::new(ReadOnlyOrderStatus::Filled);
         let report = reconcile_live_orders_once(&writer, &backend).await?;
 
         assert_eq!(report.scanned, 2);
         assert_eq!(report.transitions, 2);
         assert_eq!(report.completed, 2);
+        let event = super::build_live_lifecycle_event(&lifecycle, stale.last_status);
+        assert!(
+            !writer
+                .record_poll(&stale, LiveOrderLifecycleStatus::Open, Some(&event))
+                .await?
+        );
+        assert_eq!(writer.verify_chain().await?.events_scanned, 2);
         assert_eq!(backend.reads.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert!(writer.pending_live_orders().await?.is_empty());
         let tail = writer.tail(AuditTailRequest::new(1)).await?;

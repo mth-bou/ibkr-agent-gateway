@@ -20,7 +20,6 @@ use sqlx_sqlite::{
 };
 use std::mem;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tracing::{error, warn};
 
 /// SQLite-backed audit writer.
@@ -38,7 +37,6 @@ use tracing::{error, warn};
 pub struct SqliteAuditWriter {
     pub(super) pool: SqlitePool,
     pub(super) audit_hmac_key: Arc<AuditHmacKey>,
-    last_chain_hash: Arc<Mutex<String>>,
 }
 
 /// Persisted order preview bound to the validated order it authorized.
@@ -141,7 +139,6 @@ impl SqliteAuditWriter {
         Self {
             pool,
             audit_hmac_key,
-            last_chain_hash: Arc::new(Mutex::new(String::new())),
         }
     }
     /// Derives the audit-safe account identity without exposing key material.
@@ -255,12 +252,11 @@ impl SqliteAuditWriter {
             .map_err(|err| map_audit_error(err, "apply broker ticket migration"))?;
         ensure_order_idempotency_columns(&pool).await?;
 
-        let last_chain_hash = load_last_chain_hash(&pool).await?;
+        load_last_chain_hash(&pool).await?;
 
         Ok(Self {
             pool,
             audit_hmac_key,
-            last_chain_hash: Arc::new(Mutex::new(last_chain_hash)),
         })
     }
 
@@ -272,6 +268,22 @@ impl SqliteAuditWriter {
     /// that binds it to the previous row so deletions or reorderings become
     /// detectable on tail verification.
     pub async fn append(&self, event: &AuditEvent) -> Result<(), GatewayError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|err| map_audit_error(err, "begin audit append transaction"))?;
+        self.append_in(&mut tx, event).await?;
+        tx.commit()
+            .await
+            .map_err(|e| map_audit_error(e, "commit audit append transaction"))
+    }
+
+    async fn append_in(
+        &self,
+        connection: &mut sqlx_sqlite::SqliteConnection,
+        event: &AuditEvent,
+    ) -> Result<(), GatewayError> {
         let event = scrub_event_for_persistence(event);
         let event = &event;
         let payload = serde_json::to_string(event).map_err(|err| {
@@ -289,13 +301,7 @@ impl SqliteAuditWriter {
             )
         })?;
 
-        let mut last_chain_hash = self.last_chain_hash.lock().await;
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|err| map_audit_error(err, "begin audit append transaction"))?;
-        let current_chain_hash = load_last_chain_hash(&mut *tx).await?;
+        let current_chain_hash = load_last_chain_hash(&mut *connection).await?;
         let chain_hash = compute_chain_hash(
             &self.audit_hmac_key,
             &current_chain_hash,
@@ -307,15 +313,54 @@ impl SqliteAuditWriter {
             .bind(event.event_type.as_str())
             .bind(event.timestamp.unix_timestamp())
             .bind(payload).bind(&chain_hash)
-            .execute(&mut *tx).await
+            .execute(&mut *connection).await
             .map_err(|err| map_audit_error(err, "insert audit event"))?;
+        Ok(())
+    }
+
+    /// Commit the observed transition and its audit event only if the polled row still matches.
+    pub(crate) async fn record_poll(
+        &self,
+        pending: &PendingLiveOrderRecord,
+        status: LiveOrderLifecycleStatus,
+        event: Option<&AuditEvent>,
+    ) -> Result<bool, GatewayError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| map_audit_error(e, "begin reconciliation"))?;
+        let statement = if status.is_terminal() {
+            query(
+                "DELETE FROM live_orders_pending WHERE account_id=?1 AND broker_order_id=?2 AND last_status=?3 AND last_polled_at=?4",
+            )
+        } else {
+            query(
+                "UPDATE live_orders_pending SET last_status=?5,last_polled_at=unixepoch() WHERE account_id=?1 AND broker_order_id=?2 AND last_status=?3 AND last_polled_at=?4",
+            )
+        };
+        let mut statement = statement
+            .bind(pending.account_id.as_str())
+            .bind(pending.broker_order_id.as_str())
+            .bind(live_status_name(pending.last_status))
+            .bind(pending.last_polled_at);
+        if !status.is_terminal() {
+            statement = statement.bind(live_status_name(status));
+        }
+        let result = statement
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_audit_error(e, "apply reconciliation"))?;
+        if result.rows_affected() != 1 {
+            return Ok(false);
+        }
+        if let Some(event) = event {
+            self.append_in(&mut tx, event).await?;
+        }
         tx.commit()
             .await
-            .map_err(|err| map_audit_error(err, "commit audit append transaction"))?;
-
-        *last_chain_hash = chain_hash;
-
-        Ok(())
+            .map_err(|e| map_audit_error(e, "commit reconciliation"))?;
+        Ok(true)
     }
 
     /// Returns recent audit events, newest first.
