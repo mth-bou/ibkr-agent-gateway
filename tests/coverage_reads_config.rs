@@ -392,6 +392,15 @@ fn gateway_configuration_requires_every_independent_safety_gate() -> TestResult 
     let mut local_tls = base;
     local_tls.client_portal_base_url = Some(Url::parse("https://localhost:5000/")?);
     local_tls.verify_tls = false;
+    assert_eq!(
+        local_tls
+            .validate()
+            .err()
+            .ok_or("unverified local TLS")?
+            .code,
+        ErrorCode::ConfigInvalid
+    );
+    local_tls.verify_tls = true;
     local_tls.validate()?;
     Ok(())
 }

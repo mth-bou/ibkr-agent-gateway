@@ -10,7 +10,7 @@ sidecar_token_env: IBKR_RELAY_SIDECAR_TOKEN
 local_client_portal_base_url: https://localhost:5000/v1/api/
 verify_broker_tls: true
 # Set false only for a locally reviewed self-signed Client Portal certificate.
-# Broker TLS bypass is restricted to localhost; relay TLS is always verified.
+# Set IBKR_CPAPI_LOCAL_CA_FILE for a private loopback broker CA.
 heartbeat_interval_seconds: 10
 max_concurrent_reads: 32
 # Relay URLs require HTTPS, except HTTP with a literal loopback IP for local tests.

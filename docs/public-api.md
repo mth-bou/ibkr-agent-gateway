@@ -56,12 +56,13 @@ let fake = Gateway::new(GatewayConfig::fake_local())?;
 
 # fn build_cp() -> Result<Gateway, Box<dyn std::error::Error>> {
 let url = Url::parse("https://localhost:5000/v1/api")?;
-let cpapi = Gateway::new(GatewayConfig::client_portal(url).with_verify_tls(false))?;
+let cpapi = Gateway::new(GatewayConfig::client_portal(url))?;
 # Ok(cpapi)
 # }
 ```
 
-`with_verify_tls(false)` is valid only for local Client Portal Gateway URLs.
+HTTPS rejects `with_verify_tls(false)` even on loopback. A private loopback CA
+can be configured through [IBKR_CPAPI_LOCAL_CA_FILE](ibkr-client-portal-gateway.md).
 Account audit hashes use an ephemeral HMAC key by default; use
 `with_audit_hmac_key` when a stable per-deployment audit correlation key is
 required.

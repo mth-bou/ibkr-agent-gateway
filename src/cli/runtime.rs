@@ -7,8 +7,8 @@ use crate::internal::backend::{
 };
 use crate::internal::config::{
     AuditRetentionConfig, LiveTradingConfig, PaperTradingConfig, RemoteMcpConfig, SidecarConfig,
-    validate_audit_retention_config, validate_live_trading_config, validate_paper_trading_config,
-    validate_remote_mcp_config, validate_sidecar_config, validate_tls_bypass_localhost_only,
+    validate_audit_retention_config, validate_client_portal_url, validate_live_trading_config,
+    validate_paper_trading_config, validate_remote_mcp_config, validate_sidecar_config,
 };
 use crate::internal::cpapi::{ClientPortalClient, ClientPortalLiveWriter, ClientPortalPaperWriter};
 use crate::internal::domain::{
@@ -253,7 +253,7 @@ impl CliRuntimeConfig {
             .allow_insecure_tls_for_localhost
             .unwrap_or(false);
         if let Some(base_url) = &client_portal_base_url {
-            validate_tls_bypass_localhost_only(base_url, verify_tls)?;
+            validate_client_portal_url(base_url, verify_tls)?;
         }
         let audit_database_url = sqlite_url_from_config_path(&file_config.audit.sqlite_path)?;
         let audit_hmac_secret = secret_from_env(&file_config.audit.hmac_secret_env)?;
@@ -736,8 +736,7 @@ mod tests {
         SidecarConfigFile, parse_url,
     };
     use crate::internal::config::{
-        validate_audit_retention_config, validate_sidecar_config,
-        validate_tls_bypass_localhost_only,
+        validate_audit_retention_config, validate_client_portal_url, validate_sidecar_config,
     };
     use crate::internal::domain::{AccountId, ErrorCode};
 
@@ -946,10 +945,9 @@ safety:
     }
 
     #[test]
-    fn cli_runtime_reuses_tls_bypass_localhost_validation() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn cli_runtime_rejects_remote_tls_bypass() -> Result<(), Box<dyn std::error::Error>> {
         let remote_url = parse_url(Some("https://broker.example.com"), "broker.base_url")?;
-        let error = validate_tls_bypass_localhost_only(&remote_url, false);
+        let error = validate_client_portal_url(&remote_url, false);
         let Err(error) = error else {
             return Err("remote TLS bypass must be rejected".into());
         };

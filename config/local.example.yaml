@@ -1,7 +1,7 @@
 broker:
   backend: client_portal_gateway
   base_url: https://localhost:5000/v1/api/
-  allow_insecure_tls_for_localhost: true
+  allow_insecure_tls_for_localhost: false
 
 # Optional read snapshot policy (these are the defaults). Live execution uses
 # stricter guards from live_trading.limit_policy independently.

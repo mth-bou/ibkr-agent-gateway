@@ -60,7 +60,7 @@ paper lifecycle and failure/restart evidence separately.
 
 Run Client Portal Gateway within the intended private/local boundary and log
 in manually outside this project. Use explicit CLI YAML configuration for the
-real backend. `verify_tls=false` is accepted only for localhost URLs. Confirm
+real backend. HTTPS always requires certificate verification. Confirm
 session required, expired and unavailable failures before treating any read as
 reliable. Broker endpoints expecting trading-session initialization must be
 qualified with the intended account and entitlements.

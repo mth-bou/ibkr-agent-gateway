@@ -19,10 +19,22 @@ async fn public_gateway_fake_backend_session_and_accounts_work() -> Result<(), G
 }
 
 #[test]
+fn public_gateway_rejects_loopback_tls_bypass() -> Result<(), Box<dyn std::error::Error>> {
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        let url = Url::parse(&format!("https://{host}:5000/v1/api"))?;
+        let error = Gateway::new(GatewayConfig::client_portal(url).with_verify_tls(false))
+            .err()
+            .ok_or("loopback TLS bypass accepted")?;
+        assert_eq!(error.code, ErrorCode::ConfigInvalid);
+    }
+    Ok(())
+}
+
+#[test]
 fn public_gateway_rejects_remote_tls_bypass() -> Result<(), Box<dyn std::error::Error>> {
     let url = Url::parse("https://broker.example.com/v1/api")?;
     let Err(error) = Gateway::new(GatewayConfig::client_portal(url).with_verify_tls(false)) else {
-        unreachable!("TLS bypass must be limited to localhost Client Portal Gateway URLs");
+        unreachable!("Remote TLS bypass must be refused");
     };
 
     assert_eq!(error.code, ErrorCode::ConfigTlsBypassNonLocalhost);

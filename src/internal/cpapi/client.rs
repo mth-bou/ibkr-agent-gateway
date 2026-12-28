@@ -6,13 +6,47 @@ use super::models::{
     CpapiOrdersHistoryResponse, CpapiOrdersResponse, CpapiPnlResponse, CpapiSessionResponse,
     CpapiTickleResponse,
 };
-use crate::internal::config::validate_tls_bypass_localhost_only;
+use crate::internal::config::{validate_client_portal_url, validation::is_loopback};
 use crate::internal::domain::{ErrorCode, GatewayError};
 use std::time::Duration as StdDuration;
 use url::Url;
 
 const DEFAULT_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+fn local_ca_error() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::ConfigInvalid,
+        "Invalid Client Portal loopback CA file",
+        false,
+        Some("Set IBKR_CPAPI_LOCAL_CA_FILE to a readable PEM CA bundle (up to 64 KiB)".into()),
+    )
+}
+
+fn with_local_ca(
+    builder: reqwest::ClientBuilder,
+    path: &std::path::Path,
+) -> Result<reqwest::ClientBuilder, GatewayError> {
+    use std::io::Read;
+    const MAX_PEM_BYTES: usize = 64 * 1024;
+    let file = std::fs::File::open(path).map_err(|_| local_ca_error())?;
+    let mut pem = Vec::new();
+    file.take((MAX_PEM_BYTES + 1) as u64)
+        .read_to_end(&mut pem)
+        .map_err(|_| local_ca_error())?;
+    if pem.len() > MAX_PEM_BYTES {
+        return Err(local_ca_error());
+    }
+    let roots = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| local_ca_error())?;
+    if roots.is_empty() {
+        return Err(local_ca_error());
+    }
+    // A configured private CA replaces public roots for this loopback client only.
+    Ok(roots.into_iter().fold(
+        builder.tls_built_in_root_certs(false),
+        reqwest::ClientBuilder::add_root_certificate,
+    ))
+}
 
 /// Client Portal Gateway HTTP client.
 #[derive(Clone)]
@@ -45,22 +79,28 @@ impl ClientPortalClient {
         timeout: StdDuration,
         max_body_bytes: usize,
     ) -> Result<Self, GatewayError> {
-        validate_tls_bypass_localhost_only(&base_url, verify_tls)?;
+        validate_client_portal_url(&base_url, verify_tls)?;
 
-        let http = reqwest::Client::builder()
+        let https = base_url.scheme() == "https";
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .danger_accept_invalid_certs(!verify_tls)
+            .https_only(https)
             .timeout(timeout)
-            .connect_timeout(timeout)
-            .build()
-            .map_err(|_| {
-                GatewayError::new(
-                    ErrorCode::ConfigInvalid,
-                    "Unable to initialize Client Portal Gateway HTTP client",
-                    true,
-                    Some("Check Client Portal Gateway HTTP client configuration".to_string()),
-                )
-            })?;
+            .connect_timeout(timeout);
+        if is_loopback(&base_url) {
+            builder = builder.no_proxy();
+            if https && let Some(path) = std::env::var_os("IBKR_CPAPI_LOCAL_CA_FILE") {
+                builder = with_local_ca(builder, std::path::Path::new(&path))?;
+            }
+        }
+        let http = builder.build().map_err(|_| {
+            GatewayError::new(
+                ErrorCode::ConfigInvalid,
+                "Unable to initialize Client Portal Gateway HTTP client",
+                true,
+                Some("Check Client Portal Gateway HTTP client configuration".to_string()),
+            )
+        })?;
         Ok(Self {
             base_url,
             http,
@@ -798,6 +838,23 @@ mod tests {
             Url::parse("https://localhost:5000/v1/api/")?,
             true,
         )?)
+    }
+
+    #[test]
+    fn loopback_ca_requires_a_readable_bounded_certificate_bundle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!("ibkr-ca-{}.pem", uuid::Uuid::new_v4()));
+        let builder = || super::with_local_ca(reqwest::Client::builder(), &path);
+        assert!(builder().is_err());
+        std::fs::write(&path, "no certificates")?;
+        assert!(builder().is_err());
+        let pem = include_bytes!("../../../tests/fixtures/loopback-ca.pem");
+        std::fs::write(&path, pem.repeat(1 + 65536 / pem.len()))?;
+        assert!(builder().is_err());
+        std::fs::write(&path, pem)?;
+        builder()?.build()?;
+        std::fs::remove_file(path)?;
+        Ok(())
     }
 
     #[test]

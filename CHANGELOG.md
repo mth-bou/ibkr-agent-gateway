@@ -37,6 +37,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Client Portal HTTPS always verifies certificates. Remove TLS bypass flags
+  and set `IBKR_CPAPI_LOCAL_CA_FILE` for a private loopback CA if needed.
+  OAuth key discovery and the deployment probe require HTTPS at the transport
+  layer.
+- Failed order completions now await SQLite rollback before returning.
+
 - Require FULL/WAL SQLite settings on each pooled connection and keep audit
   transactions on their reserved connection. Verify retained audit history in
   bounded indexed batches instead of loading it completely.

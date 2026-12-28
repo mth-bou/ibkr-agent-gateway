@@ -126,7 +126,7 @@ impl DaemonSettings {
     pub fn validate(&self) -> Result<(), GatewayError> {
         binding(self.enabled, &self.sidecar_id, &self.remote_instance_id)?;
         validate_url(&self.relay_url)?;
-        crate::internal::config::validate_tls_bypass_localhost_only(
+        crate::internal::config::validate_client_portal_url(
             &self.local_client_portal_base_url,
             self.verify_broker_tls,
         )?;

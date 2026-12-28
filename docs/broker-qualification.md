@@ -15,8 +15,8 @@ broker gateway publicly to obtain connectivity.
 Use a private CLI YAML file with an explicit `client_portal_gateway` backend,
 the reachable HTTPS base URL, a persistent audit database and stable audit
 HMAC key from the configured environment variable. See
-[backend modes](developer-guide.md#backend-modes). TLS verification is the default; its
-localhost exception cannot be used for a non-local Windows host address.
+[backend modes](developer-guide.md#backend-modes). HTTPS requires certificate verification.
+A private [loopback CA](ibkr-client-portal-gateway.md) applies only to local connections.
 Initial read qualification requires no paper or live write enablement.
 
 ## Reads

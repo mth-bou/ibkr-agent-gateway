@@ -111,8 +111,8 @@ Relay clients require HTTPS with normal certificate validation. HTTP is accepted
 only for a literal loopback IP such as `http://127.0.0.1:8090/` in local tests;
 `http://localhost` is refused. Relay URLs cannot contain credentials, query,
 fragment or a non-root path. The backend factory refuses TLS-bypass settings
-for this backend. Only the local broker connection has a separately reviewed
-localhost TLS-bypass option.
+for this backend. The local broker connection can use a
+[private loopback CA](ibkr-client-portal-gateway.md).
 
 ## Session, Bounds and Revocation
 

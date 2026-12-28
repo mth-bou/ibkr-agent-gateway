@@ -70,7 +70,8 @@ fixtures from `tests/fixtures/cpapi/` and needs no broker session.
 
 Use `GatewayConfig::client_portal(url)` only when the Interactive Brokers
 Client Portal Gateway is already running and manually authenticated outside this
-project. TLS verification can be disabled only for localhost URLs.
+project. HTTPS requires certificate verification. For a private loopback CA,
+see [Client Portal Gateway](ibkr-client-portal-gateway.md).
 
 For production-like deployments, read
 [production-readiness.md](production-readiness.md). The CLI runner defaults to
