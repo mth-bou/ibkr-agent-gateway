@@ -7,131 +7,113 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
+### Breaking changes and upgrade steps
+
+- **SQLite state.** Back up the database before upgrading and stop older
+  writers. The schema migration takes a writer lock. Initial recovery imports
+  identifiable live receipts and removes paper-only tracking entries. Review
+  ambiguous historical orders manually. Allow extra time and disk space for
+  the first limits query to index retained receipts.
+- **Client Portal HTTPS.** Certificate and hostname verification are mandatory
+  even on loopback. Remove TLS bypass flags and calls to
+  `with_verify_tls(false)`. Set `IBKR_CPAPI_LOCAL_CA_FILE` to a trusted PEM
+  bundle for a private loopback CA.
+- **Rust SDK.** Custom `LiveOrderWriter::modify_live` implementations must
+  accept the approved `ValidatedOrder` and verify the merged ticket before
+  transmission. Update `LiveSessionLimit` literals with `reset_daily_utc`.
+  Use `false` to retain the existing session across restarts or `true` for
+  a daily reset at midnight UTC.
+- **Live orders.** Configure a complete `live_trading.limit_policy` with a
+  `policy_id` matching `live_trading.risk_policy_id`. Live approvals require
+  an explicit purpose. Legacy and MCP-created approvals remain paper-only.
+- **Kill switch.** Replace the order-level `--open-kill-switch` flag with
+  `kill-switch open --reason ...` after operator review. The `status`, `open`
+  and `close` commands share durable state with running servers. Closing the
+  switch leaves in-flight requests and existing broker orders in place.
+- **MCP clients.** Read tool results from `structuredContent.data`. The
+  response envelope is always an object matching the advertised output schema.
+
 ### Added
 
-- Authenticated complete-state backup and guarded restoration through public
-  audit APIs and offline `state backup|restore` commands. Restored state blocks
-  new broker writes and closes the live kill switch.
-- Multi-process contention/recovery contracts and packaged SDK/CLI CI checks
-  configured for Linux and Windows. Installation evidence remains separate.
-- Broker/paper qualification procedure and actual CLI/stdio process contracts
-  against stateful mock CPAPI, including persisted tickets, replay and recovery.
-- Independent official Rust MCP SDK contracts against the real stdio process
-  and production HTTP listener, including RS256, schema and scope checks.
-- Native Continue YAML/JSON-import profiles and a public-client Cursor OAuth
-  template. An optional `compat-probe` command checks deployed HTTPS/OAuth with
-  health-only access, bounded I/O and safe summaries without provider API calls.
-
-- Authenticated read-only sidecar network relay and outbound daemon with pooled
-  reverse HTTP, heartbeat/session renewal, reconnect, bounded queues and
-  graceful shutdown. `sidecar serve|run|revoke --settings ...` use standalone
-  enabled settings, stable IDs, distinct environment role tokens and SQLite
-  revocation that persists across restart.
-- Gateway `broker.backend: sidecar_relay` and SDK
-  `GatewayConfig::sidecar_relay(url)`, using `IBKR_RELAY_GATEWAY_TOKEN`. The
-  transport carries 28 typed reads, requires TLS except literal-loopback HTTP
-  tests, and keeps broker login local and manual. It forwards no order writes.
-- Local network/process regressions cover mock CPAPI, MCP stdio, renewal,
-  reconnect, durable revocation, relay restart and SIGTERM. Global workspace
-  coverage is enforced at 90% without source exclusions.
-
-### Fixed
-
-- Client Portal HTTPS always verifies certificates. Remove TLS bypass flags
-  and set `IBKR_CPAPI_LOCAL_CA_FILE` for a private loopback CA if needed.
-  OAuth key discovery and the deployment probe require HTTPS at the transport
-  layer.
-- Failed order completions now await SQLite rollback before returning.
-
-- Require FULL/WAL SQLite settings on each pooled connection and keep audit
-  transactions on their reserved connection. Verify retained audit history in
-  bounded indexed batches instead of loading it completely.
-- Preserve complete CPAPI modification tickets and their original client IDs
-  across restarts; refuse unknown, incompatible or uncertain modifications.
-- Reject foreign order receipts, invalid financial changes and contradictory
-  acknowledgements. Disable automated broker warning confirmations. Preserve
-  pending paper cancellations until a terminal status is known.
-- Require explicit live approval purposes. Legacy and MCP-created approvals
-  remain paper only. `LiveOrderWriter::modify_live` now takes the approved
-  order. The merged ticket must match it before transmission.
-- Reserve kill switch changes for operator commands. Skip broker recovery on
-  emergency controls and keep restored state quarantined from polling.
-- Preserve terminal reconciliation decisions across restarts. Index live
-  usage separately from cancellation receipts. Add an opt-in UTC daily
-  boundary to `LiveSessionLimit` with `reset_daily_utc`.
-- Share account snapshots within polling passes and bound contract lookup
-  concurrency and total time. Require HTTPS outside loopback and refuse
-  Client Portal redirects. Correct the example API prefix.
-- Limit HTTP authorization by peer and authenticated principal. Redact token
-  correlation keys and require at least 32 bytes.
-- Update the locked dependency graph, including SQLx 0.9 and bundled SQLite.
-  Gate publishing on test, package, documentation and security workflows.
-- Refuse bulk/nonpositive/ambiguous CPAPI targets in single-order writes.
-- Accept case-insensitive Bearer schemes and multiple SP separators without
-  changing token signature or claim checks.
-- Forward audit secrets explicitly in Cursor/Continue stdio profiles instead
-  of relying on inherited environment variables.
-
-- OAuth metadata advertises issuer identifiers, omits mistaken issuer-key
-  resource metadata, and publishes canonical absolute path-aware challenges.
-  Missing/malformed bearer credentials are refused before JWKS network access.
-- Stdio client profiles explicitly pass `--config`, preventing silent fallback
-  to default scopes/backend when the ignored `IBKR_CONFIG` variable was used.
-
-- Bind CLI live submission to both the requested account and approved preview;
-  refuse broker status for another account/order before reconciliation changes.
-- Reserve one-use approvals before broker calls; replay completed SDK receipts
-  without repeating writes; preserve ambiguous pending outcomes for recovery.
-- Serialize live account execution, refresh durable limits after reservation,
-  keep paper history separate, and refuse missing or overflowing exposure.
-- Normalize documented Client Portal session, portfolio, contract, market,
-  order and trade wire formats; preserve account scope and broker outcomes.
-  CLI asset-class, currency and exchange filters now apply before unique
-  contract resolution instead of being discarded.
-- Reject nonpositive prices, invalid trailing offsets, currency mismatches and
-  decimal overflow. Verify actual quote timestamps, contract, live status and
-  coherent prices before live execution.
-- Validate MCP argument schemas at runtime, return schema-conformant structured
-  results and distinguish execution refusals from protocol failures.
-- Preserve MCP principal/request/session/scopes and input/output fingerprints
-  in audit, with a durable event recorded before tool execution.
-- Redact sensitive output fields and credential-name aliases at real CLI/MCP
-  boundaries, including nested data and error messages.
-- Bound and isolate HTTP/stdio framing and connection failures; negotiate MCP
-  versions and run broker keepalive/reconciliation on both server transports.
-- Refresh locked dependencies to resolve the reviewed RustSec advisories.
+- Offline `state backup` and `state restore` commands and public Rust audit
+  APIs for complete workflow snapshots. Backups authenticate the data without
+  encrypting it. Restoring closes the live kill switch and blocks new paper
+  and live writes. Restored state remains available for reconciliation.
+- A read-only sidecar relay and outbound daemon with 28 typed operations,
+  bounded queues, session renewal, reconnect and persistent revocation.
+  Use standalone settings for `sidecar serve`, `sidecar run` and
+  `sidecar revoke`. Broker login stays local.
+- The `sidecar_relay` backend and `GatewayConfig::sidecar_relay(url)` use
+  `IBKR_RELAY_GATEWAY_TOKEN`. Relay connections require HTTPS except for
+  HTTP tests on literal loopback addresses.
+- Continue YAML and JSON profiles, a Cursor OAuth template and an optional
+  `compat-probe` command for health-only HTTPS and OAuth checks.
 
 ### Changed
 
-- Live CLI/MCP configuration requires a full `live_trading.limit_policy` whose
-  id matches `live_trading.risk_policy_id`; policy limits are no longer invented.
-- The durable operator commands `kill-switch status|open|close` share SQLite
-  state with running servers. The old order-command `--open-kill-switch` flag
-  is refused; use `kill-switch open --reason ...` after review. Closing does not
-  recall an in-flight request or cancel existing IBKR orders.
-- `--paper-broker local-candidate|client-portal|refusing` selects the paper
-  writer for CLI and MCP. Real paper writes require the Client Portal backend
-  and explicit `paper_trading.enabled/allowed_accounts` deployment settings.
-- MCP consumers must read domain results from `structuredContent.data`; the
-  structured envelope is always an object and matches the output schema.
-- Unimplemented contextual CPAPI capabilities now refuse before networking.
-  Advertised tools and fake fixtures do not establish real broker support.
-  Real paper/live brackets refuse until a broker-native linked adapter exists.
-- YAML `market_data` policy is applied to CLI/MCP reads, recomputing source age
-  and warning/relabeling or refusing stale data. Live execution stays stricter.
+- Select the CLI or MCP paper writer with `--paper-broker`. Client Portal
+  paper writes require the matching backend, `paper_trading.enabled` and an
+  explicit account allowlist.
+- CLI and MCP reads apply the configured `market_data` policy to source
+  timestamps. Live execution checks quote age, contract, live status and
+  price consistency independently.
+- Contract lookups have concurrency and time limits. Polling reuses account
+  snapshots within each pass. Audit verification reads indexed batches of
+  256 events and retains only the requested tail.
+- SQLite connections use WAL and FULL synchronization for persistent state.
+  Workflow and audit transactions keep their reserved connections. Failed
+  order completions wait for rollback before returning.
+- Publishing requires successful Rust, security, documentation and packaged
+  SDK/CLI checks. CI tests the archive on Linux and Windows and enforces
+  at least 90% global workspace line coverage.
 
-### Documentation
+### Fixed
 
-- Document embedded, local and remote integration modes and qualification
-  status per client/transport.
-- Reconcile the single-package architecture, historical phases 001–009,
-  correctness phase 010 and network sidecar phase 011; keep broker, provider and
-  target-host qualification separate from local implementation evidence.
-- Add standalone relay/daemon settings examples and the network operator guide;
-  the old gateway `sidecar:` block is not the new daemon configuration.
-- Update SDK scope, writer selection, policy/kill-switch migration, MCP result
-  shape, testing and production guides; add automated current-document links.
+- Reserve one-use approvals before broker calls, replay completed receipts
+  without duplicate writes and preserve uncertain outcomes across restarts.
+  Live execution is serialized per account and rechecks durable limits.
+- Bind live submissions to the approved preview and requested account.
+  Reject mismatched receipts, contradictory acknowledgements, ambiguous
+  single-order targets and unsupported broker-side bracket orders. Broker
+  warnings require explicit review.
+- Preserve full Client Portal modification tickets, client IDs and terminal
+  reconciliation decisions across restarts. Paper cancellations stay pending
+  until a terminal status is known. Cancellation receipts consume no live
+  submission budget.
+- Reject invalid prices and trailing offsets, currency mismatches, decimal
+  overflow and unknown exposure. Apply asset-class, currency and exchange
+  filters before resolving a unique contract.
+- Normalize Client Portal session, portfolio, contract, market, order and
+  trade responses. Unsupported contextual reads fail before network access.
+- Validate MCP arguments against tool schemas and distinguish tool refusals
+  from protocol errors. Both HTTP and stdio negotiate protocol versions,
+  bound input sizes and run broker keepalive and reconciliation.
+- Cursor and Continue stdio profiles pass `--config` and the audit secret
+  explicitly. OAuth discovery advertises issuer identifiers and absolute,
+  path-aware metadata URLs. Bearer parsing accepts case-insensitive schemes
+  and multiple spaces.
 
+### Security
+
+- Require HTTPS for OAuth key discovery and deployment probes. Reject missing
+  or malformed bearer credentials before fetching keys. Client Portal
+  refuses redirects and requires HTTPS outside loopback.
+- Limit HTTP requests by peer and authenticated principal. Redact credential
+  aliases and nested secrets in CLI and MCP output. Token correlation keys
+  require at least 32 bytes.
+- Record a durable audit event before MCP tool execution and retain principal,
+  request, session, scope and input/output fingerprints.
+- Update dependencies including SQLx 0.9.1, bundled SQLite, JSON parsing and
+  URL handling.
+
+### Validation scope
+
+- Automated checks cover concurrent CLI processes, restart and recovery with
+  mock Client Portal servers, and stdio and HTTP contracts with the official
+  Rust MCP SDK. Authenticated IBKR sessions, external provider sessions and
+  target deployments still require separate qualification.
 
 ## [0.5.2] - 2026-05-26
 
@@ -467,7 +449,9 @@ Initial public release.
   test helpers. It is explicitly unstable and not part of the SDK's
   public API surface.
 
-[Unreleased]: https://github.com/mth-bou/ibkr-agent-gateway/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/mth-bou/ibkr-agent-gateway/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/mth-bou/ibkr-agent-gateway/compare/v0.5.2...v0.6.0
+[0.5.2]: https://github.com/mth-bou/ibkr-agent-gateway/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/mth-bou/ibkr-agent-gateway/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/mth-bou/ibkr-agent-gateway/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/mth-bou/ibkr-agent-gateway/compare/v0.3.0...v0.4.0
