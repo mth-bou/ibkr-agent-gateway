@@ -232,9 +232,69 @@ async fn modify_posts_bounded_changes() -> Result<(), Box<dyn std::error::Error>
         )
         .await?;
     let key = IdempotencyKey::new("modify-key-1")?;
+    let mut approved = limit_order()?;
+    approved.quantity = Quantity::new(Decimal::new(5, 0));
+    approved.limit_price = Some(Money {
+        amount: Decimal::new(125, 0),
+        currency: currency.clone(),
+    });
+    approved.time_in_force = TimeInForce::GoodTillCancelled;
+    let changes = OrderModifyFields {
+        quantity: Some(approved.quantity.clone()),
+        limit_price: None,
+        stop_price: None,
+        time_in_force: None,
+        trailing_amount: None,
+        trailing_percent: None,
+    };
+    let mut same = limit_order()?;
+    same.quantity = approved.quantity.clone();
+    for wrong in [
+        ValidatedOrder {
+            side: OrderSide::Sell,
+            ..same.clone()
+        },
+        ValidatedOrder {
+            contract_id: ContractId::from_static("123"),
+            ..same.clone()
+        },
+        ValidatedOrder {
+            time_in_force: approved.time_in_force,
+            ..same.clone()
+        },
+        ValidatedOrder {
+            symbol: None,
+            ..same.clone()
+        },
+        ValidatedOrder {
+            asset_class: None,
+            ..same.clone()
+        },
+        ValidatedOrder {
+            quantity: Quantity::new(Decimal::ONE),
+            ..same.clone()
+        },
+        ValidatedOrder {
+            limit_price: approved.limit_price.clone(),
+            ..same
+        },
+    ] {
+        let err = writer
+            .modify_live(
+                &wrong,
+                &BrokerOrderId::from_static("1234567890"),
+                &changes,
+                &key,
+            )
+            .await
+            .err()
+            .ok_or("unapproved modification")?;
+        assert_eq!(err.code, ErrorCode::OrderValidationFailed);
+    }
+    assert_eq!(server.received_requests().await.ok_or("requests")?.len(), 1);
     let receipt = writer
         .modify_live(
-            &AccountId::from_static("DU1234567"),
+            &approved,
             &BrokerOrderId::from_static("1234567890"),
             &OrderModifyFields {
                 quantity: Some(Quantity::new(Decimal::new(5, 0))),
@@ -267,7 +327,7 @@ async fn modify_refuses_ambiguous_stop_and_trailing_fields()
     let writer = ClientPortalLiveWriter::new(client(&server)?);
     let error = writer
         .modify_live(
-            &AccountId::from_static("DU1234567"),
+            &limit_order()?,
             &BrokerOrderId::from_static("1234567890"),
             &OrderModifyFields {
                 quantity: None,

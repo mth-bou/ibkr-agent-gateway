@@ -129,7 +129,7 @@ impl ibkr_agent_gateway::testing::orders::LiveOrderWriter for CountingWriter {
     }
     async fn modify_live(
         &self,
-        account: &ibkr_agent_gateway::prelude::AccountId,
+        account: &ibkr_agent_gateway::prelude::ValidatedOrder,
         order: &BrokerOrderId,
         changes: &ibkr_agent_gateway::testing::orders::OrderModifyFields,
         key: &IdempotencyKey,

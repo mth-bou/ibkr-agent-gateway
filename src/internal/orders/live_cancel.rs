@@ -292,7 +292,7 @@ mod tests {
 
         async fn modify_live(
             &self,
-            _account_id: &AccountId,
+            _account_id: &ValidatedOrder,
             _broker_order_id: &BrokerOrderId,
             _changes: &OrderModifyFields,
             _idempotency_key: &IdempotencyKey,

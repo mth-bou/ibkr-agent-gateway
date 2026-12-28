@@ -547,7 +547,7 @@ impl LiveOrderWriter for PendingCancelWriter {
 
     async fn modify_live(
         &self,
-        _account_id: &AccountId,
+        _account_id: &ValidatedOrder,
         _broker_order_id: &BrokerOrderId,
         _changes: &OrderModifyFields,
         _idempotency_key: &IdempotencyKey,
@@ -592,7 +592,7 @@ impl LiveOrderWriter for BlockingFirstWriter {
     }
     async fn modify_live(
         &self,
-        account: &AccountId,
+        account: &ValidatedOrder,
         order: &BrokerOrderId,
         changes: &OrderModifyFields,
         key: &IdempotencyKey,

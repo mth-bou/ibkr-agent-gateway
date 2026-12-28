@@ -164,7 +164,7 @@ async fn assert_restored_broker_writers_refuse_network(store: &SqliteAuditWriter
         live.cancel_live(&order.account_id, &broker_id, &key)
             .await
             .err(),
-        live.modify_live(&order.account_id, &broker_id, &changes, &key)
+        live.modify_live(&order, &broker_id, &changes, &key)
             .await
             .err(),
     ];

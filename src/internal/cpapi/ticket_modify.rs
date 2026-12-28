@@ -62,6 +62,7 @@ pub(super) async fn modify_ticket(
     account: &AccountId,
     broker_order_id: &BrokerOrderId,
     changes: &OrderModifyFields,
+    approved: Option<&ValidatedOrder>,
 ) -> Result<(bool, Option<String>), GatewayError> {
     validate_single_order_target(broker_order_id)?;
     changes.validate()?;
@@ -69,7 +70,7 @@ pub(super) async fn modify_ticket(
     let ticket = store
         .reserve_broker_ticket(client.ticket_namespace(), account, broker_order_id)
         .await?;
-    let (body, updated) = match build_modify_body(&ticket, changes) {
+    let (body, updated) = match build_modify_body(&ticket, changes, approved) {
         Ok(value) => value,
         Err(error) => {
             // Validation failed before networking: restore the original ticket only.
@@ -128,6 +129,7 @@ fn is_confirmed_status(status: &str) -> bool {
 fn build_modify_body(
     original: &BrokerOrderTicket,
     changes: &OrderModifyFields,
+    approved: Option<&ValidatedOrder>,
 ) -> Result<(Value, BrokerOrderTicket), GatewayError> {
     if !changes.has_changes() {
         return Err(invalid_change());
@@ -187,6 +189,22 @@ fn build_modify_body(
     }
     if let Some(tif) = changes.time_in_force {
         order.time_in_force = tif;
+    }
+    if let Some(expected) = approved {
+        // Only local preview metadata may differ from the reserved broker ticket.
+        order.validated_order_id = expected.validated_order_id.clone();
+        order.preview_id = expected.preview_id.clone();
+        order.intent_id = expected.intent_id.clone();
+        order.expires_at = expected.expires_at;
+        order.warnings.clone_from(&expected.warnings);
+        if order != expected {
+            return Err(GatewayError::new(
+                ErrorCode::OrderValidationFailed,
+                "Complete modified ticket differs from the approved preview",
+                false,
+                Some("Approve a fresh preview for the exact target order".to_string()),
+            ));
+        }
     }
     let body = build_submit_body(order, &ticket.client_order_id)?;
     let flat = body

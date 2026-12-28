@@ -98,7 +98,7 @@ pub trait LiveOrderWriter: Send + Sync {
     /// Modifies a previously-submitted live order at the broker.
     async fn modify_live(
         &self,
-        account_id: &AccountId,
+        account_id: &ValidatedOrder,
         broker_order_id: &BrokerOrderId,
         changes: &OrderModifyFields,
         idempotency_key: &IdempotencyKey,
@@ -156,7 +156,7 @@ impl LiveOrderWriter for LocalCandidateLiveWriter {
 
     async fn modify_live(
         &self,
-        _account_id: &AccountId,
+        _account_id: &ValidatedOrder,
         broker_order_id: &BrokerOrderId,
         _changes: &OrderModifyFields,
         _idempotency_key: &IdempotencyKey,
@@ -195,7 +195,7 @@ impl LiveOrderWriter for RefusingLiveWriter {
 
     async fn modify_live(
         &self,
-        _account_id: &AccountId,
+        _account_id: &ValidatedOrder,
         _broker_order_id: &BrokerOrderId,
         _changes: &OrderModifyFields,
         _idempotency_key: &IdempotencyKey,

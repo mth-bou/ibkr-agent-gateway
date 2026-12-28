@@ -305,7 +305,7 @@ impl LiveOrderWriter for FailingAfterParentWriter {
 
     async fn modify_live(
         &self,
-        _account_id: &AccountId,
+        _account_id: &ValidatedOrder,
         broker_order_id: &BrokerOrderId,
         _changes: &OrderModifyFields,
         _idempotency_key: &IdempotencyKey,

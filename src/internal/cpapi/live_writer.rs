@@ -107,7 +107,7 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
 
     async fn modify_live(
         &self,
-        account_id: &AccountId,
+        approved_order: &ValidatedOrder,
         broker_order_id: &BrokerOrderId,
         changes: &OrderModifyFields,
         _idempotency_key: &IdempotencyKey,
@@ -118,9 +118,10 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
         let (accepted, broker_status) = modify_ticket(
             &self.client,
             self.ticket_store.as_ref(),
-            account_id,
+            &approved_order.account_id,
             broker_order_id,
             changes,
+            Some(approved_order),
         )
         .await?;
         Ok(LiveModifyReceipt {
