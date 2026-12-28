@@ -362,72 +362,48 @@ impl SqliteAuditWriter {
         &self,
         request: AuditTailRequest,
     ) -> Result<AuditTail, GatewayError> {
-        let limit = i64::from(request.normalized_limit());
-        let rows = query(
-            "SELECT sequence_id, event_id, payload_json, chain_hash FROM audit_events ORDER BY sequence_id ASC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|err| map_audit_error(err, "tail audit events for verification"))?;
-
-        let mut prev = String::new();
-        let mut records: Vec<AuditTailRecord> = Vec::with_capacity(rows.len());
-        for row in rows {
-            let sequence_id = row
-                .try_get::<i64, _>("sequence_id")
-                .map_err(|err| map_audit_error(err, "decode audit sequence_id"))?;
-            let event_id = row
-                .try_get::<String, _>("event_id")
-                .map_err(|err| map_audit_error(err, "decode audit event_id"))?;
-            let payload_json = row
-                .try_get::<String, _>("payload_json")
-                .map_err(|err| map_audit_error(err, "decode audit payload_json"))?;
-            let stored_chain_hash = row
-                .try_get::<String, _>("chain_hash")
-                .map_err(|err| map_audit_error(err, "decode audit chain_hash"))?;
-
-            let expected =
-                compute_chain_hash(&self.audit_hmac_key, &prev, &event_id, &payload_json)?;
-            if expected != stored_chain_hash {
-                warn!(
-                    target: "audit",
-                    sequence_id,
-                    "audit chain hash mismatch — log may have been tampered with"
-                );
-                return Err(GatewayError::new(
-                    ErrorCode::AuditWriteFailed,
-                    "Audit chain hash mismatch detected",
-                    false,
-                    Some("Investigate the audit storage for tampering".to_string()),
-                ));
-            }
-
-            let event = serde_json::from_str::<AuditEvent>(&payload_json).map_err(|err| {
-                error!(
-                    target: "audit",
-                    error = %err,
-                    sequence_id,
-                    "failed to deserialize audit event"
-                );
+        let limit = request.normalized_limit() as usize;
+        let mut recent = std::collections::VecDeque::with_capacity(limit);
+        let report = self
+            .scan_chain(|sequence_id, payload| {
+                if recent.len() == limit {
+                    recent.pop_front();
+                }
+                recent.push_back((sequence_id, payload));
+            })
+            .await?;
+        if !report.chain_valid {
+            return Err(GatewayError::new(
+                ErrorCode::AuditWriteFailed,
+                "Audit chain hash mismatch detected",
+                false,
+                Some("Investigate the audit storage for tampering".to_string()),
+            ));
+        }
+        let mut events = Vec::with_capacity(recent.len());
+        for (sequence_id, payload) in recent.into_iter().rev() {
+            let event = serde_json::from_str(&payload).map_err(|_| {
                 GatewayError::new(
                     ErrorCode::AuditWriteFailed,
                     "Failed to deserialize audit event",
-                    true,
-                    Some("Inspect local audit storage".to_string()),
+                    false,
+                    None,
                 )
             })?;
-            records.push(AuditTailRecord { sequence_id, event });
-            prev = stored_chain_hash;
+            events.push(AuditTailRecord { sequence_id, event });
         }
-
-        let take = usize::try_from(limit.max(0)).unwrap_or(records.len());
-        records.reverse();
-        records.truncate(take);
-        Ok(AuditTail { events: records })
+        Ok(AuditTail { events })
     }
 
     /// Verifies the entire audit HMAC chain without returning event payloads.
     pub async fn verify_chain(&self) -> Result<AuditChainVerifyReport, GatewayError> {
+        self.scan_chain(|_, _| {}).await
+    }
+
+    async fn scan_chain(
+        &self,
+        mut visit: impl FnMut(i64, String),
+    ) -> Result<AuditChainVerifyReport, GatewayError> {
         let mut tx = self
             .pool
             .begin()
@@ -476,6 +452,7 @@ impl SqliteAuditWriter {
                         first_break_event_id: Some(event_id),
                     });
                 }
+                visit(sequence_id, payload_json);
                 prev = stored_chain_hash;
                 after = Some(sequence_id);
             }

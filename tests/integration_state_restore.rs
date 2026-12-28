@@ -101,10 +101,20 @@ async fn restoration_preserves_approval_reservations_tickets_and_closes_live_con
         .await?;
     assert_eq!(row.try_get::<String, _>(0)?, "{\"complete\":true}");
     assert_eq!(restored.verify_chain().await?.events_scanned, 600);
+    let request = ibkr_agent_gateway::testing::audit::AuditTailRequest::new(10);
+    let tail = restored.tail_verified(request).await?;
+    assert_eq!(
+        tail.events
+            .iter()
+            .map(|record| record.sequence_id)
+            .collect::<Vec<_>>(),
+        (591..=600).rev().collect::<Vec<_>>()
+    );
     assert_restored_broker_writers_refuse_network(&restored).await?;
-    query("UPDATE audit_events SET payload_json='{}' WHERE sequence_id=600")
+    query("UPDATE audit_events SET payload_json='{}' WHERE sequence_id=1")
         .execute(&read_pool)
         .await?;
+    assert!(restored.tail_verified(request).await.is_err());
     assert!(!restored.verify_chain().await?.chain_valid);
     assert!(
         restored
