@@ -1390,25 +1390,66 @@ impl SqliteAuditWriter {
         if self.workflow_writes_blocked().await? {
             return Ok(0);
         }
-        let rows = query(
-            "SELECT payload_json FROM order_idempotency_records WHERE status = ?1 ORDER BY created_at ASC, updated_at ASC",
-        )
-        .bind("submitted")
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|err| map_audit_error(err, "scan completed order idempotency records"))?;
-
-        for row in rows {
-            let payload_json = row
-                .try_get::<String, _>("payload_json")
-                .map_err(|err| map_audit_error(err, "decode idempotency payload_json"))?;
-            let Ok(lifecycle) = serde_json::from_str::<LiveOrderLifecycleRecord>(&payload_json)
-            else {
-                continue;
-            };
-            self.upsert_live_order_pending(&lifecycle).await?;
+        // Typed live completions already update the queue atomically. Replaying
+        // their receipts would resurrect orders retired by reconciliation.
+        loop {
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|e| map_audit_error(e, "begin backlog migration"))?;
+            let rows = query(
+                "SELECT rowid, payload_json, created_at FROM order_idempotency_records
+                WHERE status='submitted' AND workflow_kind IS NULL AND tracking_indexed=0
+                ORDER BY created_at, updated_at, rowid LIMIT 256",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_audit_error(e, "read legacy receipts"))?;
+            for row in &rows {
+                let payload: &str = row
+                    .try_get("payload_json")
+                    .map_err(|e| map_audit_error(e, "decode legacy receipt"))?;
+                let rowid: i64 = row
+                    .try_get("rowid")
+                    .map_err(|e| map_audit_error(e, "decode legacy row"))?;
+                let created: i64 = row
+                    .try_get("created_at")
+                    .map_err(|e| map_audit_error(e, "decode legacy time"))?;
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload)
+                    && value.get("execution_correlation").is_some()
+                    && let Ok(order) = serde_json::from_value::<LiveOrderLifecycleRecord>(value)
+                {
+                    if order.status.is_terminal() {
+                        query("DELETE FROM live_orders_pending WHERE account_id=?1 AND broker_order_id=?2 AND last_polled_at<=?3")
+                        .bind(order.account_id.as_str()).bind(order.broker_order_id.as_str()).bind(created)
+                        .execute(&mut *tx).await.map_err(|e|map_audit_error(e,"retire legacy order"))?;
+                    } else {
+                        query("INSERT INTO live_orders_pending(account_id,broker_order_id,last_status,created_at,last_polled_at)
+                          VALUES(?1,?2,?3,?4,?4) ON CONFLICT(account_id,broker_order_id) DO UPDATE SET last_status=excluded.last_status,last_polled_at=excluded.last_polled_at WHERE last_polled_at<=excluded.last_polled_at")
+                        .bind(order.account_id.as_str()).bind(order.broker_order_id.as_str()).bind(live_status_name(order.status)).bind(created)
+                        .execute(&mut *tx).await.map_err(|e|map_audit_error(e,"track legacy order"))?;
+                    }
+                }
+                query("UPDATE order_idempotency_records SET tracking_indexed=1 WHERE rowid=?1")
+                    .bind(rowid)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| map_audit_error(e, "mark migrated order"))?;
+            }
+            tx.commit()
+                .await
+                .map_err(|e| map_audit_error(e, "commit backlog migration"))?;
+            if rows.len() < 256 {
+                break;
+            }
         }
-        Ok(self.pending_live_orders().await?.len())
+        let count: i64 =
+            sqlx_core::query_scalar::query_scalar("SELECT COUNT(*) FROM live_orders_pending")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| map_audit_error(e, "count pending orders"))?;
+        Ok(usize::try_from(count).unwrap_or(usize::MAX))
     }
 
     /// Counts prior live submit records for server-side live rate limits.
@@ -1589,6 +1630,10 @@ async fn ensure_order_idempotency_columns(pool: &SqlitePool) -> Result<(), Gatew
             "ALTER TABLE order_idempotency_records ADD COLUMN failure_json TEXT",
         ),
         (
+            "tracking_indexed",
+            "ALTER TABLE order_idempotency_records ADD COLUMN tracking_indexed INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
             "workflow_kind",
             "ALTER TABLE order_idempotency_records ADD COLUMN workflow_kind TEXT",
         ),
@@ -1601,6 +1646,16 @@ async fn ensure_order_idempotency_columns(pool: &SqlitePool) -> Result<(), Gatew
         }
     }
 
+    for statement in [
+        "CREATE INDEX IF NOT EXISTS legacy_tracking ON order_idempotency_records(created_at,updated_at) WHERE status='submitted' AND workflow_kind IS NULL AND tracking_indexed=0",
+        "CREATE INDEX IF NOT EXISTS unresolved_receipts ON order_idempotency_records(status,created_at)",
+        "CREATE INDEX IF NOT EXISTS missing_receipt_timestamp ON order_idempotency_records(updated_at) WHERE updated_at IS NULL",
+    ] {
+        query(statement)
+            .execute(pool)
+            .await
+            .map_err(|e| map_audit_error(e, "index order receipts"))?;
+    }
     query("UPDATE order_idempotency_records SET updated_at = created_at WHERE updated_at IS NULL")
         .execute(pool)
         .await

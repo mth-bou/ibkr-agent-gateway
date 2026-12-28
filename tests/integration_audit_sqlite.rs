@@ -215,6 +215,16 @@ async fn live_reconciliation_backlog_and_rate_counts_rebuild_from_idempotency()
     assert_eq!(counts.submitted_in_window, 1);
     assert_eq!(counts.submitted_in_session, 1);
 
+    writer
+        .remove_live_order_pending(&account, &lifecycle.broker_order_id)
+        .await?;
+    for _ in 0..2 {
+        assert_eq!(
+            writer.rebuild_live_order_pending_from_idempotency().await?,
+            0
+        );
+    }
+    writer.upsert_live_order_pending(&lifecycle).await?;
     let terminal_lifecycle = LiveOrderLifecycleRecord {
         status: LiveOrderLifecycleStatus::Cancelled,
         updated_at: OffsetDateTime::now_utc(),
@@ -526,6 +536,10 @@ async fn paper_receipts_never_consume_the_live_session_budget()
     writer
         .insert_order_idempotency(&IdempotencyKey::new("paper-history")?, "hash", &payload)
         .await?;
+    assert_eq!(
+        writer.rebuild_live_order_pending_from_idempotency().await?,
+        0
+    );
     let counts = writer.live_rate_counts(&account, None).await?;
     assert_eq!(counts.submitted_in_session, 0);
     Ok(())
