@@ -154,19 +154,22 @@ async fn result(response: Response, id: u64) -> Result<Value, GatewayError> {
         .ok_or_else(|| failure("MCP probe result was missing"))
 }
 
+fn probe_client() -> reqwest::ClientBuilder {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .https_only(true)
+}
+
 async fn probe(
+    client: Client,
     endpoint: Url,
     issuer: Url,
     token: HeaderValue,
 ) -> Result<ProbeReport, GatewayError> {
     let started = Instant::now();
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()
-        .map_err(|_| failure("Unable to build probe client"))?;
     let request_id = uuid::Uuid::new_v4();
     let initialize = rpc(
         1,
@@ -364,9 +367,15 @@ pub async fn run(
             .map_err(|_| failure("Probe token environment variable is unavailable"))?,
     );
     let token = bearer(&secret)?;
-    let report = tokio::time::timeout(Duration::from_secs(30), probe(endpoint, issuer, token))
-        .await
-        .map_err(|_| failure("MCP probe exceeded the overall deadline"))??;
+    let client = probe_client()
+        .build()
+        .map_err(|_| failure("Unable to build probe client"))?;
+    let report = tokio::time::timeout(
+        Duration::from_secs(30),
+        probe(client, endpoint, issuer, token),
+    )
+    .await
+    .map_err(|_| failure("MCP probe exceeded the overall deadline"))??;
     print_output(
         json,
         "MCP deployment probe passed; external provider qualification remains pending",
@@ -475,7 +484,9 @@ mod tests {
             })
             .mount(&server)
             .await;
+        // Only the in-process wiremock fixture uses cleartext loopback.
         let result = probe(
+            probe_client().https_only(false).build()?,
             Url::parse(&endpoint)?,
             Url::parse("https://issuer.invalid/")?,
             bearer(SECRET)?,
@@ -653,6 +664,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn probe_transport_rejects_cleartext_before_sending_a_request() -> TestResult {
+        let server = MockServer::start().await;
+        let error = probe_client()
+            .build()?
+            .get(server.uri())
+            .send()
+            .await
+            .err()
+            .ok_or("cleartext connection allowed")?;
+        assert!(error.is_builder());
+        assert!(
+            server
+                .received_requests()
+                .await
+                .ok_or("no capture")?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn missing_environment_and_network_errors_remain_safe() -> TestResult {
         let absent = format!("R054_ABSENT_{}", uuid::Uuid::new_v4().simple());
         assert!(
@@ -676,10 +708,11 @@ mod tests {
             .is_err()
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let endpoint = Url::parse(&format!("http://{}/mcp", listener.local_addr()?))?;
+        let endpoint = Url::parse(&format!("https://{}/mcp", listener.local_addr()?))?;
         drop(listener);
         assert!(
             probe(
+                probe_client().build()?,
                 endpoint,
                 Url::parse("https://issuer.invalid/")?,
                 bearer(SECRET)?
