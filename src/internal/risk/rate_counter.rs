@@ -17,12 +17,16 @@ pub async fn apply_live_rate_counters(
         .and_then(|limit| limit.max_session_notional.as_ref())
         .map(|notional| &notional.currency);
     let counts = audit_writer
-        .live_rate_counts_with_session_currency(
+        .session_counts(
             account_id,
             policy
                 .frequency_limit
                 .map(|frequency| frequency.window_seconds),
             session_currency,
+            policy
+                .session_limit
+                .as_ref()
+                .is_some_and(|s| s.reset_daily_utc),
         )
         .await?;
     context.submitted_in_window = counts.submitted_in_window;

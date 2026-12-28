@@ -22,6 +22,9 @@ pub struct LiveFrequencyLimit {
 /// Session limit for live submissions.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LiveSessionLimit {
+    /// Start a new order budget at midnight UTC. Defaults to all retained history.
+    #[serde(default)]
+    pub reset_daily_utc: bool,
     /// Maximum order count in the current session.
     pub max_orders_per_session: u32,
     /// Maximum session notional.

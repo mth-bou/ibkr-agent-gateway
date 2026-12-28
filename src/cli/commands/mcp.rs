@@ -1419,7 +1419,7 @@ async fn execute_tool(
             )?;
             let counts = runtime
                 .audit_writer
-                .live_rate_counts_with_session_currency(
+                .session_counts(
                     &account,
                     policy
                         .frequency_limit
@@ -1429,6 +1429,10 @@ async fn execute_tool(
                         .as_ref()
                         .and_then(|limit| limit.max_session_notional.as_ref())
                         .map(|notional| &notional.currency),
+                    policy
+                        .session_limit
+                        .as_ref()
+                        .is_some_and(|s| s.reset_daily_utc),
                 )
                 .await?;
             Ok(
@@ -3205,6 +3209,7 @@ mod runtime_regression_tests {
                         window_seconds: 60,
                     }),
                     session_limit: Some(LiveSessionLimit {
+                        reset_daily_utc: false,
                         max_orders_per_session: 100,
                         max_session_notional: Some(money(1_000_000)),
                     }),
@@ -4215,6 +4220,7 @@ mod runtime_regression_tests {
             window_seconds: 60,
         });
         policy.session_limit = Some(LiveSessionLimit {
+            reset_daily_utc: false,
             max_orders_per_session: 5,
             max_session_notional: Some(Money {
                 amount: Decimal::from(100),

@@ -19,6 +19,15 @@ must be reversible at runtime through the kill switch.
 7. Confirm audit retention keeps immutable live write events for at least 2555
    days and requires export before purge.
 
+## Session budgets
+
+The default session covers retained receipts across restarts. An operator can
+set `live_trading.limit_policy.session_limit.reset_daily_utc: true` to count
+reservations from midnight UTC. The rolling frequency window continues across
+midnight. A cancellation consumes no submission budget. A modification counts
+as another order. Unknown or incompatible historical exposure blocks bounded
+trading for the affected session.
+
 ## Approval scope
 
 Local `approvals create` defaults to paper. A live decision requires the enabled,

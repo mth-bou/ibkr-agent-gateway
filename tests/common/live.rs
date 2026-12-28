@@ -136,6 +136,7 @@ pub fn live_limit_policy() -> Result<LiveLimitPolicy, GatewayError> {
             window_seconds: 300,
         }),
         session_limit: Some(LiveSessionLimit {
+            reset_daily_utc: false,
             max_orders_per_session: 20,
             max_session_notional: Some(Money {
                 amount: Decimal::new(5_000, 0),

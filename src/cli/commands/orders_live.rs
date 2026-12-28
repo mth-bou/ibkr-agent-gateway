@@ -501,6 +501,7 @@ mod configured_policy_tests {
                 window_seconds: 60,
             }),
             session_limit: Some(LiveSessionLimit {
+                reset_daily_utc: false,
                 max_orders_per_session: 3,
                 max_session_notional: None,
             }),

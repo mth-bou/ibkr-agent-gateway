@@ -622,6 +622,7 @@ async fn bounded_session_refuses_unknown_or_incompatible_historical_live_notiona
             policy_id: "bounded-session".to_string(),
             enabled: true,
             session_limit: Some(LiveSessionLimit {
+                reset_daily_utc: false,
                 max_orders_per_session: 10,
                 max_session_notional: Some(Money {
                     amount: Decimal::from(100),

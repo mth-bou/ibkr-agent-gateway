@@ -88,6 +88,7 @@ live_trading:
   #   allowed_asset_classes: [stock, etf]
   #   frequency_limit: { max_orders: 5, window_seconds: 300 }
   #   session_limit:
+  #     reset_daily_utc: false
   #     max_orders_per_session: 20
   #     max_session_notional: { amount: "5000", currency: USD }
   #   max_price_deviation_bps: 500

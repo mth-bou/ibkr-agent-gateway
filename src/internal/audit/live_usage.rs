@@ -206,6 +206,12 @@ mod tests {
             .live_rate_counts_with_session_currency(&account, Some(300), Some(&usd))
             .await?;
         assert_eq!(counts.submitted_in_session, 300);
+        let daily = db
+            .session_counts(&account, Some(u64::MAX), Some(&usd), true)
+            .await?;
+        assert_eq!(daily.submitted_in_session, 0);
+        assert!(daily.session_notional.is_none());
+        assert_eq!(daily.submitted_in_window, 300);
         assert_eq!(counts.submitted_in_window, 0);
         assert_eq!(
             counts.session_notional.ok_or("total")?.amount,
