@@ -697,15 +697,19 @@ mod tests {
             .await
             .is_err()
         );
-        assert!(
-            run(
-                "http://unsafe.invalid/mcp",
-                "https://issuer.invalid/",
-                &absent,
-                true
-            )
+        let server = MockServer::start().await;
+        let endpoint = format!("{}/mcp", server.uri());
+        let error = run(&endpoint, "https://issuer.invalid/", &absent, true)
             .await
-            .is_err()
+            .err()
+            .ok_or("cleartext probe accepted")?;
+        assert!(error.message.contains("Probe URLs must be HTTPS"));
+        assert!(
+            server
+                .received_requests()
+                .await
+                .ok_or("no capture")?
+                .is_empty()
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = Url::parse(&format!("https://{}/mcp", listener.local_addr()?))?;

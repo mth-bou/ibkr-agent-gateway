@@ -8,6 +8,7 @@ fn deployment_probe_is_standalone_and_refuses_missing_credentials_or_insecure_ur
     let absent = format!("R054_MISSING_{}", uuid::Uuid::new_v4().simple());
     for (endpoint, expected) in [
         ("http://127.0.0.1:1/mcp", "Probe URLs must be HTTPS"),
+        ("http://unsafe.invalid/mcp", "Probe URLs must be HTTPS"),
         (
             "https://example.invalid/mcp",
             "Probe token environment variable is unavailable",
