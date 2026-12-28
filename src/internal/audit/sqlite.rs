@@ -1142,7 +1142,6 @@ impl SqliteAuditWriter {
     ) -> Result<(), GatewayError> {
         let payload_json = serialize_audit_payload(payload, "serialize idempotency payload")?;
         let result_hash = sha256_hex(payload_json.as_bytes());
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let approval_payloads = approvals
             .iter()
             .map(|approval| {
@@ -1164,29 +1163,55 @@ impl SqliteAuditWriter {
             .await
             .map_err(|err| map_audit_error(err, "begin order workflow transaction"))?;
 
-        let row = match query(
-            "SELECT request_hash FROM order_idempotency_records WHERE idempotency_key = ?1",
+        // SQLx queues rollback on Drop. Wait for it before reporting failure so
+        // another connection can immediately inspect or recover the reservation.
+        let result = Self::persist_order_completion(
+            &mut tx,
+            idempotency_key,
+            request_hash,
+            &payload_json,
+            &result_hash,
+            live_lifecycle,
+            approval_payloads,
         )
-        .bind(idempotency_key.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        {
-            Ok(row) => row,
-            Err(error) => {
-                return Err(map_audit_error(
-                    error,
-                    "load order idempotency record for completion",
-                ));
-            }
-        };
+        .await;
 
+        match result {
+            Ok(()) => tx
+                .commit()
+                .await
+                .map_err(|e| map_audit_error(e, "commit order workflow transaction")),
+            Err(error) => {
+                tx.rollback()
+                    .await
+                    .map_err(|e| map_audit_error(e, "roll back order workflow transaction"))?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn persist_order_completion(
+        tx: &mut sqlx_sqlite::SqliteConnection,
+        idempotency_key: &IdempotencyKey,
+        request_hash: &str,
+        payload_json: &str,
+        result_hash: &str,
+        live_lifecycle: Option<&LiveOrderLifecycleRecord>,
+        approval_payloads: Vec<(String, String, String)>,
+    ) -> Result<(), GatewayError> {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let row =
+            query("SELECT request_hash FROM order_idempotency_records WHERE idempotency_key = ?1")
+                .bind(idempotency_key.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|error| {
+                    map_audit_error(error, "load order idempotency record for completion")
+                })?;
         if let Some(row) = row {
-            let stored_hash = match row.try_get::<String, _>("request_hash") {
-                Ok(stored_hash) => stored_hash,
-                Err(error) => {
-                    return Err(map_audit_error(error, "decode idempotency request_hash"));
-                }
-            };
+            let stored_hash: String = row
+                .try_get("request_hash")
+                .map_err(|error| map_audit_error(error, "decode idempotency request_hash"))?;
             if stored_hash != request_hash {
                 return Err(GatewayError::new(
                     ErrorCode::PaperIdempotencyConflict,
@@ -1195,42 +1220,45 @@ impl SqliteAuditWriter {
                     Some("Use a new idempotency key for a different request".to_string()),
                 ));
             }
-            if let Err(error) = query(
-                "UPDATE order_idempotency_records SET usage_count=NULL, result_hash = ?1, payload_json = ?2, status = ?3, updated_at = ?4, failure_json = NULL WHERE idempotency_key = ?5",
+            query(
+                "UPDATE order_idempotency_records
+                 SET usage_count = NULL, result_hash = ?1, payload_json = ?2,
+                     status = 'submitted', updated_at = ?3, failure_json = NULL
+                 WHERE idempotency_key = ?4",
             )
-            .bind(&result_hash)
-            .bind(&payload_json)
-            .bind("submitted")
+            .bind(result_hash)
+            .bind(payload_json)
             .bind(now)
             .bind(idempotency_key.as_str())
             .execute(&mut *tx)
             .await
-            {
-                return Err(map_audit_error(error, "complete order idempotency record"));
-            }
-        } else if let Err(error) = query(
-            "INSERT INTO order_idempotency_records (idempotency_key, request_hash, result_hash, created_at, payload_json, status, updated_at, failure_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
-        )
-        .bind(idempotency_key.as_str())
-        .bind(request_hash)
-        .bind(&result_hash)
-        .bind(now)
-        .bind(&payload_json)
-        .bind("submitted")
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        {
-            return Err(map_audit_error(
-                error,
-                "insert completed order idempotency record",
-            ));
+            .map_err(|error| map_audit_error(error, "complete order idempotency record"))?;
+        } else {
+            query(
+                "INSERT INTO order_idempotency_records
+                 (idempotency_key, request_hash, result_hash, created_at, payload_json,
+                  status, updated_at, failure_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'submitted', ?4, NULL)",
+            )
+            .bind(idempotency_key.as_str())
+            .bind(request_hash)
+            .bind(result_hash)
+            .bind(now)
+            .bind(payload_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_audit_error(error, "insert completed order idempotency record"))?;
         }
 
-        if live_lifecycle.is_some() {
-            query("UPDATE order_idempotency_records SET workflow_kind = 'live' WHERE idempotency_key = ?1").bind(idempotency_key.as_str()).execute(&mut *tx).await.map_err(|err|map_audit_error(err,"classify completed live workflow"))?;
-        }
         if let Some(lifecycle) = live_lifecycle {
+            query(
+                "UPDATE order_idempotency_records SET workflow_kind = 'live'
+                 WHERE idempotency_key = ?1",
+            )
+            .bind(idempotency_key.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_audit_error(err, "classify completed live workflow"))?;
             let live_result = if lifecycle.status.is_terminal() {
                 query("DELETE FROM live_orders_pending WHERE account_id = ?1 AND broker_order_id = ?2")
                     .bind(lifecycle.account_id.as_str())
@@ -1253,13 +1281,11 @@ impl SqliteAuditWriter {
                 .execute(&mut *tx)
                 .await
             };
-            if let Err(error) = live_result {
-                return Err(map_audit_error(error, "update pending live order"));
-            }
+            live_result.map_err(|error| map_audit_error(error, "update pending live order"))?;
         }
 
         for (status, payload, approval_id) in approval_payloads {
-            if let Err(error) = query(
+            query(
                 "UPDATE approval_records SET status = ?1, payload_json = ?2 WHERE approval_id = ?3",
             )
             .bind(status)
@@ -1267,9 +1293,7 @@ impl SqliteAuditWriter {
             .bind(approval_id)
             .execute(&mut *tx)
             .await
-            {
-                return Err(map_audit_error(error, "mark approval consumed"));
-            }
+            .map_err(|error| map_audit_error(error, "mark approval consumed"))?;
         }
 
         query("DELETE FROM live_execution_reservations WHERE idempotency_key = ?1")
@@ -1277,10 +1301,6 @@ impl SqliteAuditWriter {
             .execute(&mut *tx)
             .await
             .map_err(|err| map_audit_error(err, "release completed account reservation"))?;
-
-        if let Err(error) = tx.commit().await {
-            return Err(map_audit_error(error, "commit order workflow transaction"));
-        }
 
         Ok(())
     }

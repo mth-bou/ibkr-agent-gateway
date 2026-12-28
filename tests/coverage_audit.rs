@@ -500,6 +500,16 @@ async fn rejected_receipt_insert_or_update_does_not_partially_commit() -> TestRe
                 .await,
             ErrorCode::AuditWriteFailed,
         );
+        let row = query("SELECT status FROM order_idempotency_records WHERE idempotency_key=?1")
+            .bind(key.as_str())
+            .fetch_optional(&pool)
+            .await?;
+        assert_eq!(
+            row.map(|row| row.try_get::<String, _>("status"))
+                .transpose()?
+                .as_deref(),
+            pending.then_some("pending_writer")
+        );
         query("DROP TRIGGER fail_receipt").execute(&pool).await?;
         writer
             .complete_order_workflow(&key, "hash", &json!({"safe":true}), &[])
@@ -549,6 +559,17 @@ async fn live_completion_failure_keeps_the_order_pending_until_storage_recovers(
             .await,
         ErrorCode::AuditWriteFailed,
     );
+    // Inspect from the independent connection before reusing the writer.
+    let row = query(
+        "SELECT status, result_hash, (SELECT count(*) FROM live_orders_pending) AS tracked
+        FROM order_idempotency_records WHERE idempotency_key=?1",
+    )
+    .bind(key.as_str())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(row.try_get::<String, _>("status")?, "pending_writer");
+    assert!(row.try_get::<Option<String>, _>("result_hash")?.is_none());
+    assert_eq!(row.try_get::<i64, _>("tracked")?, 0);
     query("DROP TRIGGER fail_live").execute(&pool).await?;
     writer
         .complete_live_order_workflow(
