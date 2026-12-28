@@ -47,6 +47,7 @@ impl ClientPortalClient {
         validate_tls_bypass_localhost_only(&base_url, verify_tls)?;
 
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .danger_accept_invalid_certs(!verify_tls)
             .timeout(timeout)
             .connect_timeout(timeout)
@@ -582,12 +583,10 @@ impl ClientPortalClient {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<T, GatewayError> {
-        let mut response = request
-            .send()
-            .await
-            .map_err(map_transport_error)?
-            .error_for_status()
-            .map_err(map_status_error)?;
+        let mut response = request.send().await.map_err(map_transport_error)?;
+        if !response.status().is_success() {
+            return Err(map_status_error(response.status()));
+        }
 
         if response
             .content_length()
@@ -708,8 +707,8 @@ fn map_transport_error(_error: reqwest::Error) -> GatewayError {
     )
 }
 
-fn map_status_error(error: reqwest::Error) -> GatewayError {
-    if error.status().is_some_and(|status| status.as_u16() == 401) {
+fn map_status_error(status: reqwest::StatusCode) -> GatewayError {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
         GatewayError::new(
             ErrorCode::BrokerSessionRequired,
             "Broker session requires manual authentication",
@@ -1067,7 +1066,7 @@ mod read_failure_boundaries {
 
     #[test]
     fn endpoint_rejects_malformed_components_and_nonhierarchical_urls() -> TestResult {
-        let client = ClientPortalClient::new(Url::parse("https://localhost/v1/?old=1#old")?, true)?;
+        let client = ClientPortalClient::new(Url::parse("https://localhost/v1/")?, true)?;
         for segment in [
             "",
             " account",
@@ -1085,8 +1084,18 @@ mod read_failure_boundaries {
             client.endpoint(&["accounts"], &[])?.as_str(),
             "https://localhost/v1/accounts"
         );
-        let opaque = ClientPortalClient::new(Url::parse("mailto:broker@example.com")?, true)?;
-        assert!(opaque.endpoint(&["accounts"], &[]).is_err());
+        for unsafe_base in [
+            "mailto:broker@example.com",
+            "https://localhost/v1/?old=1",
+            "https://localhost/#fragment",
+            "http://broker.example/",
+            "https://user:pass@broker.example/",
+            "ftp://localhost",
+        ] {
+            assert!(ClientPortalClient::new(Url::parse(unsafe_base)?, true).is_err());
+        }
+        ClientPortalClient::new(Url::parse("http://[::1]:5000/")?, false)?;
+
         for size in ["", "days", "1/day", "2;drop"] {
             assert!(normalize_history_size(size).is_err());
         }
@@ -1105,7 +1114,18 @@ mod read_failure_boundaries {
             invalid(client.tickle().await);
             server.reset().await;
         }
-        for status in [403, 500, 503] {
+        Mock::given(path("/iserver/auth/status"))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", "/unexpected"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client.session_status().await.err().map(|e| e.code),
+            Some(ErrorCode::BrokerBackendUnavailable)
+        );
+        assert_eq!(server.received_requests().await.ok_or("requests")?.len(), 1);
+        server.reset().await;
+        for status in [302, 304, 403, 500, 503] {
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(status))
                 .mount(&server)
