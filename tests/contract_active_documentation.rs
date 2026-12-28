@@ -116,7 +116,10 @@ fn publication_depends_on_reusable_validation_workflows() -> Result<(), Box<dyn 
     let (checks, publish) = release
         .split_once("  publish-crates-io:")
         .ok_or("missing publish job")?;
-    for name in ["ci", "security", "docs"] {
+    let docs = std::fs::read_to_string(dir.join("docs-build.yml"))?;
+    assert!(!docs.contains("pages: write") && !docs.contains("id-token: write"));
+    assert!(docs.contains("mdbook build") && docs.contains("default: false"));
+    for name in ["ci", "security", "docs-build"] {
         assert!(checks.contains(&format!("uses: ./.github/workflows/{name}.yml")));
         assert!(
             std::fs::read_to_string(dir.join(format!("{name}.yml")))?.contains("  workflow_call:")

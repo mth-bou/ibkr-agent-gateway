@@ -14,7 +14,7 @@ jobs:
   security:
     uses: ./.github/workflows/security.yml
   documentation:
-    uses: ./.github/workflows/docs.yml
+    uses: ./.github/workflows/docs-build.yml
   publish-crates-io:
     needs: [checks, security, documentation]
     runs-on: ubuntu-latest
