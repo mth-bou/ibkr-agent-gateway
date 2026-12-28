@@ -3231,7 +3231,9 @@ mod runtime_regression_tests {
                         .iter()
                         .map(|scope| (*scope).to_string())
                         .collect(),
-                    token_id_hmac_secret: Some("synthetic-runtime-audit-secret".to_string()),
+                    token_id_hmac_secret: Some(
+                        "synthetic-runtime-audit-secret-synthetic-only-0123456789".to_string(),
+                    ),
                     ..RemoteMcpConfig::default()
                 },
             })

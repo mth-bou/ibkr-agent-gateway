@@ -111,11 +111,11 @@ fn oauth_issuer_config(config: &RemoteMcpConfig) -> Result<OAuthIssuerConfig, Ga
     let token_id_hmac_secret = config
         .token_id_hmac_secret
         .as_deref()
-        .filter(|secret| !secret.trim().is_empty())
+        .filter(|secret| secret.trim().len() >= 32)
         .ok_or_else(|| {
             GatewayError::new(
                 ErrorCode::ConfigInvalid,
-                "Remote MCP token id HMAC secret is not configured",
+                "Remote MCP token id HMAC secret requires at least 32 bytes",
                 false,
                 Some("Configure remote_mcp.token_id_hmac_secret from a secret store".to_string()),
             )

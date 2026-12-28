@@ -32,7 +32,7 @@ pub fn remote_config() -> Result<RemoteMcpConfig, Box<dyn std::error::Error>> {
         rate_limit_max_requests: 120,
         rate_limit_window_seconds: 60,
         max_connections: 64,
-        token_id_hmac_secret: Some("token-id-test-secret".to_string()),
+        token_id_hmac_secret: Some("token-id-test-secret-synthetic-only-0123456789".to_string()),
     })
 }
 
@@ -46,7 +46,7 @@ pub fn oauth_config() -> OAuthIssuerConfig {
         metadata_url: Some(
             "https://issuer.example.com/.well-known/openid-configuration".to_string(),
         ),
-        token_id_hmac_secret: b"token-id-test-secret".to_vec(),
+        token_id_hmac_secret: b"token-id-test-secret-synthetic-only-0123456789".to_vec(),
     }
 }
 

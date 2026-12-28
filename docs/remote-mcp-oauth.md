@@ -17,7 +17,7 @@ Minimum configuration fields:
 - `remote_mcp.audiences`: accepted token audiences/resources
 - `remote_mcp.allowed_scopes`: gateway scopes that may be granted remotely
 - `remote_mcp.token_id_hmac_secret_env`: environment variable containing the
-  deployment secret used to hash token ids for audit correlation
+  deployment secret used to hash token ids for audit correlation (at least 32 random bytes)
 - `remote_mcp.rate_limit_max_requests`: per-client authorization attempts per
   window
 - `remote_mcp.rate_limit_window_seconds`: rate-limit window duration

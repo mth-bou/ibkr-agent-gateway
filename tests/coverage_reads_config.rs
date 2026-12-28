@@ -308,7 +308,7 @@ fn remote_config() -> Result<RemoteMcpConfig, Box<dyn std::error::Error>> {
         jwks_url: Some(Url::parse("https://issuer.example/jwks")?),
         audiences: vec!["resource".to_string()],
         allowed_scopes: vec![HEALTH_READ.to_string()],
-        token_id_hmac_secret: Some("fixture-audit-key".to_string()),
+        token_id_hmac_secret: Some("fixture-audit-key-synthetic-only-0123456789".to_string()),
         ..Default::default()
     })
 }

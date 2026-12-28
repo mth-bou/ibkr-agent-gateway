@@ -41,6 +41,17 @@ fn remote_mcp_missing_token_returns_401() -> Result<(), Box<dyn std::error::Erro
 #[test]
 fn remote_mcp_requires_token_hash_secret_when_enabled() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = remote_oauth::remote_config()?;
+    let secret = config.token_id_hmac_secret.as_deref().ok_or("secret")?;
+    assert!(!format!("{config:?}").contains(secret));
+    assert!(
+        !format!("{:?}", remote_oauth::oauth_config())
+            .contains(&format!("{:?}", secret.as_bytes()))
+    );
+    assert!(
+        !serde_json::to_string(&remote_oauth::oauth_config())?.contains("token_id_hmac_secret")
+    );
+    config.token_id_hmac_secret = Some("x".repeat(31));
+    assert!(validate_remote_mcp_config(&config, true).is_err());
     config.token_id_hmac_secret = None;
 
     let error = validate_remote_mcp_config(&config, true);

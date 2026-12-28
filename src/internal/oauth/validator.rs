@@ -20,7 +20,7 @@ use time::OffsetDateTime;
 type HmacSha256 = Hmac<Sha256>;
 
 /// OAuth issuer validation config.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OAuthIssuerConfig {
     /// Expected issuer.
     pub issuer: String,
@@ -35,7 +35,16 @@ pub struct OAuthIssuerConfig {
     /// Optional authorization server metadata URL.
     pub metadata_url: Option<String>,
     /// HMAC secret used only to hash token ids for audit.
+    #[serde(skip_serializing)]
     pub token_id_hmac_secret: Vec<u8>,
+}
+impl std::fmt::Debug for OAuthIssuerConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthIssuerConfig")
+            .field("token_id_hmac_secret", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 /// JWT claims used by remote MCP authorization.
@@ -115,6 +124,14 @@ pub struct PreparedOAuthVerifier {
 impl PreparedOAuthVerifier {
     /// Prepares issuer config and JWKS key material once for repeated token validation.
     pub fn new(config: OAuthIssuerConfig, jwks: &Jwks) -> Result<Self, GatewayError> {
+        if config.token_id_hmac_secret.len() < 32 {
+            return Err(GatewayError::new(
+                ErrorCode::ConfigInvalid,
+                "OAuth audit key requires at least 32 bytes",
+                false,
+                None,
+            ));
+        }
         let allowed_audiences = config.audiences.iter().cloned().collect();
         let allowed_scopes = config.allowed_scopes.iter().cloned().collect();
         let jwks = PreparedJwks::new(jwks)?;
@@ -455,7 +472,7 @@ mod verifier_boundaries {
             allowed_scopes: vec!["ibkr:health:read".into()],
             clock_skew_seconds: 0,
             metadata_url: None,
-            token_id_hmac_secret: b"fixture-hash".to_vec(),
+            token_id_hmac_secret: b"fixture-hash-synthetic-only-0123456789".to_vec(),
         }
     }
     fn claims() -> serde_json::Value {

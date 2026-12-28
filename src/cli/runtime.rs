@@ -482,7 +482,7 @@ impl LiveTradingConfigFile {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RemoteMcpConfigFile {
     #[serde(default)]
@@ -513,6 +513,14 @@ struct RemoteMcpConfigFile {
     token_id_hmac_secret_env: Option<String>,
     #[serde(default)]
     token_id_hmac_secret: Option<String>,
+}
+impl std::fmt::Debug for RemoteMcpConfigFile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RemoteMcpConfigFile")
+            .field("token_id_hmac_secret", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl RemoteMcpConfigFile {
@@ -846,7 +854,9 @@ mod tests {
             rate_limit_window_seconds: Some(30),
             max_connections: Some(8),
             token_id_hmac_secret_env: None,
-            token_id_hmac_secret: Some("remote-token-hmac-secret".to_string()),
+            token_id_hmac_secret: Some(
+                "remote-token-hmac-secret-synthetic-only-0123456789".to_string(),
+            ),
         }
         .into_remote_mcp_config()?;
 
@@ -854,7 +864,7 @@ mod tests {
         assert_eq!(config.bind_address, "0.0.0.0:8080");
         assert_eq!(
             config.token_id_hmac_secret.as_deref(),
-            Some("remote-token-hmac-secret")
+            Some("remote-token-hmac-secret-synthetic-only-0123456789")
         );
         assert_eq!(config.rate_limit_max_requests, 10);
         assert_eq!(config.rate_limit_window_seconds, 30);
