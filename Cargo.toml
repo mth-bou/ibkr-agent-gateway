@@ -37,6 +37,7 @@ path = "src/bin/ibkr-agent.rs"
 workspace = true
 
 [dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 async-trait.workspace = true
 base64.workspace = true

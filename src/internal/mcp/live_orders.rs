@@ -123,18 +123,8 @@ pub async fn handle_live_submit(
         .backend
         .market_snapshot(&preview_record.validated_order.contract_id)
         .await?;
-    let mut live_limit_context =
+    let live_limit_context =
         live_limit_context_for_order(&preview_record.validated_order, Some(market_snapshot))?;
-    if let Some(policy_id) = context.live_config.risk_policy_id.as_deref() {
-        let live_policy = context.policy_registry.load_policy(policy_id).await?;
-        apply_live_rate_counters(
-            context.audit_writer,
-            &account_id,
-            &live_policy,
-            &mut live_limit_context,
-        )
-        .await?;
-    }
     let mut request = LiveSubmitRequest {
         order: preview_record.validated_order,
         approval,
@@ -353,18 +343,8 @@ pub async fn handle_live_modify(
         .backend
         .market_snapshot(&preview_record.validated_order.contract_id)
         .await?;
-    let mut live_limit_context =
+    let live_limit_context =
         live_limit_context_for_order(&preview_record.validated_order, Some(market_snapshot))?;
-    if let Some(policy_id) = context.live_config.risk_policy_id.as_deref() {
-        let live_policy = context.policy_registry.load_policy(policy_id).await?;
-        apply_live_rate_counters(
-            context.audit_writer,
-            &account_id,
-            &live_policy,
-            &mut live_limit_context,
-        )
-        .await?;
-    }
 
     let mut request = LiveModifyRequest {
         account_id: account_id.clone(),

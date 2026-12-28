@@ -221,14 +221,6 @@ pub async fn handle_live_bracket_submit(
         ApprovalPurpose::LiveBracket,
     )
     .await?;
-    let live_limit_contexts = group_limit_contexts(
-        context.backend,
-        context.audit_writer,
-        &account_id,
-        &context.live_limit_policy,
-        &approved_group.group,
-    )
-    .await?;
     let mut request = LiveGroupSubmitRequest {
         group: approved_group.group,
         idempotency_key: idempotency_key.clone(),
@@ -237,7 +229,7 @@ pub async fn handle_live_bracket_submit(
         kill_switch: context.kill_switch.clone(),
         audit_available: true,
         live_limit_policy: context.live_limit_policy.clone(),
-        live_limit_contexts,
+        live_limit_contexts: Vec::new(),
         migration_checklist: context.migration_checklist.clone(),
     };
     let recovery_context = OrderIdempotencyRecoveryContext {
@@ -521,10 +513,19 @@ async fn group_limit_contexts(
 ) -> Result<Vec<LiveLimitContext>, GatewayError> {
     let mut contexts = Vec::with_capacity(3);
     let mut group_notional: Option<Money> = None;
+    let mut baseline = live_limit_context_for_order(&group.parent, None)?;
+    apply_live_rate_counters(audit_writer, account_id, policy, &mut baseline).await?;
+    let snapshot = backend.market_snapshot(&group.parent.contract_id).await?;
     for order in [&group.parent, &group.take_profit, &group.stop_loss] {
-        let market_snapshot = backend.market_snapshot(&order.contract_id).await?;
-        let mut context = live_limit_context_for_order(order, Some(market_snapshot))?;
-        apply_live_rate_counters(audit_writer, account_id, policy, &mut context).await?;
+        if order.contract_id != group.parent.contract_id {
+            return Err(missing_approval());
+        }
+        let mut context = live_limit_context_for_order(order, Some(snapshot.clone()))?;
+        context.submitted_in_window = baseline.submitted_in_window;
+        context.submitted_in_session = baseline.submitted_in_session;
+        context
+            .session_notional
+            .clone_from(&baseline.session_notional);
         context.submitted_in_window = context
             .submitted_in_window
             .saturating_add(u32::try_from(contexts.len()).unwrap_or(u32::MAX));

@@ -1080,6 +1080,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "config",
+ "futures-util",
  "hmac",
  "jsonschema",
  "libsqlite3-sys",

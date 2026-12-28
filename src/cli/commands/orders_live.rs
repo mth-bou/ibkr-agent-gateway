@@ -78,15 +78,7 @@ pub async fn submit(
         .await?;
     let live_config = live_config_for_invocation(runtime.live_config, gates.enable_live);
     let live_policy = configured_live_limit_policy(&live_config, runtime.live_policy)?;
-    let mut live_limit_context =
-        live_limit_context(&preview_record.validated_order, market_snapshot)?;
-    apply_live_rate_counters(
-        audit_writer,
-        &account_id,
-        &live_policy,
-        &mut live_limit_context,
-    )
-    .await?;
+    let live_limit_context = live_limit_context(&preview_record.validated_order, market_snapshot)?;
     let mut request = LiveSubmitRequest {
         order: preview_record.validated_order,
         approval,

@@ -1143,7 +1143,7 @@ impl SqliteAuditWriter {
                 ));
             }
             if let Err(error) = query(
-                "UPDATE order_idempotency_records SET result_hash = ?1, payload_json = ?2, status = ?3, updated_at = ?4, failure_json = NULL WHERE idempotency_key = ?5",
+                "UPDATE order_idempotency_records SET usage_count=NULL, result_hash = ?1, payload_json = ?2, status = ?3, updated_at = ?4, failure_json = NULL WHERE idempotency_key = ?5",
             )
             .bind(&result_hash)
             .bind(&payload_json)
@@ -1263,7 +1263,7 @@ impl SqliteAuditWriter {
                 ));
             }
             query(
-                "UPDATE order_idempotency_records SET result_hash = ?1, payload_json = ?2, status = ?3, updated_at = ?4, failure_json = NULL WHERE idempotency_key = ?5",
+                "UPDATE order_idempotency_records SET usage_count=NULL, result_hash = ?1, payload_json = ?2, status = ?3, updated_at = ?4, failure_json = NULL WHERE idempotency_key = ?5",
             )
             .bind(result_hash)
             .bind(payload_json)
@@ -1474,118 +1474,9 @@ impl SqliteAuditWriter {
         window_seconds: Option<u64>,
         session_currency: Option<&CurrencyCode>,
     ) -> Result<LiveRateCounts, GatewayError> {
-        let rows = query(
-            "SELECT created_at, payload_json, workflow_kind,operation FROM order_idempotency_records WHERE status = ?1 ORDER BY created_at ASC",
-        )
-        .bind("submitted")
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|err| map_audit_error(err, "scan live order rate counters"))?;
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        let window_start =
-            window_seconds.and_then(|seconds| i64::try_from(seconds).ok().map(|s| now - s));
-        let mut counts = LiveRateCounts::default();
-        for row in rows {
-            let created_at = row
-                .try_get::<i64, _>("created_at")
-                .map_err(|err| map_audit_error(err, "decode idempotency created_at"))?;
-            let payload_json = row
-                .try_get::<String, _>("payload_json")
-                .map_err(|err| map_audit_error(err, "decode idempotency payload_json"))?;
-            let kind: Option<String> = row
-                .try_get("workflow_kind")
-                .map_err(|err| map_audit_error(err, "decode workflow kind"))?;
-            let operation: Option<String> = row
-                .try_get("operation")
-                .map_err(|e| map_audit_error(e, "read operation"))?;
-            if operation.as_deref() == Some("cancel") {
-                continue;
-            }
-            let payload: serde_json::Value = serde_json::from_str(&payload_json).map_err(|_| {
-                GatewayError::new(
-                    ErrorCode::AuditWriteFailed,
-                    "Invalid historical workflow payload",
-                    false,
-                    None,
-                )
-            })?;
-            if kind.as_deref() == Some("paper")
-                || (kind.is_none() && payload.get("execution_correlation").is_none())
-            {
-                continue;
-            }
-            if let Ok(group) = serde_json::from_value::<crate::internal::domain::OrderGroupLifecycle>(
-                payload.clone(),
-            ) {
-                if group.account_id == *account_id {
-                    if session_currency.is_some() {
-                        return Err(GatewayError::new(
-                            ErrorCode::LiveLimitRefused,
-                            "Grouped historical live notional cannot be reconstructed",
-                            false,
-                            Some(
-                                "Reconcile group exposure before bounded live trading".to_string(),
-                            ),
-                        ));
-                    }
-                    let count = u32::try_from(group.broker_order_ids.len()).unwrap_or(u32::MAX);
-                    counts.submitted_in_session = counts.submitted_in_session.saturating_add(count);
-                    if window_start.is_none_or(|start| created_at >= start) {
-                        counts.submitted_in_window =
-                            counts.submitted_in_window.saturating_add(count);
-                    }
-                }
-                continue;
-            }
-            let Ok(lifecycle) = serde_json::from_str::<LiveOrderLifecycleRecord>(&payload_json)
-            else {
-                continue;
-            };
-            if (operation.is_none() && lifecycle.status == LiveOrderLifecycleStatus::PendingCancel)
-                || lifecycle.account_id != *account_id
-                || !counts_as_live_submit(lifecycle.status)
-            {
-                continue;
-            }
-            counts.submitted_in_session = counts.submitted_in_session.saturating_add(1);
-            if let Some(currency) = session_currency {
-                let Some(notional) = lifecycle.notional.filter(|notional| {
-                    &notional.currency == currency && notional.amount >= rust_decimal::Decimal::ZERO
-                }) else {
-                    return Err(GatewayError::new(
-                        ErrorCode::LiveLimitRefused,
-                        "Historical live exposure cannot be established in the session limit currency",
-                        false,
-                        Some(
-                            "Reconcile historical exposure before bounded live trading".to_string(),
-                        ),
-                    ));
-                };
-                add_session_notional(&mut counts, notional)?;
-            }
-            if window_start.is_none_or(|start| created_at >= start) {
-                counts.submitted_in_window = counts.submitted_in_window.saturating_add(1);
-            }
-        }
-        Ok(counts)
+        self.session_counts(account_id, window_seconds, session_currency, false)
+            .await
     }
-}
-
-fn add_session_notional(counts: &mut LiveRateCounts, notional: Money) -> Result<(), GatewayError> {
-    match &mut counts.session_notional {
-        Some(total) => {
-            total.amount = total.amount.checked_add(notional.amount).ok_or_else(|| {
-                GatewayError::new(
-                    ErrorCode::LiveLimitRefused,
-                    "Historical live notional exceeds decimal range",
-                    false,
-                    None,
-                )
-            })?
-        }
-        None => counts.session_notional = Some(notional),
-    }
-    Ok(())
 }
 
 fn decode_recovery_context(
@@ -1648,6 +1539,22 @@ async fn ensure_order_idempotency_columns(pool: &SqlitePool) -> Result<(), Gatew
             "ALTER TABLE order_idempotency_records ADD COLUMN tracking_indexed INTEGER NOT NULL DEFAULT 0",
         ),
         (
+            "usage_count",
+            "ALTER TABLE order_idempotency_records ADD COLUMN usage_count INTEGER",
+        ),
+        (
+            "usage_account",
+            "ALTER TABLE order_idempotency_records ADD COLUMN usage_account TEXT",
+        ),
+        (
+            "usage_amount",
+            "ALTER TABLE order_idempotency_records ADD COLUMN usage_amount TEXT",
+        ),
+        (
+            "usage_currency",
+            "ALTER TABLE order_idempotency_records ADD COLUMN usage_currency TEXT",
+        ),
+        (
             "operation",
             "ALTER TABLE order_idempotency_records ADD COLUMN operation TEXT",
         ),
@@ -1665,6 +1572,8 @@ async fn ensure_order_idempotency_columns(pool: &SqlitePool) -> Result<(), Gatew
     }
 
     for statement in [
+        "CREATE INDEX IF NOT EXISTS unindexed_usage ON order_idempotency_records(usage_count) WHERE status='submitted' AND usage_count IS NULL",
+        "CREATE INDEX IF NOT EXISTS live_usage ON order_idempotency_records(usage_account,created_at,usage_count,usage_currency,usage_amount) WHERE status='submitted' AND usage_count>0",
         "CREATE INDEX IF NOT EXISTS legacy_tracking ON order_idempotency_records(created_at,updated_at) WHERE status='submitted' AND workflow_kind IS NULL AND tracking_indexed=0",
         "CREATE INDEX IF NOT EXISTS unresolved_receipts ON order_idempotency_records(status,created_at)",
         "CREATE INDEX IF NOT EXISTS missing_receipt_timestamp ON order_idempotency_records(updated_at) WHERE updated_at IS NULL",
@@ -1797,16 +1706,6 @@ fn parse_live_status(status: &str) -> Result<LiveOrderLifecycleStatus, GatewayEr
             Some("Inspect local live order reconciliation storage".to_string()),
         )),
     }
-}
-
-const fn counts_as_live_submit(status: LiveOrderLifecycleStatus) -> bool {
-    matches!(
-        status,
-        LiveOrderLifecycleStatus::Submitted
-            | LiveOrderLifecycleStatus::Open
-            | LiveOrderLifecycleStatus::PendingCancel
-            | LiveOrderLifecycleStatus::Filled
-    )
 }
 
 pub(super) fn map_audit_error(error: SqlxError, operation: &str) -> GatewayError {

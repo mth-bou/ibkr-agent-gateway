@@ -4,6 +4,7 @@ pub mod account_hash;
 pub(crate) mod broker_ticket;
 pub mod event;
 pub mod export;
+mod live_usage;
 pub mod query;
 pub mod recorder;
 pub mod redaction;
