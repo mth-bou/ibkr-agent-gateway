@@ -1,12 +1,6 @@
 //! Client Portal Gateway live writer adapter.
 //!
-//! Implements [`LiveOrderWriter`] against the Client Portal Web API order
-//! placement endpoints. The adapter handles the IBKR reply-chain protocol:
-//! `POST /iserver/account/{accountId}/orders` may return either an order id
-//! or a list of reply messages requiring confirmation, in which case the
-//! adapter posts `POST /iserver/reply/{replyId}` with `{"confirmed": true}`
-//! up to a bounded number of rounds and surfaces the final broker-generated
-//! order id.
+//! Single-order placement never acknowledges broker precautions automatically.
 
 use super::client::ClientPortalClient;
 use super::ticket_modify::{block_ticket, modify_ticket, remember_submit};
@@ -23,14 +17,11 @@ use async_trait::async_trait;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
 
-const DEFAULT_MAX_REPLY_ROUNDS: usize = 5;
-
 /// Live order writer backed by a Client Portal Gateway.
 #[derive(Clone)]
 pub struct ClientPortalLiveWriter {
     client: ClientPortalClient,
     ticket_store: Option<SqliteAuditWriter>,
-    max_reply_rounds: usize,
 }
 
 impl ClientPortalLiveWriter {
@@ -41,26 +32,12 @@ impl ClientPortalLiveWriter {
         self
     }
 
-    /// Creates a writer with the default reply-chain depth.
+    /// Creates a writer without ticket persistence.
     #[must_use]
     pub const fn new(client: ClientPortalClient) -> Self {
         Self {
             client,
             ticket_store: None,
-            max_reply_rounds: DEFAULT_MAX_REPLY_ROUNDS,
-        }
-    }
-
-    /// Creates a writer with a custom reply-chain depth.
-    #[must_use]
-    pub const fn with_max_reply_rounds(
-        client: ClientPortalClient,
-        max_reply_rounds: usize,
-    ) -> Self {
-        Self {
-            client,
-            ticket_store: None,
-            max_reply_rounds,
         }
     }
 }
@@ -77,39 +54,21 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
         }
         let body = build_submit_body(order, idempotency_key)?;
         let path = ["iserver", "account", order.account_id.as_str(), "orders"];
-        let mut response: Value = self.client.post_json(&path, &body).await?;
-
-        for confirmations in 0..=self.max_reply_rounds {
-            match interpret_submit_response(&response)? {
-                SubmitOutcome::Placed {
-                    broker_order_id,
-                    broker_status,
-                } => {
-                    remember_submit(
-                        &self.client,
-                        self.ticket_store.as_ref(),
-                        order,
-                        idempotency_key,
-                        &broker_order_id,
-                        broker_status.as_deref(),
-                    )
-                    .await?;
-                    return Ok(LiveSubmitReceipt {
-                        broker_order_id,
-                        broker_status,
-                    });
-                }
-                SubmitOutcome::Reply { reply_id } => {
-                    if confirmations == self.max_reply_rounds {
-                        return Err(too_many_replies());
-                    }
-                    let reply_path = ["iserver", "reply", &reply_id];
-                    let confirm = serde_json::json!({ "confirmed": true });
-                    response = self.client.post_json(&reply_path, &confirm).await?;
-                }
-            }
-        }
-        Err(too_many_replies())
+        let response: Value = self.client.post_json(&path, &body).await?;
+        let (broker_order_id, broker_status) = interpret_submit_response(&response)?;
+        remember_submit(
+            &self.client,
+            self.ticket_store.as_ref(),
+            order,
+            idempotency_key,
+            &broker_order_id,
+            broker_status.as_deref(),
+        )
+        .await?;
+        Ok(LiveSubmitReceipt {
+            broker_order_id,
+            broker_status,
+        })
     }
 
     async fn cancel_live(
@@ -172,44 +131,31 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
     }
 }
 
-pub(super) enum SubmitOutcome {
-    Placed {
-        broker_order_id: BrokerOrderId,
-        broker_status: Option<String>,
-    },
-    Reply {
-        reply_id: String,
-    },
-}
-
-pub(super) fn interpret_submit_response(response: &Value) -> Result<SubmitOutcome, GatewayError> {
-    let array = response.as_array().ok_or_else(invalid_response)?;
-    let first = array.first().ok_or_else(empty_response)?;
-    let object = first.as_object().ok_or_else(invalid_response)?;
-    if let Some(broker_order_id) = read_broker_order_id(object) {
-        let broker_status = object
-            .get("order_status")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        return Ok(SubmitOutcome::Placed {
-            broker_order_id,
-            broker_status,
-        });
-    }
-    if let Some(reply_id) = object.get("id").and_then(Value::as_str) {
-        return Ok(SubmitOutcome::Reply {
-            reply_id: reply_id.to_string(),
-        });
-    }
-    if let Some(error_message) = object.get("error").and_then(Value::as_str) {
+pub(super) fn interpret_submit_response(
+    response: &Value,
+) -> Result<(BrokerOrderId, Option<String>), GatewayError> {
+    let [single] = response.as_array().ok_or_else(invalid_response)?.as_slice() else {
+        return Err(invalid_response());
+    };
+    let object = single.as_object().ok_or_else(invalid_response)?;
+    if ["id", "message", "messageIds", "error"]
+        .iter()
+        .any(|key| object.contains_key(*key))
+    {
         return Err(GatewayError::new(
             ErrorCode::BrokerResponseInvalid,
-            format!("Broker rejected live submit: {error_message}"),
+            "Broker returned a warning or rejection. No confirmation sent",
             false,
-            Some("Inspect broker response and adjust the order".to_string()),
+            Some("Review the order and reconcile broker state before retrying".to_string()),
         ));
     }
-    Err(invalid_response())
+    let id = read_broker_order_id(object).ok_or_else(invalid_response)?;
+    validate_single_order_target(&id).map_err(|_| invalid_response())?;
+    let status = object
+        .get("order_status")
+        .map(|v| v.as_str().map(str::to_owned).ok_or_else(invalid_response))
+        .transpose()?;
+    Ok((id, status))
 }
 
 pub(super) fn read_broker_order_id(object: &Map<String, Value>) -> Option<BrokerOrderId> {
@@ -406,24 +352,6 @@ pub(super) fn invalid_response() -> GatewayError {
         "Client Portal Gateway returned an unsupported order response",
         true,
         Some("Inspect broker response safely".to_string()),
-    )
-}
-
-fn empty_response() -> GatewayError {
-    GatewayError::new(
-        ErrorCode::BrokerResponseInvalid,
-        "Client Portal Gateway returned an empty order response",
-        true,
-        Some("Inspect broker response safely".to_string()),
-    )
-}
-
-pub(super) fn too_many_replies() -> GatewayError {
-    GatewayError::new(
-        ErrorCode::BrokerResponseInvalid,
-        "Client Portal Gateway reply chain exceeded the configured limit",
-        false,
-        Some("Review broker warnings before resubmitting".to_string()),
     )
 }
 

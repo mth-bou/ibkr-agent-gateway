@@ -68,7 +68,7 @@ Implemented surfaces include:
   limits, server-side rate counters, lifecycle reconciliation, and
   paper-to-live checklist checks;
 - ✅ pluggable paper/live writers with bundled Client Portal adapters and
-  IBKR reply-chain handling, plus simulated and refusing writers;
+  refusal of automatic IBKR warning confirmations, plus simulated and refusing writers;
 - ✅ an authenticated read-only network sidecar with outbound long polling,
   renewal/reconnect and durable revocation, exercised locally with running
   services and mock CPAPI.

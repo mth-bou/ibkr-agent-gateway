@@ -7,8 +7,8 @@
 
 use super::client::ClientPortalClient;
 use super::live_writer::{
-    SubmitOutcome, build_submit_body, interpret_cancel_response, interpret_submit_response,
-    too_many_replies, validate_single_order_target,
+    build_submit_body, interpret_cancel_response, interpret_submit_response,
+    validate_single_order_target,
 };
 use super::ticket_modify::{block_ticket, modify_ticket, remember_submit};
 use crate::internal::audit::SqliteAuditWriter;
@@ -21,8 +21,6 @@ use crate::internal::orders::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-const DEFAULT_MAX_REPLY_ROUNDS: usize = 5;
 
 /// Paper submit response mapped from a broker adapter.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -45,7 +43,6 @@ pub struct ClientPortalPaperCancelResponse {
 pub struct ClientPortalPaperWriter {
     client: ClientPortalClient,
     ticket_store: Option<SqliteAuditWriter>,
-    max_reply_rounds: usize,
     paper_config: PaperTradingConfig,
 }
 
@@ -64,19 +61,6 @@ impl ClientPortalPaperWriter {
         Self {
             client,
             ticket_store: None,
-            max_reply_rounds: DEFAULT_MAX_REPLY_ROUNDS,
-            paper_config: PaperTradingConfig::default(),
-        }
-    }
-
-    /// Creates an unauthorized writer with a custom reply-chain depth.
-    /// Apply [`Self::with_paper_config`] before any paper operation.
-    #[must_use]
-    pub fn with_max_reply_rounds(client: ClientPortalClient, max_reply_rounds: usize) -> Self {
-        Self {
-            client,
-            ticket_store: None,
-            max_reply_rounds,
             paper_config: PaperTradingConfig::default(),
         }
     }
@@ -87,7 +71,6 @@ impl ClientPortalPaperWriter {
         Self {
             client,
             ticket_store: None,
-            max_reply_rounds: DEFAULT_MAX_REPLY_ROUNDS,
             paper_config,
         }
     }
@@ -137,39 +120,21 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
         self.validate_account(&order.account_id)?;
         let body = build_submit_body(order, idempotency_key)?;
         let path = ["iserver", "account", order.account_id.as_str(), "orders"];
-        let mut response: Value = self.client.post_json(&path, &body).await?;
-
-        for confirmations in 0..=self.max_reply_rounds {
-            match interpret_submit_response(&response)? {
-                SubmitOutcome::Placed {
-                    broker_order_id,
-                    broker_status,
-                } => {
-                    remember_submit(
-                        &self.client,
-                        self.ticket_store.as_ref(),
-                        order,
-                        idempotency_key,
-                        &broker_order_id,
-                        broker_status.as_deref(),
-                    )
-                    .await?;
-                    return Ok(PaperSubmitReceipt {
-                        broker_order_id,
-                        broker_status,
-                    });
-                }
-                SubmitOutcome::Reply { reply_id } => {
-                    if confirmations == self.max_reply_rounds {
-                        return Err(too_many_replies());
-                    }
-                    let reply_path = ["iserver", "reply", &reply_id];
-                    let confirm = serde_json::json!({ "confirmed": true });
-                    response = self.client.post_json(&reply_path, &confirm).await?;
-                }
-            }
-        }
-        Err(too_many_replies())
+        let response: Value = self.client.post_json(&path, &body).await?;
+        let (broker_order_id, broker_status) = interpret_submit_response(&response)?;
+        remember_submit(
+            &self.client,
+            self.ticket_store.as_ref(),
+            order,
+            idempotency_key,
+            &broker_order_id,
+            broker_status.as_deref(),
+        )
+        .await?;
+        Ok(PaperSubmitReceipt {
+            broker_order_id,
+            broker_status,
+        })
     }
 
     async fn cancel_paper(

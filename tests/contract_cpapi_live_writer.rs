@@ -1,6 +1,6 @@
 //! Contract tests for [`ClientPortalLiveWriter`] against a mocked Client
-//! Portal Gateway. Covers the happy path, the reply-chain protocol, the
-//! reply-chain depth limit, market-order refusal, missing-limit refusal,
+//! Portal Gateway. Covers the happy path, broker warning refusal, the
+//! market-order refusal, missing-limit refusal,
 //! and cancel-response parsing.
 
 use ibkr_agent_gateway::testing::cpapi::{ClientPortalClient, ClientPortalLiveWriter};
@@ -111,72 +111,47 @@ async fn submit_accepts_numeric_order_id() -> Result<(), Box<dyn std::error::Err
 }
 
 #[tokio::test]
-async fn submit_follows_reply_chain_to_confirmation() -> Result<(), Box<dyn std::error::Error>> {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/iserver/account/DU1234567/orders"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            {
-                "id": "reply-1",
-                "message": ["The price exceeds the daily NAV percentage limit"],
-                "isSuppressed": false
-            }
-        ])))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/iserver/reply/reply-1"))
-        .and(body_partial_json(json!({ "confirmed": true })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            { "order_id": "999", "order_status": "Submitted" }
-        ])))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let writer = ClientPortalLiveWriter::new(client(&server)?);
-    let order = limit_order()?;
-    let key = IdempotencyKey::new("idem-reply")?;
-    let receipt = writer.submit_live(&order, &key).await?;
-    assert_eq!(receipt.broker_order_id.as_str(), "999");
-    Ok(())
-}
-
-#[tokio::test]
-async fn submit_refuses_when_reply_chain_exceeds_limit() -> Result<(), Box<dyn std::error::Error>> {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/iserver/account/DU1234567/orders"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            { "id": "reply-a", "message": ["w1"], "isSuppressed": false }
-        ])))
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/iserver/reply/reply-a"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            { "id": "reply-b", "message": ["w2"], "isSuppressed": false }
-        ])))
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/iserver/reply/reply-b"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            { "id": "reply-c", "message": ["w3"], "isSuppressed": false }
-        ])))
-        .expect(0)
-        .mount(&server)
-        .await;
-
-    let writer = ClientPortalLiveWriter::with_max_reply_rounds(client(&server)?, 1);
-    let order = limit_order()?;
-    let key = IdempotencyKey::new("idem-loop")?;
-    let result = writer.submit_live(&order, &key).await;
-    let Err(error) = result else {
-        return Err("reply chain depth limit must refuse".into());
+async fn single_order_never_confirms_or_accepts_ambiguous_responses()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{
+        config::PaperTradingConfig, cpapi::ClientPortalPaperWriter, orders::PaperOrderWriter,
     };
-    assert_eq!(error.code, ErrorCode::BrokerResponseInvalid);
+    for body in [
+        json!([{"id":"warning","message":["warning"],"messageIds":["o163"]}]),
+        json!([{"id":"warning"}]),
+        json!([{"id":"warning","order_id":"123"}]),
+        json!([{"error":"rejected","order_id":"123"}]),
+        json!([{"order_id":"123"},{"id":"warning"}]),
+        json!([{"order_id":"123","messageIds":["o163"]}]),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/iserver/account/DU1234567/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let key = IdempotencyKey::new("warning")?;
+        let live = ClientPortalLiveWriter::new(client(&server)?);
+        let paper = ClientPortalPaperWriter::with_config(
+            client(&server)?,
+            PaperTradingConfig {
+                enabled: true,
+                allowed_accounts: vec![AccountId::from_static("DU1234567")],
+            },
+        );
+        let order = limit_order()?;
+        for err in [
+            live.submit_live(&order, &key).await.err(),
+            paper.submit_paper(&order, &key).await.err(),
+        ] {
+            assert_eq!(
+                err.ok_or("unexpected acceptance")?.code,
+                ErrorCode::BrokerResponseInvalid
+            );
+        }
+        assert_eq!(server.received_requests().await.ok_or("requests")?.len(), 2);
+    }
     Ok(())
 }
 
@@ -421,7 +396,7 @@ async fn submit_serializes_decimal_quantity_and_price_as_numbers()
 }
 
 #[tokio::test]
-async fn submit_surfaces_broker_error_response_with_explicit_error_field()
+async fn submit_rejects_broker_errors_without_echoing_untrusted_text()
 -> Result<(), Box<dyn std::error::Error>> {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -440,81 +415,9 @@ async fn submit_surfaces_broker_error_response_with_explicit_error_field()
         return Err("broker error field must surface".into());
     };
     assert_eq!(error.code, ErrorCode::BrokerResponseInvalid);
-    assert!(error.message.contains("off-hours"));
+    assert!(!error.message.contains("off-hours"));
+    assert!(error.message.contains("rejection"));
     let _: Value = json!({});
-    Ok(())
-}
-
-#[tokio::test]
-async fn live_reply_limit_counts_confirmations_and_accepts_the_final_acknowledgement()
--> Result<(), Box<dyn std::error::Error>> {
-    for max in [0, 1] {
-        let server = MockServer::start().await;
-        let initial = if max == 0 {
-            json!([{"order_id":"123", "order_status":"Submitted"}])
-        } else {
-            json!([{"id":"warning"}])
-        };
-        Mock::given(method("POST"))
-            .and(path("/iserver/account/DU1234567/orders"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(initial))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/iserver/reply/warning"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!([{"order_id":"123", "order_status":"Submitted"}])),
-            )
-            .expect(max as u64)
-            .mount(&server)
-            .await;
-        let writer = ClientPortalLiveWriter::with_max_reply_rounds(client(&server)?, max);
-        assert_eq!(
-            writer
-                .submit_live(&limit_order()?, &IdempotencyKey::new("reply-bound")?)
-                .await?
-                .broker_order_id
-                .as_str(),
-            "123"
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn paper_reply_limit_never_confirms_beyond_the_configured_count()
--> Result<(), Box<dyn std::error::Error>> {
-    use ibkr_agent_gateway::testing::{
-        config::PaperTradingConfig, cpapi::ClientPortalPaperWriter, orders::PaperOrderWriter,
-    };
-    for max in [0, 1] {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/iserver/account/DU1234567/orders"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"id":"warning"}])))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/iserver/reply/warning"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"id":"warning"}])))
-            .expect(max as u64)
-            .mount(&server)
-            .await;
-        let writer = ClientPortalPaperWriter::with_max_reply_rounds(client(&server)?, max)
-            .with_paper_config(PaperTradingConfig {
-                enabled: true,
-                allowed_accounts: vec![AccountId::from_static("DU1234567")],
-            });
-        assert!(
-            writer
-                .submit_paper(&limit_order()?, &IdempotencyKey::new("reply-bound")?)
-                .await
-                .is_err()
-        );
-    }
     Ok(())
 }
 
