@@ -47,6 +47,11 @@ impl IbkrBackend for PolicyBackend {
     ) -> BackendResult<Vec<HistoricalBar>> {
         self.inner.historical_bars(request).await
     }
+    /// Whether a status lookup already fetches the complete account order list.
+    fn prefers_order_snapshot(&self) -> bool {
+        self.inner.prefers_order_snapshot()
+    }
+
     async fn orders(&self, account_id: &AccountId) -> BackendResult<Vec<ReadOnlyOrderRecord>> {
         self.inner.orders(account_id).await
     }

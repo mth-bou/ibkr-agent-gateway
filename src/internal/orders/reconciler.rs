@@ -47,9 +47,10 @@ pub async fn reconcile_live_orders_once(
         ..LiveOrderReconciliationReport::default()
     };
 
+    let mut lookup = super::snapshot::OrderLookup::new(backend, false);
     for pending_order in pending {
-        let broker_order = match backend
-            .order_status(
+        let broker_order = match lookup
+            .find(
                 &pending_order.account_id,
                 pending_order.broker_order_id.as_str(),
             )
@@ -183,12 +184,18 @@ mod tests {
         };
         writer.upsert_live_order_pending(&lifecycle).await?;
 
+        let second = LiveOrderLifecycleRecord {
+            broker_order_id: BrokerOrderId::from_static("broker-2"),
+            ..lifecycle.clone()
+        };
+        writer.upsert_live_order_pending(&second).await?;
         let backend = StaticOrderBackend::new(ReadOnlyOrderStatus::Filled);
         let report = reconcile_live_orders_once(&writer, &backend).await?;
 
-        assert_eq!(report.scanned, 1);
-        assert_eq!(report.transitions, 1);
-        assert_eq!(report.completed, 1);
+        assert_eq!(report.scanned, 2);
+        assert_eq!(report.transitions, 2);
+        assert_eq!(report.completed, 2);
+        assert_eq!(backend.reads.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert!(writer.pending_live_orders().await?.is_empty());
         let tail = writer.tail(AuditTailRequest::new(1)).await?;
         assert_eq!(
@@ -246,6 +253,7 @@ mod tests {
                     status: ReadOnlyOrderStatus::Filled,
                     response_account: Some(AccountId::from_static("DU1234567")),
                     response_order: Some(BrokerOrderId::from_static("broker-1")),
+                    reads: Default::default(),
                 },
             )
             .await?;
@@ -272,6 +280,7 @@ mod tests {
         status: ReadOnlyOrderStatus,
         response_account: Option<AccountId>,
         response_order: Option<BrokerOrderId>,
+        reads: std::sync::atomic::AtomicU32,
     }
 
     impl StaticOrderBackend {
@@ -280,6 +289,7 @@ mod tests {
                 status,
                 response_account: None,
                 response_order: None,
+                reads: Default::default(),
             }
         }
     }
@@ -341,8 +351,16 @@ mod tests {
             unimplemented!()
         }
 
-        async fn orders(&self, _account_id: &AccountId) -> BackendResult<Vec<ReadOnlyOrderRecord>> {
-            unimplemented!()
+        fn prefers_order_snapshot(&self) -> bool {
+            self.response_account.is_none() && self.status == ReadOnlyOrderStatus::Filled
+        }
+        async fn orders(&self, account_id: &AccountId) -> BackendResult<Vec<ReadOnlyOrderRecord>> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(vec![
+                self.order_status(account_id, "broker-1").await?,
+                self.order_status(account_id, "broker-2").await?,
+            ])
         }
 
         async fn order_status(

@@ -47,6 +47,7 @@ pub async fn recover_pending_order_idempotency(
         ..OrderIdempotencyRecoveryReport::default()
     };
 
+    let mut lookup = super::snapshot::OrderLookup::new(backend, true);
     for record in pending {
         let Some(context) = record.recovery_context else {
             report.unresolved += 1;
@@ -63,8 +64,8 @@ pub async fn recover_pending_order_idempotency(
                 continue;
             }
         };
-        let order = match backend
-            .order_status(&context.account_id, idempotency_key.as_str())
+        let order = match lookup
+            .find(&context.account_id, idempotency_key.as_str())
             .await
         {
             Ok(order) => order,

@@ -114,6 +114,11 @@ impl IbkrBackend for ClientPortalBackend {
         serde_json::from_value(value).map_err(map_json_mapping_error)
     }
 
+    /// Whether a status lookup already fetches the complete account order list.
+    fn prefers_order_snapshot(&self) -> bool {
+        true
+    }
+
     async fn orders(&self, account_id: &AccountId) -> BackendResult<Vec<ReadOnlyOrderRecord>> {
         let value = self.client.orders(account_id.as_str()).await?;
         serde_json::from_value(value).map_err(map_json_mapping_error)
