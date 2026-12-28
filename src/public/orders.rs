@@ -1,19 +1,21 @@
+pub use crate::internal::approval::{ApprovalId, ApprovalPurpose, ApprovalRecord, ApprovalStatus};
 pub use crate::internal::domain::{
-    ForbiddenWriteAction, OrderContractInput, OrderGroupId, OrderIntent, OrderIntentId,
-    OrderPreview, OrderPreviewId, OrderSide, PreviewOrderType, ReadOnlyOrderRecord,
+    ForbiddenWriteAction, LocalUserId, OrderContractInput, OrderGroupId, OrderIntent,
+    OrderIntentId, OrderPreview, OrderPreviewId, OrderSide, PreviewOrderType, ReadOnlyOrderRecord,
     ReadOnlyOrderStatus, TimeInForce, ValidatedOrder, ValidatedOrderGroup, ValidatedOrderId,
 };
 pub use crate::internal::orders::{
     GroupSubmitReceipt, IdempotencyDecision, IdempotencyKey, IdempotencyRecord, IdempotencyStore,
     KillSwitch, KillSwitchState, KillSwitchStore, LiveCancelReceipt, LiveCancelRequest,
-    LiveCancelResult, LiveExecutionCorrelation, LiveOrderLifecycleRecord, LiveOrderLifecycleStatus,
-    LiveOrderReconciliationReport, LiveOrderWriter, LiveSubmitReceipt, LiveSubmitRequest,
-    LiveSubmitResult, LocalCandidateLiveWriter, LocalCandidatePaperWriter, PaperCancelReceipt,
-    PaperCancelRequest, PaperCancelResult, PaperOrderLifecycleRecord, PaperOrderLifecycleStatus,
-    PaperOrderWriter, PaperSubmitReceipt, PaperSubmitRequest, PaperSubmitResult,
-    PaperToLiveMigrationChecklist, RefusingLiveWriter, RefusingPaperWriter,
-    build_order_audit_event, build_validated_order, cancel_live_order, cancel_paper_order,
-    create_order_preview, submit_live_order, submit_paper_order, validate_paper_to_live_migration,
+    LiveCancelResult, LiveExecutionCorrelation, LiveModifyReceipt, LiveOrderLifecycleRecord,
+    LiveOrderLifecycleStatus, LiveOrderReconciliationReport, LiveOrderWriter, LiveSubmitReceipt,
+    LiveSubmitRequest, LiveSubmitResult, LocalCandidateLiveWriter, LocalCandidatePaperWriter,
+    OrderModifyFields, PaperCancelReceipt, PaperCancelRequest, PaperCancelResult,
+    PaperOrderLifecycleRecord, PaperOrderLifecycleStatus, PaperOrderWriter, PaperSubmitReceipt,
+    PaperSubmitRequest, PaperSubmitResult, PaperToLiveMigrationChecklist, RefusingLiveWriter,
+    RefusingPaperWriter, build_order_audit_event, build_validated_order, cancel_live_order,
+    cancel_paper_order, create_order_preview, submit_live_order, submit_paper_order,
+    validate_paper_to_live_migration,
 };
 pub use crate::internal::risk::{
     LiveFrequencyLimit, LiveGate, LiveLimitContext, LiveLimitPolicy, LivePolicyRegistry,

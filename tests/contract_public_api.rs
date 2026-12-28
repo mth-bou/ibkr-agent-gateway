@@ -28,3 +28,24 @@ fn public_gateway_rejects_remote_tls_bypass() -> Result<(), Box<dyn std::error::
     assert_eq!(error.code, ErrorCode::ConfigTlsBypassNonLocalhost);
     Ok(())
 }
+
+#[test]
+fn public_order_adapters_can_bind_an_approval_to_a_target() -> Result<(), Box<dyn std::error::Error>>
+{
+    use ibkr_agent_gateway::orders::{ApprovalPurpose, LiveModifyReceipt, OrderModifyFields};
+    let target = BrokerOrderId::from_static("123");
+    let purpose = ApprovalPurpose::LiveModify(target.clone());
+    let receipt = LiveModifyReceipt {
+        broker_order_id: target,
+        accepted: true,
+        broker_status: Some("Submitted".into()),
+    };
+    let fields: OrderModifyFields =
+        serde_json::from_value(serde_json::json!({"time_in_force":"day"}))?;
+    assert!(fields.has_changes());
+    assert_eq!(
+        purpose,
+        ApprovalPurpose::LiveModify(receipt.broker_order_id)
+    );
+    Ok(())
+}

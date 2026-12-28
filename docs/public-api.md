@@ -124,8 +124,12 @@ Order/risk facade exports:
   orders carry resolved symbol and asset-class metadata for later live gates;
 - deterministic risk policy and refusal types;
 - paper submit/cancel lifecycle functions with approval and idempotency;
-- paper and live modify types remain internal to the MCP/CLI maturity surface in
-  `0.5.x`;
+- `ApprovalPurpose` binds a decision to paper, live submission, a specific
+  live modification target or a live bracket leg. Legacy records default to paper.
+- `LiveOrderWriter::modify_live` receives the approved `ValidatedOrder`,
+  target ID, `OrderModifyFields` and idempotency key. Custom adapters must
+  verify the merged ticket before sending it and return a matching
+  `LiveModifyReceipt`. The higher-level modification services remain internal.
 - live submit/cancel gate functions with limits, kill switch, audit, and
   paper-to-live checklist checks;
 - `LivePolicyRegistry` and `StaticPolicyRegistry` for server-side live policy
