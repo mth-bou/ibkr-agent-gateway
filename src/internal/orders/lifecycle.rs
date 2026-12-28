@@ -12,6 +12,8 @@ pub enum PaperOrderLifecycleStatus {
     Submitted,
     /// Paper order is open.
     Open,
+    /// Cancellation acknowledged, awaiting broker confirmation.
+    PendingCancel,
     /// Paper order filled.
     Filled,
     /// Paper order cancelled.
@@ -49,7 +51,7 @@ impl PaperOrderLifecycleStatus {
             Some("filled") => Self::Filled,
             Some("rejected" | "refused" | "inactive") => Self::Refused,
             Some("submitted" | "presubmitted" | "open") => Self::Open,
-            Some(_) | None if accepted => Self::Cancelled,
+            Some(_) | None if accepted => Self::PendingCancel,
             Some(_) | None => Self::Refused,
         }
     }

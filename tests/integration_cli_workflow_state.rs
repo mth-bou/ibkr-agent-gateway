@@ -280,6 +280,16 @@ async fn cli_paper_client_portal_submit_cancel_and_replay_use_real_selected_writ
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout)?["status"],
+        "pending_cancel"
+    );
+    assert_eq!(
+        ibkr_agent_gateway::testing::orders::PaperOrderLifecycleStatus::from_cancel_receipt_status(
+            None, true
+        ),
+        ibkr_agent_gateway::testing::orders::PaperOrderLifecycleStatus::PendingCancel
+    );
     std::fs::write(&config_path, config(false, "DU1234567"))?;
     let disabled = run_paper_cli(&config_path, secret, cancel_args("cli-disabled-cancel")).await?;
     assert!(!disabled.status.success());

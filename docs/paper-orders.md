@@ -177,3 +177,7 @@ terminal. Successful order workflow completion (idempotency record, live
 reconciliation backlog when applicable, and approval consumption) is committed
 in a single SQLite transaction, so a crash window cannot leave an approval in
 `Approved` state after a successful submit.
+
+A cancellation acknowledgement without terminal broker status returns
+`pending_cancel`. Check the broker status separately. A replay returns the
+original receipt, including its original pending status.
