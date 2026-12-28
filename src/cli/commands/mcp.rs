@@ -194,7 +194,7 @@ async fn serve_http(
             Some("Choose an available remote_mcp bind address".to_string()),
         )
     })?;
-    let jwks_client = crate::internal::oauth::JwksHttpClient::default();
+    let jwks_client = crate::internal::oauth::JwksHttpClient::with_defaults()?;
     let jwks_cache = tokio::sync::Mutex::new(crate::internal::oauth::JwksCache::default());
     let rate_limiter = crate::internal::mcp::http_server::HttpMcpRateLimiter::from_config(config);
     let runtime = HttpServeRuntime {
@@ -2139,7 +2139,7 @@ mod tests {
             simulate_paper_groups: true,
             config: &config,
             jwks_url,
-            jwks_client: crate::internal::oauth::JwksHttpClient::default(),
+            jwks_client: crate::internal::oauth::JwksHttpClient::with_defaults()?,
             rate_limiter: crate::internal::mcp::http_server::HttpMcpRateLimiter::from_config(
                 &config,
             ),
@@ -2357,7 +2357,7 @@ mod tests {
             simulate_paper_groups: true,
             config: &config,
             jwks_url: url::Url::parse("https://issuer.example/jwks")?,
-            jwks_client: crate::internal::oauth::JwksHttpClient::default(),
+            jwks_client: crate::internal::oauth::JwksHttpClient::with_defaults()?,
             rate_limiter: crate::internal::mcp::http_server::HttpMcpRateLimiter::from_config(
                 &config,
             ),
@@ -3008,7 +3008,7 @@ mod tests {
             simulate_paper_groups: true,
             config: &config,
             jwks_url,
-            jwks_client: crate::internal::oauth::JwksHttpClient::default(),
+            jwks_client: crate::internal::oauth::JwksHttpClient::with_defaults()?,
             rate_limiter: crate::internal::mcp::http_server::HttpMcpRateLimiter::from_config(
                 &config,
             ),
@@ -3086,7 +3086,7 @@ mod tests {
             simulate_paper_groups: true,
             config: &config,
             jwks_url,
-            jwks_client: crate::internal::oauth::JwksHttpClient::default(),
+            jwks_client: crate::internal::oauth::JwksHttpClient::with_defaults()?,
             rate_limiter: crate::internal::mcp::http_server::HttpMcpRateLimiter::from_config(
                 &config,
             ),
@@ -3297,7 +3297,7 @@ mod runtime_regression_tests {
                 simulate_paper_groups: true,
                 config: &self.remote,
                 jwks_url: self.remote.jwks_url.clone().ok_or("JWKS URL")?,
-                jwks_client: crate::internal::oauth::JwksHttpClient::default(),
+                jwks_client: crate::internal::oauth::JwksHttpClient::with_defaults()?,
                 rate_limiter: crate::internal::mcp::http_server::HttpMcpRateLimiter::from_config(
                     &self.remote,
                 ),
