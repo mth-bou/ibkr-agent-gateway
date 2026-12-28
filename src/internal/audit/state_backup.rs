@@ -194,6 +194,16 @@ pub async fn restore_state(
             .open(&snapshot)
             .and_then(|file| file.sync_all())
             .map_err(|_| backup_error())?;
+        // A stale journal can replace pages of an otherwise verified database.
+        // Never remove files that may belong to another SQLite connection.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sibling = destination.as_os_str().to_os_string();
+            sibling.push(suffix);
+            match std::fs::symlink_metadata(sibling) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(backup_error()),
+            }
+        }
         publish(&snapshot, &destination)?;
         drop(stage);
         Ok(StateRestoreReport {

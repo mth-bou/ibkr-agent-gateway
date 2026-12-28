@@ -90,6 +90,14 @@ async fn backup_authentication_and_no_overwrite_are_enforced() -> TestResult {
     let bytes = std::fs::read(&backup)?;
     assert!(writer.backup_state(&backup).await.is_err());
     assert_eq!(std::fs::read(&backup)?, bytes);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let target = temp.file(&format!("orphan{suffix}.sqlite"));
+        let orphan = temp.file(&format!("orphan{suffix}.sqlite{suffix}"));
+        std::fs::write(&orphan, b"existing")?;
+        assert!(restore_state(&backup, &target, key.clone()).await.is_err());
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(orphan)?, b"existing");
+    }
     let target = temp.file("state.sqlite");
     assert!(
         restore_state(&backup, &target, Arc::new(AuditHmacKey::new(vec![2; 32])?))
