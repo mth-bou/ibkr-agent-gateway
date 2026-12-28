@@ -214,43 +214,51 @@ impl SqliteAuditWriter {
             .await
             .map_err(|err| map_audit_error(err, "open audit sqlite pool"))?;
 
+        let mut schema = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| map_audit_error(e, "begin schema upgrade"))?;
         query(include_str!("migrations/0001_audit_events.sql"))
-            .execute(&pool)
+            .execute(&mut *schema)
             .await
             .map_err(|err| map_audit_error(err, "apply audit schema migration"))?;
         query(include_str!("migrations/0002_paper_orders.sql"))
-            .execute(&pool)
+            .execute(&mut *schema)
             .await
             .map_err(|err| map_audit_error(err, "apply order workflow schema migration"))?;
         query(include_str!(
             "migrations/0003_live_orders_reconciliation.sql"
         ))
-        .execute(&pool)
+        .execute(&mut *schema)
         .await
         .map_err(|err| map_audit_error(err, "apply live reconciliation schema migration"))?;
         query(include_str!("migrations/0004_order_groups.sql"))
-            .execute(&pool)
+            .execute(&mut *schema)
             .await
             .map_err(|err| map_audit_error(err, "apply order group schema migration"))?;
         query(include_str!("migrations/0005_approval_reservations.sql"))
-            .execute(&pool)
+            .execute(&mut *schema)
             .await
             .map_err(|err| map_audit_error(err, "apply approval reservation migration"))?;
         query(include_str!("migrations/0006_gateway_controls.sql"))
-            .execute(&pool)
+            .execute(&mut *schema)
             .await
             .map_err(|err| map_audit_error(err, "apply runtime control migration"))?;
         query(include_str!(
             "migrations/0007_live_execution_reservations.sql"
         ))
-        .execute(&pool)
+        .execute(&mut *schema)
         .await
         .map_err(|err| map_audit_error(err, "apply live execution reservation migration"))?;
         query(include_str!("migrations/0008_broker_order_tickets.sql"))
-            .execute(&pool)
+            .execute(&mut *schema)
             .await
             .map_err(|err| map_audit_error(err, "apply broker ticket migration"))?;
-        ensure_order_idempotency_columns(&pool).await?;
+        ensure_order_idempotency_columns(&mut schema).await?;
+        schema
+            .commit()
+            .await
+            .map_err(|e| map_audit_error(e, "commit schema upgrade"))?;
 
         load_last_chain_hash(&pool).await?;
 
@@ -1565,7 +1573,18 @@ async fn load_last_chain_hash<'e>(
         .map_err(|err| map_audit_error(err, "decode last chain_hash"))
 }
 
-async fn ensure_order_idempotency_columns(pool: &SqlitePool) -> Result<(), GatewayError> {
+async fn ensure_order_idempotency_columns(
+    tx: &mut sqlx_sqlite::SqliteConnection,
+) -> Result<(), GatewayError> {
+    // Column discovery and ALTER TABLE share the schema writer lock.
+    let columns = query("PRAGMA table_info(order_idempotency_records)")
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_audit_error(e, "inspect receipt columns"))?
+        .into_iter()
+        .map(|row| row.try_get::<String, _>("name"))
+        .collect::<Result<std::collections::BTreeSet<_>, _>>()
+        .map_err(|e| map_audit_error(e, "decode receipt columns"))?;
     for (name, ddl) in [
         (
             "status",
@@ -1608,9 +1627,9 @@ async fn ensure_order_idempotency_columns(pool: &SqlitePool) -> Result<(), Gatew
             "ALTER TABLE order_idempotency_records ADD COLUMN workflow_kind TEXT",
         ),
     ] {
-        if !sqlite_table_has_column(pool, name).await? {
+        if !columns.contains(name) {
             query(ddl)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(|err| map_audit_error(err, "add order idempotency column"))?;
         }
@@ -1624,31 +1643,15 @@ async fn ensure_order_idempotency_columns(pool: &SqlitePool) -> Result<(), Gatew
         "CREATE INDEX IF NOT EXISTS missing_receipt_timestamp ON order_idempotency_records(updated_at) WHERE updated_at IS NULL",
     ] {
         query(statement)
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| map_audit_error(e, "index order receipts"))?;
     }
     query("UPDATE order_idempotency_records SET updated_at = created_at WHERE updated_at IS NULL")
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|err| map_audit_error(err, "backfill order idempotency updated_at"))?;
     Ok(())
-}
-
-async fn sqlite_table_has_column(pool: &SqlitePool, column: &str) -> Result<bool, GatewayError> {
-    let rows = query("PRAGMA table_info(order_idempotency_records)")
-        .fetch_all(pool)
-        .await
-        .map_err(|err| map_audit_error(err, "inspect sqlite table columns"))?;
-    for row in rows {
-        let name = row
-            .try_get::<String, _>("name")
-            .map_err(|err| map_audit_error(err, "decode sqlite column name"))?;
-        if name == column {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Computes `HMAC(key, prev_chain_hash || ":" || event_id || ":" || sha256(payload_json))`.

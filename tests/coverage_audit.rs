@@ -603,3 +603,32 @@ async fn missing_approval_reservation_and_corrupt_reserved_payload_fail_closed()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn concurrent_file_migrations_preserve_the_same_legacy_receipt() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("ibkr-upgrade-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir)?;
+    let url = format!("sqlite://{}?mode=rwc", dir.join("legacy.sqlite").display());
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    query("PRAGMA journal_mode=WAL").execute(&pool).await?;
+    query("CREATE TABLE order_idempotency_records (idempotency_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, result_hash TEXT, created_at INTEGER NOT NULL, payload_json TEXT NOT NULL)").execute(&pool).await?;
+    query(r#"INSERT INTO order_idempotency_records VALUES ('legacy-key','legacy-hash',NULL,42,'{"safe":true}')"#).execute(&pool).await?;
+    pool.close().await;
+    let key = Arc::new(AuditHmacKey::ephemeral()?);
+    let (writer, other) = tokio::try_join!(
+        SqliteAuditWriter::connect(&url, key.clone()),
+        SqliteAuditWriter::connect(&url, key)
+    )?;
+    for db in [writer, other] {
+        assert_eq!(
+            db.replay_order_idempotency(&IdempotencyKey::new("legacy-key")?, "legacy-hash")
+                .await?,
+            Some(json!({"safe":true}))
+        );
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
