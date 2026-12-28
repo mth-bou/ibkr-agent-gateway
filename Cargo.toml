@@ -43,6 +43,8 @@ base64.workspace = true
 clap.workspace = true
 config.workspace = true
 hmac.workspace = true
+# Keep downstream library builds on a SQLite engine with the WAL fix.
+libsqlite3-sys = { version = "0.40", default-features = false, features = ["bundled"] }
 jsonschema = { version = "0.60", default-features = false }
 reqwest.workspace = true
 ring.workspace = true
@@ -85,8 +87,8 @@ secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.10"
-sqlx-core = { version = "=0.8.6", default-features = false, features = ["_rt-tokio", "time", "uuid"] }
-sqlx-sqlite = { version = "=0.8.6", default-features = false, features = ["bundled", "time", "uuid"] }
+sqlx-core = { version = "=0.9.1", default-features = false, features = ["_rt-tokio", "time", "uuid"] }
+sqlx-sqlite = { version = "=0.9.1", default-features = false, features = ["bundled", "time", "uuid"] }
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "macros", "parsing", "serde", "serde-well-known"] }
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

@@ -390,9 +390,9 @@ async fn corrupted_json_and_types_in_workflow_storage_are_reported_as_audit_fail
         .await?;
     for column in ["request_hash", "status", "payload_json"] {
         query("UPDATE order_idempotency_records SET request_hash='hash',status='submitted',payload_json='{}'").execute(&pool).await?;
-        query(&format!(
+        query(sqlx_core::sql_str::AssertSqlSafe(format!(
             "UPDATE order_idempotency_records SET {column}=x'ff'"
-        ))
+        )))
         .execute(&pool)
         .await?;
         assert_error(
@@ -493,7 +493,7 @@ async fn rejected_receipt_insert_or_update_does_not_partially_commit() -> TestRe
             writer.insert_order_pending(&key, "hash").await?;
         }
         let operation = if pending { "UPDATE" } else { "INSERT" };
-        query(&format!("CREATE TRIGGER fail_receipt BEFORE {operation} ON order_idempotency_records BEGIN SELECT RAISE(FAIL,'simulated full storage'); END")).execute(&pool).await?;
+        query(sqlx_core::sql_str::AssertSqlSafe(format!("CREATE TRIGGER fail_receipt BEFORE {operation} ON order_idempotency_records BEGIN SELECT RAISE(FAIL,'simulated full storage'); END"))).execute(&pool).await?;
         assert_error(
             writer
                 .complete_order_workflow(&key, "hash", &json!({"safe":true}), &[])

@@ -1595,16 +1595,26 @@ async fn load_last_chain_hash<'e>(
 }
 
 async fn ensure_order_idempotency_columns(pool: &SqlitePool) -> Result<(), GatewayError> {
-    for (name, definition) in [
-        ("status", "TEXT NOT NULL DEFAULT 'submitted'"),
-        ("updated_at", "INTEGER"),
-        ("failure_json", "TEXT"),
-        ("workflow_kind", "TEXT"),
+    for (name, ddl) in [
+        (
+            "status",
+            "ALTER TABLE order_idempotency_records ADD COLUMN status TEXT NOT NULL DEFAULT 'submitted'",
+        ),
+        (
+            "updated_at",
+            "ALTER TABLE order_idempotency_records ADD COLUMN updated_at INTEGER",
+        ),
+        (
+            "failure_json",
+            "ALTER TABLE order_idempotency_records ADD COLUMN failure_json TEXT",
+        ),
+        (
+            "workflow_kind",
+            "ALTER TABLE order_idempotency_records ADD COLUMN workflow_kind TEXT",
+        ),
     ] {
-        if !sqlite_table_has_column(pool, "order_idempotency_records", name).await? {
-            let sql =
-                format!("ALTER TABLE order_idempotency_records ADD COLUMN {name} {definition}");
-            query(&sql)
+        if !sqlite_table_has_column(pool, name).await? {
+            query(ddl)
                 .execute(pool)
                 .await
                 .map_err(|err| map_audit_error(err, "add order idempotency column"))?;
@@ -1618,13 +1628,8 @@ async fn ensure_order_idempotency_columns(pool: &SqlitePool) -> Result<(), Gatew
     Ok(())
 }
 
-async fn sqlite_table_has_column(
-    pool: &SqlitePool,
-    table: &str,
-    column: &str,
-) -> Result<bool, GatewayError> {
-    let pragma = format!("PRAGMA table_info({table})");
-    let rows = query(&pragma)
+async fn sqlite_table_has_column(pool: &SqlitePool, column: &str) -> Result<bool, GatewayError> {
+    let rows = query("PRAGMA table_info(order_idempotency_records)")
         .fetch_all(pool)
         .await
         .map_err(|err| map_audit_error(err, "inspect sqlite table columns"))?;
@@ -1801,6 +1806,11 @@ mod serialization_failure_tests {
 
 #[cfg(test)]
 mod durability_tests {
+    #[test]
+    fn bundled_sqlite_includes_wal_page_size_fix() {
+        const { assert!(libsqlite3_sys::SQLITE_VERSION_NUMBER >= 3_054_000) };
+    }
+
     #[tokio::test]
     async fn retained_audit_pages_use_an_index_range_instead_of_repeated_full_scans()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1810,10 +1820,10 @@ mod durability_tests {
             std::sync::Arc::new(super::AuditHmacKey::ephemeral()?),
         )
         .await?;
-        let rows = sqlx_core::query::query(&format!(
+        let rows = sqlx_core::query::query(sqlx_core::sql_str::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {}",
             super::verification_page_sql(Some(100))
-        ))
+        )))
         .bind(100_i64)
         .fetch_all(&writer.pool)
         .await?;
