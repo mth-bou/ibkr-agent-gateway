@@ -169,6 +169,23 @@ fn incomplete_installation_neither_falls_back_to_demo_nor_overwrites_operator_fi
     home.run(&["init"], false)?;
     assert_eq!(fs::read_to_string(existing)?, "operator-owned");
     assert_eq!(fs::read_dir(home.directory())?.count(), 1);
+    let path = home.directory().join("gateway.json");
+    for (contents, expected) in [
+        ("{invalid-private-data", "JSON"),
+        (
+            r#"{"auth":{"profile":"invalid-private-data"}}"#,
+            "auth.profile",
+        ),
+    ] {
+        fs::write(&path, contents)?;
+        let error = home.run(&["doctor"], false)?;
+        assert!(
+            error["user_action"]
+                .as_str()
+                .is_some_and(|s| s.contains(expected))
+        );
+        assert!(!error.to_string().contains("invalid-private-data"));
+    }
     Ok(())
 }
 

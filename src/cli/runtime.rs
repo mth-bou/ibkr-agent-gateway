@@ -240,7 +240,7 @@ impl CliRuntimeConfig {
                     ErrorCode::ConfigInvalid,
                     "Unable to read or parse CLI configuration",
                     false,
-                    Some("Check file permissions and YAML syntax".to_string()),
+                    Some("Check file permissions and the JSON or YAML syntax".to_string()),
                 )
             })?
             .try_deserialize::<CliConfigFile>()
@@ -249,7 +249,7 @@ impl CliRuntimeConfig {
                     ErrorCode::ConfigInvalid,
                     "Invalid CLI configuration fields",
                     false,
-                    Some("Check the YAML config shape and values".to_string()),
+                    Some("Check the configuration fields. Use either auth.profile or auth.enabled_scopes".to_string()),
                 )
             })?;
 
