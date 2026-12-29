@@ -257,6 +257,7 @@ async fn reconciliation_never_queries_the_broker_for_a_simulated_receipt() -> Te
         ).await?;
         let report = reconcile(&backend, &audit, &account, key.as_str()).await?;
         assert_eq!(report["local"]["simulation"], true);
+        assert_eq!(report["orders_read"], "not_requested");
         assert_eq!(report["outcome"], "unknown");
         assert!(report["broker_status"].is_null());
         assert_eq!(report["retry_safe"], false);
@@ -298,6 +299,7 @@ async fn read_only_reconciliation_is_account_scoped_and_leaves_reservations_unto
         reconcile(&backend, &audit, &other, key.as_str()).await?
     );
     assert_eq!(unknown["outcome"], "unknown");
+    assert_eq!(unknown["orders_read"], "not_requested");
     assert!(server.received_requests().await.ok_or("no log")?.is_empty());
     let simulated = reconcile(&demo(), &audit, &account, key.as_str()).await?;
     assert_eq!(simulated["local"]["writer_state"], "pending_writer");
@@ -319,11 +321,18 @@ async fn read_only_reconciliation_is_account_scoped_and_leaves_reservations_unto
         json!({"con_id":265598,"currency":"USD"}),
     )
     .await;
+    let incomplete = reconcile(&backend, &audit, &account, key.as_str()).await?;
+    assert_eq!(incomplete["outcome"], "broker_observed");
+    assert_eq!(incomplete["orders_read"], "matched");
+    assert_eq!(incomplete["executions_read"], "failed");
+    assert!(incomplete["matched_executions"].is_null());
+    assert_eq!(incomplete["retry_safe"], false);
     let trade = json!({"account":"DU1234567","execution_id":"private-execution","conid":265598,"order_ref":key.as_str(),"size":2,"price":"100","trade_time_r":1702317649000i64});
     mock_read(&server,"account/trades",json!([trade,trade,{"account":"DU9999999","order_ref":key.as_str(),"execution_id":"other"}])).await;
     let report = reconcile(&backend, &audit, &account, key.as_str()).await?;
     assert_eq!(report["outcome"], "broker_observed");
     assert_eq!(report["broker_status"], "open");
+    assert_eq!(report["executions_read"], "completed");
     assert_eq!(report["matched_executions"], 1);
     assert_eq!(report["retry_safe"], false);
     assert!(!report.to_string().contains("private"));
@@ -344,8 +353,11 @@ async fn missing_ambiguous_failed_and_inconsistent_submits_remain_unknown() -> T
     let audit = db().await?;
     let (account, key) = reserve(&audit, OrderIdempotencyOperation::Submit).await?;
     let (server, backend) = portal().await?;
-    let missing = reconcile(&backend, &audit, &account, key.as_str()).await?;
-    assert_eq!(missing["outcome"], "unknown");
+    let unavailable = reconcile(&backend, &audit, &account, key.as_str()).await?;
+    assert_eq!(unavailable["outcome"], "unknown");
+    assert_eq!(unavailable["orders_read"], "failed");
+    assert_eq!(unavailable["executions_read"], "not_requested");
+    assert_eq!(unavailable["retry_safe"], false);
     mock_read(&server, "accounts", json!({"selectedAccount":"DU1234567"})).await;
     let row = json!({"acct":"DU1234567","orderId":123,"order_ref":key.as_str(),"status":"Filled"});
     mock_read(
@@ -365,6 +377,7 @@ async fn missing_ambiguous_failed_and_inconsistent_submits_remain_unknown() -> T
         .await?;
     let failed = reconcile(&backend, &audit, &account, key.as_str()).await?;
     assert_eq!(failed["local"]["writer_state"], "failed_after_writer");
+    assert_eq!(failed["orders_read"], "ambiguous");
     assert!(failed["broker_status"].is_null());
     assert!(!failed.to_string().contains("private"));
     audit
@@ -372,12 +385,14 @@ async fn missing_ambiguous_failed_and_inconsistent_submits_remain_unknown() -> T
             &key,
             "hash",
             &json!({
-                "account_id":account,"status":"submitted","broker_order_id":"456"
+                "account_id":account,"status":"submitted","broker_order_id":"456","simulation":false
             }),
         )
         .await?;
     let receipt = reconcile(&backend, &audit, &account, key.as_str()).await?;
     assert_eq!(receipt["local"]["receipt_status"], "submitted");
+    assert_eq!(receipt["local"]["simulation"], false);
+    assert_eq!(receipt["orders_read"], "no_match");
     assert!(receipt["broker_status"].is_null());
     assert_eq!(receipt["outcome"], "unknown");
     Ok(())
@@ -403,6 +418,7 @@ async fn observed_cancellations_do_not_prove_a_specific_modify_or_cancel_request
         let report = reconcile(&backend, &audit, &account, key.as_str()).await?;
         assert_eq!(report["outcome"], "unknown");
         assert_eq!(report["broker_status"], "cancelled");
+        assert_eq!(report["executions_read"], "not_requested");
         assert!(report["matched_executions"].is_null());
     }
     Ok(())

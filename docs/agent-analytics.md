@@ -157,6 +157,10 @@ The tool neither submits an order nor creates an approval.
 
 Reconciliation requires `ibkr:orders:read`. It compares durable local evidence
 with an account-scoped order snapshot and, where possible, recent executions.
+`orders_read` distinguishes a failed read (`failed`) from a successful lookup
+with `no_match`, `ambiguous` or `matched` results. `executions_read` reports
+`completed` or `failed`. Both fields use `not_requested` for skipped reads.
+Only a completed executions read can return a count, including zero.
 `broker_observed` means a corresponding submission was visible. The current
 status cannot prove that a particular cancellation or modification succeeded.
 Missing or ambiguous evidence leaves the outcome `unknown`. Broker reads

@@ -22,6 +22,7 @@ pub(crate) async fn reconcile(
     let mut result = json!({
         "source":backend.kind(), "local":local,
         "outcome":"unknown", "broker_status":null,
+        "orders_read":"not_requested", "executions_read":"not_requested",
         "matched_executions":null, "retry_safe":false
     });
     let Some(evidence) = local else {
@@ -35,17 +36,21 @@ pub(crate) async fn reconcile(
         return Ok(result);
     }
     let Ok(orders) = backend.orders(account).await else {
+        result["orders_read"] = json!("failed");
         return Ok(result);
     };
     let mut matches = orders
         .iter()
         .filter(|order| &order.account_id == account && matches_operation(&evidence, order, &key));
     let Some(order) = matches.next() else {
+        result["orders_read"] = json!("no_match");
         return Ok(result);
     };
     if matches.next().is_some() {
+        result["orders_read"] = json!("ambiguous");
         return Ok(result);
     }
+    result["orders_read"] = json!("matched");
     result["broker_status"] = json!(order.status);
     // An observed order cannot prove acceptance of a particular modify or cancel.
     if evidence.operation == OrderIdempotencyOperation::Submit {
@@ -61,7 +66,10 @@ pub(crate) async fn reconcile(
                 })
                 .filter_map(|row| row["execution_id"].as_str().filter(|id| !id.is_empty()))
                 .collect();
+            result["executions_read"] = json!("completed");
             result["matched_executions"] = json!(ids.len());
+        } else {
+            result["executions_read"] = json!("failed");
         }
     }
     Ok(result)
