@@ -1,0 +1,235 @@
+//! Validated previews, group candidates and one-use approvals.
+
+use super::{
+    OrderGroupRecord, OrderPreviewRecord, SqliteAuditWriter, approval_status_name,
+    deserialize_audit_payload, map_audit_error, serialize_audit_payload,
+};
+use crate::internal::approval::{ApprovalRecord, ApprovalStatus};
+use crate::internal::domain::{
+    AccountMode, BracketOrderPreview, CurrencyCode, ErrorCode, GatewayError, Money, OrderPreview,
+    OrderPreviewId, ValidatedOrder, ValidatedOrderGroup,
+};
+use serde::Serialize;
+use sqlx_core::{query::query, row::Row};
+
+impl SqliteAuditWriter {
+    /// Persists one approval record for later paper/live submit validation.
+    pub async fn append_approval(&self, approval: &ApprovalRecord) -> Result<(), GatewayError> {
+        let payload = serialize_audit_payload(approval, "serialize approval record")?;
+        let account_id_hash = self
+            .audit_hmac_key
+            .compute_account_id_hash(approval.account_id.as_str())?;
+        query(
+            "INSERT INTO approval_records (approval_id, preview_id, account_id_hash, status, approved_by, approved_at, expires_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(approval.approval_id.as_uuid().to_string())
+        .bind(approval.preview_id.as_uuid().to_string())
+        .bind(account_id_hash.as_str())
+        .bind(approval_status_name(approval.status))
+        .bind(approval.approved_by.as_str())
+        .bind(approval.approved_at.map(|timestamp| timestamp.unix_timestamp()))
+        .bind(approval.expires_at.unix_timestamp())
+        .bind(payload)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| map_audit_error(err, "insert approval record"))?;
+        Ok(())
+    }
+
+    /// Persists a paper preview. Use an explicit mode for live candidates.
+    pub async fn append_order_preview<T: Clone + Serialize + Into<Option<Money>>>(
+        &self,
+        preview: &OrderPreview<T>,
+        validated_order: &ValidatedOrder,
+    ) -> Result<(), GatewayError> {
+        self.append_order_preview_for_mode(preview, validated_order, AccountMode::Paper)
+            .await
+    }
+
+    /// Binds the preview to the account mode used during risk evaluation.
+    pub async fn append_order_preview_for_mode<T: Clone + Serialize + Into<Option<Money>>>(
+        &self,
+        preview: &OrderPreview<T>,
+        validated_order: &ValidatedOrder,
+        account_mode: AccountMode,
+    ) -> Result<(), GatewayError> {
+        self.append_resolved_order_preview(preview, validated_order, account_mode, None)
+            .await
+    }
+
+    pub(crate) async fn append_resolved_order_preview<T: Clone + Serialize>(
+        &self,
+        preview: &OrderPreview<T>,
+        validated_order: &ValidatedOrder,
+        account_mode: AccountMode,
+        contract_currency: Option<CurrencyCode>,
+    ) -> Result<(), GatewayError> {
+        if account_mode == AccountMode::Unknown {
+            return Err(GatewayError::new(
+                ErrorCode::OrderValidationFailed,
+                "An explicit account mode is required to persist a preview",
+                false,
+                None,
+            ));
+        }
+        if preview.preview_id != validated_order.preview_id
+            || preview.validated_order_id != validated_order.validated_order_id
+        {
+            return Err(GatewayError::new(
+                ErrorCode::OrderValidationFailed,
+                "Order preview and validated order identifiers do not match",
+                false,
+                Some("Create a fresh preview before approval".to_string()),
+            ));
+        }
+
+        let record = OrderPreviewRecord {
+            account_mode: Some(account_mode),
+            contract_currency,
+            preview: preview.clone(),
+            validated_order: validated_order.clone(),
+        };
+        let payload = serialize_audit_payload(&record, "serialize order preview record")?;
+        let account_id_hash = self
+            .audit_hmac_key
+            .compute_account_id_hash(validated_order.account_id.as_str())?;
+        query(
+            "INSERT INTO order_preview_records (preview_id, validated_order_id, account_id_hash, expires_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(preview.preview_id.as_uuid().to_string())
+        .bind(preview.validated_order_id.as_uuid().to_string())
+        .bind(account_id_hash.as_str())
+        .bind(preview.expires_at.unix_timestamp())
+        .bind(payload)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| map_audit_error(err, "insert order preview record"))?;
+        Ok(())
+    }
+
+    /// Persists a created bracket preview for later approval binding.
+    pub async fn append_order_group(
+        &self,
+        preview: &BracketOrderPreview,
+        validated_group: &ValidatedOrderGroup,
+    ) -> Result<(), GatewayError> {
+        if preview.group_id != validated_group.group_id
+            || preview.parent.preview_id != validated_group.parent.preview_id
+            || preview.take_profit.preview_id != validated_group.take_profit.preview_id
+            || preview.stop_loss.preview_id != validated_group.stop_loss.preview_id
+        {
+            return Err(GatewayError::new(
+                ErrorCode::OrderValidationFailed,
+                "Bracket preview and validated group identifiers do not match",
+                false,
+                Some("Create a fresh bracket preview before approval".to_string()),
+            ));
+        }
+
+        let record = OrderGroupRecord {
+            preview: preview.clone(),
+            validated_group: validated_group.clone(),
+        };
+        let payload = serialize_audit_payload(&record, "serialize order group record")?;
+        let account_id_hash = self
+            .audit_hmac_key
+            .compute_account_id_hash(validated_group.account_id.as_str())?;
+        query(
+            "INSERT OR REPLACE INTO order_groups (group_id, account_id, payload_json, created_at) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(preview.group_id.as_uuid().to_string())
+        .bind(account_id_hash.as_str())
+        .bind(payload)
+        .bind(time::OffsetDateTime::now_utc().unix_timestamp())
+        .execute(&self.pool)
+        .await
+        .map_err(|err| map_audit_error(err, "insert order group record"))?;
+        Ok(())
+    }
+
+    /// Loads a bracket group by the exact set of leg preview ids.
+    pub async fn load_order_group_for_previews(
+        &self,
+        parent_preview_id: &OrderPreviewId,
+        take_profit_preview_id: &OrderPreviewId,
+        stop_loss_preview_id: &OrderPreviewId,
+    ) -> Result<Option<OrderGroupRecord>, GatewayError> {
+        let rows = query("SELECT payload_json FROM order_groups ORDER BY created_at DESC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| map_audit_error(err, "load order group records"))?;
+
+        for row in rows {
+            let payload_json = row
+                .try_get::<String, _>("payload_json")
+                .map_err(|err| map_audit_error(err, "decode order group payload_json"))?;
+            let record: OrderGroupRecord =
+                deserialize_audit_payload(&payload_json, "order group record", "bracket preview")?;
+            if &record.preview.parent.preview_id == parent_preview_id
+                && &record.preview.take_profit.preview_id == take_profit_preview_id
+                && &record.preview.stop_loss.preview_id == stop_loss_preview_id
+            {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Loads a persisted order preview by id.
+    pub async fn load_order_preview(
+        &self,
+        preview_id: &OrderPreviewId,
+    ) -> Result<Option<OrderPreviewRecord>, GatewayError> {
+        let row = query("SELECT payload_json FROM order_preview_records WHERE preview_id = ?1")
+            .bind(preview_id.as_uuid().to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| map_audit_error(err, "load order preview record"))?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let payload_json = row
+            .try_get::<String, _>("payload_json")
+            .map_err(|err| map_audit_error(err, "decode order preview payload_json"))?;
+        deserialize_audit_payload(&payload_json, "order preview record", "preview").map(Some)
+    }
+
+    /// Loads an approval record by id.
+    pub async fn load_approval(
+        &self,
+        approval_id: &crate::internal::approval::ApprovalId,
+    ) -> Result<Option<ApprovalRecord>, GatewayError> {
+        let row = query("SELECT payload_json FROM approval_records WHERE approval_id = ?1")
+            .bind(approval_id.as_uuid().to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| map_audit_error(err, "load approval record"))?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let payload_json = row
+            .try_get::<String, _>("payload_json")
+            .map_err(|err| map_audit_error(err, "decode approval payload_json"))?;
+        deserialize_audit_payload(&payload_json, "approval record", "approval").map(Some)
+    }
+
+    /// Marks an approval as consumed after a successful submit.
+    pub async fn mark_approval_consumed(
+        &self,
+        approval: &ApprovalRecord,
+    ) -> Result<(), GatewayError> {
+        let mut consumed = approval.clone();
+        consumed.status = ApprovalStatus::Consumed;
+        let payload = serialize_audit_payload(&consumed, "serialize consumed approval record")?;
+        query("UPDATE approval_records SET status = ?1, payload_json = ?2 WHERE approval_id = ?3")
+            .bind(approval_status_name(consumed.status))
+            .bind(payload)
+            .bind(consumed.approval_id.as_uuid().to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(|err| map_audit_error(err, "mark approval consumed"))?;
+        Ok(())
+    }
+}
