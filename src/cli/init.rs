@@ -6,7 +6,7 @@ use super::profile::{CONFIG_FILE, Profile, default_directory};
 use crate::internal::{
     audit::AuditHmacKey,
     cpapi::{ClientPortalClient, orders_write::is_paper_account},
-    domain::{AccountId, ErrorCode, GatewayError},
+    domain::{AccountId, BrokerBackendKind, ErrorCode, GatewayError},
     encoding::bytes_to_lower_hex,
     private_fs,
 };
@@ -27,6 +27,15 @@ enum Backend {
     Fake,
     /// Connect to an operator-managed Client Portal Gateway.
     ClientPortal,
+}
+
+impl Backend {
+    fn kind(self) -> BrokerBackendKind {
+        match self {
+            Self::Fake => BrokerBackendKind::Fake,
+            Self::ClientPortal => BrokerBackendKind::ClientPortalGateway,
+        }
+    }
 }
 
 #[derive(Debug, Default, Args)]
@@ -170,7 +179,7 @@ impl InitOptions {
                     "--base-url and --ca-file require --backend client-portal",
                 ));
             }
-            return Ok(json!({"backend":"fake"}));
+            return Ok(json!({"backend":backend.kind()}));
         }
         let url = Url::parse(
             self.base_url
@@ -186,7 +195,7 @@ impl InitOptions {
             .map_err(|_| invalid("Cannot resolve the private CA file"))?;
         // Build, but do not contact, the broker client before creating any files.
         ClientPortalClient::with_local_ca_file(url.clone(), true, ca_file.as_deref())?;
-        let mut broker = json!({"backend":"client_portal_gateway", "base_url":url.as_str()});
+        let mut broker = json!({"backend":backend.kind(), "base_url":url.as_str()});
         if let Some(path) = ca_file {
             broker["local_ca_file"] = json!(utf8(&path)?);
         }
@@ -287,7 +296,7 @@ pub(super) fn run(mut options: InitOptions, json: bool) -> Result<(), GatewayErr
         )
     } else {
         (
-            clients::write_clients(&directory, client, profile, backend)?,
+            clients::write_clients(&directory, client, profile.stdio_mode(backend.kind()))?,
             "Merge the chosen client entry into your settings and restart the client. Keep audit.key private.",
         )
     };

@@ -1,5 +1,6 @@
 //! CLI runtime construction from defaults or a config file.
 
+use super::profile::StdioMode;
 use crate::internal::audit::{AuditHmacKey, SqliteAuditWriter};
 use crate::internal::auth::{LOCAL_SCOPES, ScopeSet};
 use crate::internal::backend::{
@@ -51,6 +52,7 @@ pub struct CliRuntime {
     /// Sidecar relay configuration loaded from the CLI config file.
     pub sidecar_config: SidecarConfig,
     pub(super) backend_kind: BrokerBackendKind,
+    pub(super) stdio_mode: StdioMode,
     client_portal_base_url: Option<Url>,
     local_ca_file: Option<PathBuf>,
     verify_tls: bool,
@@ -101,6 +103,7 @@ impl CliRuntime {
             audit_writer,
             audit_hmac_key,
             scopes: config.scopes,
+            stdio_mode: config.stdio_mode,
             live_reconciler_interval_seconds: config.live_reconciler_interval_seconds,
             live_trading_config: config.live_trading_config,
             live_limit_policy: config.live_limit_policy,
@@ -184,6 +187,7 @@ struct CliRuntimeConfig {
     audit_database_url: String,
     audit_hmac_secret: Vec<u8>,
     scopes: ScopeSet,
+    stdio_mode: StdioMode,
     live_reconciler_interval_seconds: u64,
     live_trading_config: LiveTradingConfig,
     live_limit_policy: Option<LiveLimitPolicy>,
@@ -197,6 +201,7 @@ impl CliRuntimeConfig {
         let audit_path = default_dev_audit_path();
         Ok(Self {
             backend: BrokerBackendKind::Fake,
+            stdio_mode: StdioMode::Standard,
             market_data_policy: MarketDataPolicy::default(),
             fixture_root: None,
             client_portal_base_url: None,
@@ -265,14 +270,18 @@ impl CliRuntimeConfig {
         }
         let audit_database_url = sqlite_url_from_config_path(&file_config.audit.sqlite_path)?;
         let audit_hmac_secret = file_config.audit.secret()?.into_bytes();
-        let scopes = match file_config.auth {
-            AuthConfigFile::Explicit { enabled_scopes } => {
-                ScopeSet::local_with_live(enabled_scopes)?
-            }
-            AuthConfigFile::Preset { profile } => profile.scopes(
-                paper_trading_config.enabled,
-                file_config.live_trading.enabled,
-            )?,
+        let (scopes, stdio_mode) = match file_config.auth {
+            AuthConfigFile::Explicit { enabled_scopes } => (
+                ScopeSet::local_with_live(enabled_scopes)?,
+                StdioMode::Standard,
+            ),
+            AuthConfigFile::Preset { profile } => (
+                profile.scopes(
+                    paper_trading_config.enabled,
+                    file_config.live_trading.enabled,
+                )?,
+                profile.stdio_mode(backend),
+            ),
         };
         let safety_live_enabled = file_config.safety.live_trading_enabled;
         let remote_mcp_safety_enabled = file_config.safety.remote_mcp_enabled;
@@ -312,6 +321,7 @@ impl CliRuntimeConfig {
             audit_database_url,
             audit_hmac_secret,
             scopes,
+            stdio_mode,
             live_reconciler_interval_seconds,
             live_trading_config,
             live_limit_policy,

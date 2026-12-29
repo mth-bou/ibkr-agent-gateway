@@ -1,10 +1,10 @@
 //! Read-only diagnostics for the configured backend and local MCP capabilities.
 
-use super::{output::print_output, runtime::CliRuntime};
+use super::{output::print_output, profile::StdioMode, runtime::CliRuntime};
 use crate::internal::{
     auth::ACCOUNTS_READ,
     domain::{BrokerBackendKind, BrokerSessionVisibility, ErrorCode, GatewayError},
-    mcp::registry::visible_tool_schemas,
+    mcp::registry::transport_tool_schemas,
 };
 use serde_json::json;
 use std::time::Duration;
@@ -72,14 +72,19 @@ pub(super) async fn run(runtime: &CliRuntime, json: bool) -> Result<(), GatewayE
         BrokerBackendKind::ClientPortalGateway => ("broker", "Client Portal Gateway"),
         BrokerBackendKind::SidecarRelay => ("relay", "Read-only sidecar relay"),
     };
-    let tools = visible_tool_schemas(&runtime.scopes, false).len();
+    let tools = transport_tool_schemas(
+        &runtime.scopes,
+        runtime.stdio_mode == StdioMode::Simulation,
+        runtime.stdio_mode != StdioMode::BrokerPaper,
+    )
+    .len();
     let oauth = if runtime.remote_mcp_config.enabled {
         "configured"
     } else {
         "disabled"
     };
     let human = format!(
-        "{description}\nAudit chain valid\nSession usable\n{account_check}\nLocal MCP stdio exposes {tools} tools without OAuth\nRemote OAuth {oauth}. Remote deployment was not tested."
+        "{description}\nAudit chain valid\nSession usable\n{account_check}\nLocal MCP stdio profile provides {tools} tools without OAuth\nRemote OAuth {oauth}. Remote deployment was not tested."
     );
     print_output(
         json,

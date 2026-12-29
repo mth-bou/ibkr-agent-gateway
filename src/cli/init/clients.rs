@@ -1,5 +1,6 @@
 //! Emit standalone client fragments. Never edit a user's existing client settings.
-use super::{Backend, Profile, invalid, write_private};
+use super::{invalid, write_private};
+use crate::cli::profile::StdioMode;
 use crate::internal::domain::GatewayError;
 use clap::ValueEnum;
 use serde_json::{Value, json};
@@ -24,8 +25,7 @@ pub enum Client {
 pub(super) fn write_clients(
     directory: &Path,
     selected: Client,
-    profile: Profile,
-    backend: Backend,
+    mode: StdioMode,
 ) -> Result<Vec<&'static str>, GatewayError> {
     let executable =
         std::env::current_exe().map_err(|_| invalid("Cannot locate the gateway executable"))?;
@@ -38,12 +38,12 @@ pub(super) fn write_clients(
         "--transport",
         "stdio",
     ];
-    match (profile, backend) {
-        (Profile::Paper, Backend::Fake) => args.push("--enable-paper-simulation"),
-        (Profile::Paper, Backend::ClientPortal) => args.extend(["--paper-broker", "client-portal"]),
+    match mode {
+        StdioMode::Simulation => args.push("--enable-paper-simulation"),
+        StdioMode::BrokerPaper => args.extend(["--paper-broker", "client-portal"]),
         // Enabling live configuration alone must never produce simulated broker receipts.
-        (Profile::Live, _) => args.extend(["--live-broker", "refusing"]),
-        (Profile::ReadOnly | Profile::Research, _) => {}
+        StdioMode::RefuseLive => args.extend(["--live-broker", "refusing"]),
+        StdioMode::Standard => {}
     }
     let entry = json!({"command":super::utf8(&executable)?, "args":args});
     let mut files = Vec::new();

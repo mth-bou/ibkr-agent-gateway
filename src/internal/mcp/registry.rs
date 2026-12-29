@@ -175,13 +175,6 @@ pub fn local_tool_schemas_for_scopes(scopes: &ScopeSet) -> Vec<ToolSchema> {
     transport_tool_schemas(scopes, false, true)
 }
 
-pub(crate) fn visible_tool_schemas(
-    scopes: &ScopeSet,
-    enable_paper_simulation: bool,
-) -> Vec<ToolSchema> {
-    transport_tool_schemas(scopes, enable_paper_simulation, true)
-}
-
 /// Filter discovery only. Direct calls still run the writer's capability checks.
 pub(crate) fn transport_tool_schemas(
     scopes: &ScopeSet,

@@ -232,6 +232,11 @@ fn local_profiles_select_scopes_and_writers_without_enabling_live_trading() -> T
             assert!(!args.contains(&json!("client-portal")));
         }
         let tools = home.describe(&entry, &directory)?;
+        if backend == "fake" {
+            let config = format!("{folder}/gateway.json");
+            let report = home.run(&["doctor", "--config", &config], true)?;
+            assert_eq!(report["stdio_tools"], tools.len());
+        }
         assert!(tools.iter().any(|tool| tool == "ibkr_order_preview"));
         assert!(tools.iter().all(|tool| !tool.contains("_live_")));
         assert_eq!(
@@ -246,6 +251,11 @@ fn local_profiles_select_scopes_and_writers_without_enabling_live_trading() -> T
             assert_eq!(
                 cfg["paper_trading"]["allowed_accounts"],
                 json!(["DU789123"])
+            );
+            assert!(
+                !tools
+                    .iter()
+                    .any(|name| name == "ibkr_paper_bracket_order_submit")
             );
             assert_eq!(entry["args"][6], "--paper-broker");
             assert_eq!(entry["args"][7], "client-portal");

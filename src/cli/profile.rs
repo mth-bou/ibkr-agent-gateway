@@ -3,7 +3,7 @@ use crate::internal::auth::{
     ACCOUNTS_READ, HEALTH_READ, LIVE_SCOPES, MARKETDATA_READ, ORDERS_READ, PAPER_SCOPES,
     PORTFOLIO_READ, POSITIONS_READ, PREVIEW_SCOPES, ScopeSet,
 };
-use crate::internal::domain::{ErrorCode, GatewayError};
+use crate::internal::domain::{BrokerBackendKind, ErrorCode, GatewayError};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -52,7 +52,25 @@ pub enum Profile {
     Live,
 }
 
+/// Launch options used by generated clients. These never enable a writer at runtime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StdioMode {
+    Standard,
+    Simulation,
+    BrokerPaper,
+    RefuseLive,
+}
+
 impl Profile {
+    pub(super) fn stdio_mode(self, backend: BrokerBackendKind) -> StdioMode {
+        match (self, backend) {
+            (Self::Paper, BrokerBackendKind::Fake) => StdioMode::Simulation,
+            (Self::Paper, BrokerBackendKind::ClientPortalGateway) => StdioMode::BrokerPaper,
+            (Self::Live, _) => StdioMode::RefuseLive,
+            _ => StdioMode::Standard,
+        }
+    }
+
     pub(super) fn scopes(
         self,
         paper_enabled: bool,
