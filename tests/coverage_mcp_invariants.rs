@@ -75,3 +75,28 @@ fn http_facades_require_market_access_for_impact_and_benchmark_only() -> TestRes
     }
     Ok(())
 }
+
+#[test]
+fn remote_identity_requires_both_issuer_and_subject() -> TestResult {
+    use ibkr_agent_gateway::testing::{
+        auth::{OAuthContextInput, remote_auth_context_from_input},
+        domain::{ErrorCode, RequestId, SessionId},
+    };
+    for (issuer, subject) in [(" ", "user"), (remote_oauth::ISSUER, "\t")] {
+        let input = OAuthContextInput {
+            issuer: issuer.into(),
+            subject: subject.into(),
+            audience: remote_oauth::AUDIENCE.into(),
+            scopes: [PORTFOLIO_READ.into()].into(),
+            expires_at: OffsetDateTime::now_utc() + Duration::minutes(1),
+            request_id: RequestId::new(),
+            session_id: SessionId::new(),
+            token_id_hash: None,
+        };
+        let error = remote_auth_context_from_input(input)
+            .err()
+            .ok_or("incomplete OAuth identity accepted")?;
+        assert_eq!(error.code, ErrorCode::AuthTokenInvalid);
+    }
+    Ok(())
+}

@@ -57,24 +57,19 @@ pub struct RemoteAuthContext {
 pub fn remote_auth_context_from_input(
     input: OAuthContextInput,
 ) -> Result<RemoteAuthContext, GatewayError> {
-    if input.subject.trim().is_empty() {
-        return Err(GatewayError::new(
+    let invalid_identity = || {
+        GatewayError::new(
             ErrorCode::AuthTokenInvalid,
-            "OAuth subject is empty",
+            "Remote user id requires an issuer and subject",
             false,
-            Some("Use a token with a stable subject".to_string()),
-        ));
+            Some("Use a token with issuer and subject".to_string()),
+        )
+    };
+    if input.issuer.trim().is_empty() || input.subject.trim().is_empty() {
+        return Err(invalid_identity());
     }
-
-    let user_id =
-        LocalUserId::new(format!("{}:{}", input.issuer, input.subject)).ok_or_else(|| {
-            GatewayError::new(
-                ErrorCode::AuthTokenInvalid,
-                "Remote user id could not be derived",
-                false,
-                Some("Use a token with issuer and subject".to_string()),
-            )
-        })?;
+    let user_id = LocalUserId::new(format!("{}:{}", input.issuer, input.subject))
+        .ok_or_else(invalid_identity)?;
     let scopes = ScopeSet::local_with_live(input.scopes)?;
 
     Ok(RemoteAuthContext {
