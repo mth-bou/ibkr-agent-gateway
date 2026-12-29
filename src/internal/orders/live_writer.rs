@@ -268,11 +268,9 @@ mod tests {
         );
     }
 
-    fn order() -> ValidatedOrder {
-        let Some(currency) = CurrencyCode::new("USD") else {
-            unreachable!("USD is a valid currency code");
-        };
-        ValidatedOrder {
+    fn order() -> Result<ValidatedOrder, Box<dyn std::error::Error>> {
+        let currency = CurrencyCode::new("USD").ok_or("USD")?;
+        Ok(ValidatedOrder {
             validated_order_id: ValidatedOrderId::new(),
             preview_id: crate::internal::domain::OrderPreviewId::new(),
             intent_id: OrderIntentId::new(),
@@ -293,58 +291,51 @@ mod tests {
             time_in_force: TimeInForce::Day,
             expires_at: OffsetDateTime::now_utc() + Duration::minutes(5),
             warnings: Vec::new(),
-        }
+        })
     }
 
     #[tokio::test]
-    async fn local_candidate_submit_returns_deterministic_id() {
+    async fn local_candidate_submit_returns_deterministic_id()
+    -> Result<(), Box<dyn std::error::Error>> {
         let writer = LocalCandidateLiveWriter;
-        let Ok(key) = IdempotencyKey::new("test-key") else {
-            unreachable!("non-empty key");
-        };
-        let Ok(receipt) = writer.submit_live(&order(), &key).await else {
-            unreachable!("local candidate writer must succeed");
-        };
+        let key = IdempotencyKey::new("test-key")?;
+        let receipt = writer.submit_live(&order()?, &key).await?;
         assert_eq!(receipt.broker_order_id.as_str(), "local-candidate-test-key");
         assert_eq!(receipt.broker_status.as_deref(), Some("LocalCandidate"));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn local_candidate_cancel_echoes_broker_id() {
+    async fn local_candidate_cancel_echoes_broker_id() -> Result<(), Box<dyn std::error::Error>> {
         let writer = LocalCandidateLiveWriter;
-        let Ok(key) = IdempotencyKey::new("test-key") else {
-            unreachable!("non-empty key");
-        };
+        let key = IdempotencyKey::new("test-key")?;
         let order_id = BrokerOrderId::from_static("known-broker-id");
-        let Ok(receipt) = writer
+        let receipt = writer
             .cancel_live(&AccountId::from_static("U1234567"), &order_id, &key)
-            .await
-        else {
-            unreachable!("local candidate writer must succeed");
-        };
+            .await?;
         assert_eq!(receipt.broker_order_id, order_id);
         assert!(receipt.accepted);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn refusing_writer_refuses_submit_and_cancel() {
+    async fn refusing_writer_refuses_submit_and_cancel() -> Result<(), Box<dyn std::error::Error>> {
         let writer = RefusingLiveWriter;
-        let Ok(key) = IdempotencyKey::new("k") else {
-            unreachable!("non-empty key");
-        };
+        let key = IdempotencyKey::new("k")?;
         let order_id = BrokerOrderId::from_static("any");
-        let submit_error = writer.submit_live(&order(), &key).await;
-        let Err(submit_error) = submit_error else {
-            unreachable!("RefusingLiveWriter must refuse submit");
-        };
-        assert_eq!(submit_error.code, ErrorCode::LiveTradingDisabled);
+        let submit_error = writer.submit_live(&order()?, &key).await;
+        assert_eq!(
+            submit_error.err().map(|error| error.code),
+            Some(ErrorCode::LiveTradingDisabled)
+        );
 
         let cancel_error = writer
             .cancel_live(&AccountId::from_static("U1234567"), &order_id, &key)
             .await;
-        let Err(cancel_error) = cancel_error else {
-            unreachable!("RefusingLiveWriter must refuse cancel");
-        };
-        assert_eq!(cancel_error.code, ErrorCode::LiveTradingDisabled);
+        assert_eq!(
+            cancel_error.err().map(|error| error.code),
+            Some(ErrorCode::LiveTradingDisabled)
+        );
+        Ok(())
     }
 }

@@ -94,33 +94,46 @@ mod tests {
     use time::OffsetDateTime;
 
     #[test]
-    fn default_policy_refuses_preview() {
+    fn default_policy_refuses_preview() -> Result<(), Box<dyn std::error::Error>> {
         let policy = RiskPolicy::default();
-        let decision = run_risk_checks(&intent(), &policy);
+        let decision = run_risk_checks(&intent()?, &policy);
 
         assert!(matches!(decision, super::RiskDecision::Refuse { .. }));
+        Ok(())
     }
 
     #[test]
-    fn enabled_policy_allows_basic_limit_stock() {
+    fn enabled_policy_allows_basic_limit_stock() -> Result<(), Box<dyn std::error::Error>> {
         let policy = RiskPolicy {
             enabled: true,
             ..RiskPolicy::default()
         };
-        let decision = run_risk_checks(&intent(), &policy);
+        let decision = run_risk_checks(&intent()?, &policy);
 
         assert!(matches!(decision, super::RiskDecision::Allow { .. }));
+        Ok(())
     }
 
-    fn intent() -> OrderIntent {
-        let Some(account_id) = AccountId::new("DU1234567") else {
-            unreachable!("static account id should be valid");
+    #[test]
+    fn capped_preview_requires_a_deterministic_price() -> Result<(), Box<dyn std::error::Error>> {
+        let mut candidate = intent()?;
+        candidate.order_type = PreviewOrderType::Stop;
+        candidate.stop_price = candidate.limit_price.take();
+        let policy = RiskPolicy {
+            enabled: true,
+            max_notional: candidate.stop_price.clone(),
+            ..RiskPolicy::default()
         };
-        let Some(currency) = CurrencyCode::new("USD") else {
-            unreachable!("static currency should be valid");
-        };
+        assert!(
+            matches!(run_risk_checks(&candidate,&policy), super::RiskDecision::Refuse {refusals} if refusals.iter().any(|r|r.code=="ORDER_NOTIONAL_UNAVAILABLE"))
+        );
+        Ok(())
+    }
 
-        OrderIntent {
+    fn intent() -> Result<OrderIntent, Box<dyn std::error::Error>> {
+        let account_id = AccountId::from_static("DU1234567");
+        let currency = CurrencyCode::new("USD").ok_or("USD")?;
+        Ok(OrderIntent {
             intent_id: OrderIntentId::new(),
             account_id,
             account_mode: AccountMode::Paper,
@@ -144,6 +157,6 @@ mod tests {
             rationale: None,
             created_by: LocalUserId::from_static("local-user"),
             created_at: OffsetDateTime::UNIX_EPOCH,
-        }
+        })
     }
 }
