@@ -47,13 +47,17 @@ impl Profile {
         Ok(())
     }
 
-    fn run(&self, args: &[&str], error: Option<ErrorCode>) -> TestResult<Value> {
-        let output = Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ibkr-agent"));
+        command
             .env("IBKR_TEST_KEY", &self.key)
             .args(["--json", "--config"])
-            .arg(self.dir.join("config.json"))
-            .args(args)
-            .output()?;
+            .arg(self.dir.join("config.json"));
+        command
+    }
+
+    fn run(&self, args: &[&str], error: Option<ErrorCode>) -> TestResult<Value> {
+        let output = self.command().args(args).output()?;
         assert_eq!(
             output.status.success(),
             error.is_none(),
@@ -192,5 +196,150 @@ fn status_and_monitoring_use_distinct_scopes_without_changing_the_gate() -> Test
         profile.run(&["audit", "verify"], None)?["chain_valid"],
         true
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_counter_failure_releases_the_key_and_approval_before_dispatch() -> TestResult {
+    use ibkr_agent_gateway::{
+        cli::commands::orders_live::{LiveCommandGates, LiveOrderCommandRuntime, submit},
+        testing::{
+            audit::SqliteAuditWriter,
+            domain::{AccountMode, AuditEventId, BrokerOrderId, LocalUserId},
+            orders::{
+                IdempotencyKey, KillSwitch, LiveOrderLifecycleRecord, LiveOrderLifecycleStatus,
+                LocalCandidateLiveWriter, create_order_preview,
+            },
+        },
+    };
+    let db = SqliteAuditWriter::connect(
+        "sqlite::memory:",
+        std::sync::Arc::new(AuditHmacKey::ephemeral()?),
+    )
+    .await?;
+    let account = live::account_id();
+    db.set_live_kill_switch(&KillSwitch::open(
+        LocalUserId::from_static("operator"),
+        "test rate counter",
+    ))
+    .await?;
+    let legacy = LiveOrderLifecycleRecord {
+        account_id: account.clone(),
+        broker_order_id: BrokerOrderId::from_static("legacy"),
+        status: LiveOrderLifecycleStatus::Filled,
+        notional: None,
+        execution_correlation: None,
+        updated_at: time::OffsetDateTime::now_utc(),
+    };
+    db.insert_order_idempotency(
+        &IdempotencyKey::new("legacy-receipt")?,
+        "hash",
+        &json!(legacy),
+    )
+    .await?;
+    let order = live::validated_order(account.clone())?;
+    let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
+    db.append_order_preview_for_mode(&preview, &order, AccountMode::Live)
+        .await?;
+    let approval = live::approval_for_order(account.clone(), &order);
+    db.append_approval(&approval).await?;
+    let key = IdempotencyKey::new("cli-rate-rejected")?;
+    let fixtures = live::fresh_live_fixtures()?;
+    let failure = submit(
+        LiveOrderCommandRuntime {
+            audit_writer: &db,
+            backend: &fixtures.backend,
+            writer: &LocalCandidateLiveWriter,
+            live_config: &live::live_config(account.clone()),
+            live_policy: Some(&live::live_limit_policy()?),
+        },
+        account.as_str(),
+        &approval.approval_id.as_uuid().to_string(),
+        key.as_str(),
+        LiveCommandGates {
+            enable_live: true,
+            live_scope: true,
+            open_kill_switch: false,
+            acknowledge_migration: true,
+        },
+        true,
+    )
+    .await
+    .err()
+    .ok_or("accepted unknown session notional")?;
+    assert_eq!(failure.code, ErrorCode::LiveLimitRefused);
+    assert!(failure.message.contains("Historical live exposure"));
+    assert!(db.reserved_approvals(&key).await?.is_empty());
+    assert!(db.replay_order_idempotency(&key, "unused").await?.is_none());
+    assert_eq!(
+        db.load_approval(&approval.approval_id).await?,
+        Some(approval)
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_safety_settings_stop_before_audit_startup() -> TestResult {
+    let profile = Profile::new()?;
+    let path = profile.dir.join("config.json");
+    let base: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    for (field, invalid, expected) in [
+        (
+            "/live_trading/risk_policy_id",
+            json!("mismatched-policy"),
+            ErrorCode::ConfigInvalid,
+        ),
+        (
+            "/live_trading/allowed_accounts",
+            json!([" "]),
+            ErrorCode::ConfigInvalid,
+        ),
+        (
+            "/live_trading/limit_policy/frequency_limit/window_seconds",
+            json!(0),
+            ErrorCode::ConfigInvalid,
+        ),
+        (
+            "/live_trading/limit_policy/session_limit/max_orders_per_session",
+            json!(0),
+            ErrorCode::ConfigInvalid,
+        ),
+        (
+            "/live_trading/limit_policy/max_quote_age_seconds",
+            json!(0),
+            ErrorCode::ConfigInvalid,
+        ),
+        ("/audit/sqlite_path", json!(""), ErrorCode::ConfigInvalid),
+        (
+            "/audit",
+            json!({"sqlite_path":"sqlite::memory:","hmac_secret_env":"IBKR_TEST_KEY","live_write_retention_days":1}),
+            ErrorCode::AuditWriteFailed,
+        ),
+        (
+            "/safety",
+            json!({"live_trading_enabled":true,"sidecar_enabled":true}),
+            ErrorCode::ConfigSidecarForbidden,
+        ),
+        (
+            "/broker",
+            json!({"backend":"client_portal_gateway"}),
+            ErrorCode::ConfigMissingBrokerBaseUrl,
+        ),
+        (
+            "/broker",
+            json!({"backend":"client_portal_gateway","base_url":"invalid-url"}),
+            ErrorCode::ConfigInvalid,
+        ),
+    ] {
+        let mut settings = base.clone();
+        *settings.pointer_mut(field).ok_or("missing test setting")? = invalid;
+        std::fs::write(&path, serde_json::to_vec(&settings)?)?;
+        let output = profile.command().arg("health").output()?;
+        assert!(!output.status.success(), "{field}");
+        let error: Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(error["code"], json!(expected), "{field}: {error}");
+        assert!(error["audit_event_id"].is_null());
+        assert!(!profile.dir.join("audit.sqlite3").exists());
+    }
     Ok(())
 }
