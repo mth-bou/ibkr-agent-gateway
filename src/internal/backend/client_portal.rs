@@ -282,3 +282,24 @@ fn mapping_diagnostics_never_quote_broker_values() -> Result<(), Box<dyn std::er
     assert!(!serde_json::to_string(&mapped)?.contains("private-"));
     Ok(())
 }
+
+#[tokio::test]
+async fn history_filters_do_not_turn_unsupported_history_into_an_empty_result()
+-> Result<(), Box<dyn std::error::Error>> {
+    let backend = ClientPortalBackend::new(
+        ClientPortalClient::new(url::Url::parse("http://127.0.0.1")?, true)?,
+        Arc::new(AuditHmacKey::ephemeral()?),
+    );
+    let now = time::OffsetDateTime::now_utc();
+    let result = backend
+        .orders_history(&OrdersHistoryRequest {
+            account_id: AccountId::from_static("DU1234567"),
+            from: Some(now - time::Duration::DAY),
+            to: Some(now),
+            limit: 1,
+            status: None,
+        })
+        .await;
+    assert!(matches!(result,Err(error) if error.code==ErrorCode::BrokerCapabilityUnavailable));
+    Ok(())
+}

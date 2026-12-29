@@ -91,3 +91,46 @@ async fn quote_deadline_covers_work_between_http_calls() -> Test {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn snapshots_cannot_be_reinterpreted_as_another_instrument_class() -> Test {
+    use crate::internal::{audit::AuditHmacKey, backend::ClientPortalBackend, domain::ContractId};
+    use serde_json::json;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    for class in ["STK", "BOND"] {
+        let server = MockServer::start().await;
+        for (route, body) in [
+            ("/iserver/accounts", json!({})),
+            (
+                "/trsrv/secdef",
+                json!({"secdef":[{"conid":1, "assetClass":class}]}),
+            ),
+            (
+                "/iserver/marketdata/snapshot",
+                json!([{"conid":1,"_updated":1702317649000_i64,"7686":"2028-01-05","7308":"0.5","6509":"R"}]),
+            ),
+        ] {
+            Mock::given(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let client = ClientPortalClient::new(Url::parse(&server.uri())?, true)?;
+        let error = if class == "STK" {
+            client
+                .grouped_option_greeks(&[ContractId::from_static("1")])
+                .await
+                .err()
+        } else {
+            let backend =
+                ClientPortalBackend::new(client, std::sync::Arc::new(AuditHmacKey::ephemeral()?));
+            events::calendar(&backend, "1").await.err()
+        };
+        assert_eq!(
+            error.map(|e| e.code),
+            Some(ErrorCode::InputUnsupportedAssetClass)
+        );
+    }
+    Ok(())
+}

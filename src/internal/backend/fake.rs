@@ -436,20 +436,39 @@ mod tests {
     use crate::internal::domain::ErrorCode;
     use std::path::Path;
 
+    #[tokio::test]
+    async fn malformed_embedded_fixtures_do_not_leak_input_and_ambiguous_searches_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{FakeBackend, IbkrBackend};
+        let demo = FakeBackend::embedded();
+        assert!(demo.market_policy().is_none());
+        let err = demo
+            .load::<u32>("sample.json", "private-bad-json")
+            .await
+            .err()
+            .ok_or("invalid fixture accepted")?;
+        assert_eq!(err.code, ErrorCode::BrokerResponseInvalid);
+        assert!(err.message.contains("sample.json"));
+        assert!(!format!("{err:?}").contains("private-"));
+        let first = demo.resolve_contract("AAPL").await?;
+        let second = demo.resolve_contract("IBM").await?;
+        let result = crate::internal::backend::resolve_unique_contract([first, second]);
+        assert!(matches!(result,Err(error) if error.code == ErrorCode::InputAmbiguousContract));
+        Ok(())
+    }
+
     #[test]
     fn rejects_parent_dir_components() {
-        let Err(error) = safe_join(Path::new("/srv/fixtures"), "../../etc/passwd") else {
-            unreachable!("parent-dir traversal must be rejected");
-        };
-        assert_eq!(error.code, ErrorCode::BrokerResponseInvalid);
+        assert!(
+            matches!(safe_join(Path::new("/srv/fixtures"), "../../etc/passwd"), Err(e) if e.code == ErrorCode::BrokerResponseInvalid)
+        );
     }
 
     #[test]
     fn rejects_absolute_relative_path() {
-        let Err(error) = safe_join(Path::new("/srv/fixtures"), "/etc/passwd") else {
-            unreachable!("absolute relative path must be rejected");
-        };
-        assert_eq!(error.code, ErrorCode::BrokerResponseInvalid);
+        assert!(
+            matches!(safe_join(Path::new("/srv/fixtures"), "/etc/passwd"), Err(e) if e.code == ErrorCode::BrokerResponseInvalid)
+        );
     }
 
     #[test]
@@ -466,10 +485,9 @@ mod tests {
 
     #[test]
     fn rejects_embedded_parent_segment() {
-        let Err(error) = safe_join(Path::new("/srv/fixtures"), "v1/../../../etc/passwd") else {
-            unreachable!("embedded traversal must be rejected");
-        };
-        assert_eq!(error.code, ErrorCode::BrokerResponseInvalid);
+        assert!(
+            matches!(safe_join(Path::new("/srv/fixtures"), "v1/../../../etc/passwd"), Err(e) if e.code == ErrorCode::BrokerResponseInvalid)
+        );
     }
 
     #[test]

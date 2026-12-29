@@ -135,6 +135,13 @@ mod policy_tests {
             verify_tls: true,
             audit_hmac_key: Arc::new(AuditHmacKey::ephemeral()?),
         };
+        config.fixture_root = PathBuf::from("private-directory");
+        assert!(!format!("{config:?}").contains("private-"));
+        let mut missing = config.clone();
+        missing.client_portal_base_url = None;
+        assert!(
+            matches!(create_backend(missing), Err(e) if e.code == ErrorCode::ConfigMissingBrokerBaseUrl)
+        );
         let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/loopback-ca.pem");
         let build = |config, path: &Path| {
             create_backend_with_local_ca(config, MarketDataPolicy::default(), Some(path))
