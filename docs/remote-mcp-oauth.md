@@ -4,7 +4,31 @@ Remote MCP is disabled by default. Enabling it requires both the remote MCP
 configuration block and the explicit safety flag, so an incomplete deployment
 fails closed instead of exposing unauthenticated broker tools.
 
-The CLI YAML config uses `safety.remote_mcp_enabled`. The public Rust
+## Generate an endpoint profile
+
+Prepare the configuration offline, using the public URLs of the intended
+service and trusted authorization server. The following example uses sample
+broker data and a new directory.
+
+```bash
+ibkr-agent init --non-interactive --directory "$HOME/.ibkr-remote" --client remote \
+  --remote-url https://gateway.example.com/mcp --issuer https://auth.example.com/ \
+  --jwks-url https://auth.example.com/.well-known/jwks.json
+ibkr-agent --config "$HOME/.ibkr-remote/gateway.json" doctor
+ibkr-agent --config "$HOME/.ibkr-remote/gateway.json" mcp serve --transport http --enable-remote-mcp --describe --json
+```
+
+The generated profile allows `read-only` or `research` permissions. The MCP
+resource is also the accepted audience. Check the exact issuer, including any
+trailing slash. The files `remote.json` and `cursor-remote-oauth.json` contain
+the public endpoint and requested scopes. The Cursor template references
+`IBKR_MCP_OAUTH_CLIENT_ID`. Provision the issuer, registered client and HTTPS
+proxy separately. Initialization and inspection open no listener.
+Omitting `--describe` starts the service on `127.0.0.1:8080` by default.
+
+## Manual configuration
+
+The CLI YAML or JSON config uses `safety.remote_mcp_enabled`. The public Rust
 `GatewayConfiguration` struct exposes the equivalent SDK-facing field as
 `safety.remote_public_mcp_enabled`.
 
@@ -16,8 +40,8 @@ Minimum configuration fields:
 - `remote_mcp.jwks_url`: JWKS endpoint used for token signature checks
 - `remote_mcp.audiences`: accepted token audiences/resources
 - `remote_mcp.allowed_scopes`: gateway scopes that may be granted remotely
-- `remote_mcp.token_id_hmac_secret_env`: environment variable containing the
-  deployment secret used to hash token ids for audit correlation (at least 32 random bytes)
+- `remote_mcp.token_id_hmac_secret_env` or `remote_mcp.token_id_hmac_secret_file`
+  supplies a separate secret for token ID correlation (at least 32 random bytes)
 - `remote_mcp.rate_limit_max_requests`: requests per TCP peer and per verified
   principal per window. Forwarding and session headers do not select quotas.
   Clients behind the same proxy share its peer budget. The in-memory table

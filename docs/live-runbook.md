@@ -5,6 +5,12 @@ must be reversible at runtime through the kill switch.
 
 ## Enablement
 
+`ibkr-agent init --backend client-portal --profile live` generates a disabled
+template. Its MCP client entry explicitly uses `--live-broker refusing`.
+Keep it until the enablement checks and broker qualification are complete.
+Selecting `--live-broker client-portal` is a separate operator action.
+The `local-candidate` writer returns simulated receipts, including cancellations.
+
 1. Complete `docs/paper-to-live.md`.
 2. Configure `live_trading.enabled: true`.
 3. Add only intended live accounts to `live_trading.allowed_accounts`.

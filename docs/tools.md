@@ -1,8 +1,9 @@
 # CLI and Tool Commands
 
-This document lists the developer-facing CLI flows. Without `--config`, the CLI
-uses fake fixtures and a local SQLite audit/state file under the system temp
-directory. With `--config`, a missing or invalid file fails closed.
+Start with [local setup](getting-started-local.md) for `init` and `doctor`.
+Without `--config`, broker commands below use embedded sample data and
+temporary SQLite state. Only `doctor` searches for a profile installed in
+`~/.ibkr-agent/`. A missing or invalid explicit configuration fails closed.
 
 ## Health, Session, and Accounts
 

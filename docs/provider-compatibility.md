@@ -33,9 +33,21 @@ structured results, authorization denials and selected configuration/audit.
 They do not authenticate actual providers or IBKR. Dated measurements are in
 the source checkout's `specs/012-provider-qualification/validation.md`.
 
+### Local discovery checks on 2026-12-29
+
+Claude Code 2.1.318 reported both generated `claude-desktop.json` entries
+as connected in separate offline tests with `read-only` and fake `paper`.
+Codex CLI 0.180.0 loaded the generated TOML and discovered 12 and 29 tools
+respectively. These checks used isolated settings and no model sessions.
+Claude Desktop itself, prompt-driven calls and provider authentication
+remain unverified.
+
 ## Client profiles
 
-Profiles are under `examples/mcp-clients/`:
+[Local setup](getting-started-local.md) generates ready-to-import fragments
+with absolute paths and a private gateway key file. The model provider and
+credentials are configured in the MCP client. The alternative manual templates
+under `examples/mcp-clients/` use environment variables.
 
 | Profile | Usage |
 |---------|-------|
@@ -46,7 +58,7 @@ Profiles are under `examples/mcp-clients/`:
 | `cursor-remote-oauth.json` | Remote HTTPS/public OAuth client template |
 
 Set the executable and absolute gateway config path. `--config` selects the
-configuration; the CLI does not read `IBKR_CONFIG`. Profiles explicitly pass
+configuration; the CLI does not read `IBKR_CONFIG`. Manual profiles explicitly pass
 `IBKR_AUDIT_HMAC_SECRET` to the MCP child process: Cursor uses
 `${env:IBKR_AUDIT_HMAC_SECRET}`; Continue uses
 `${{ secrets.IBKR_AUDIT_HMAC_SECRET }}` through its local secret resolution.

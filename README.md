@@ -16,6 +16,8 @@ audit records.
 This project is not affiliated with, endorsed by, or supported by Interactive
 Brokers.
 
+[Connect an MCP client](docs/getting-started-local.md) · [Quick start](#quick-start) · [Rust SDK](docs/public-api.md)
+
 ## Why This Exists
 
 Use it when you want an agent, internal tool, or operator workflow to inspect an
@@ -88,8 +90,8 @@ building on [011 sidecar network daemon](specs/011-sidecar-network-daemon/tasks.
 and [010 correctness and readiness](specs/010-correctness-readiness/tasks.md).
 Supported integration modes are embedded Rust SDK, local CLI/MCP stdio and
 explicitly enabled remote MCP HTTP/OAuth, with an optional sidecar read backend.
-Actual client sessions remain unqualified; automated SDK tests cover local
-protocol behavior.
+Local discovery tests and SDK contracts cover part of the client workflow.
+External provider sessions remain unqualified.
 See [provider compatibility](docs/provider-compatibility.md) for local clients
 and the optional `compat-probe` deployment diagnostic.
 [Roadmap status](specs/000-project-roadmap/tasks.md) distinguishes completed
@@ -105,8 +107,8 @@ Use `--live-broker client-portal` with a Client Portal Gateway config to call
 the bundled broker adapter — see
 [docs/production-readiness.md](docs/production-readiness.md).
 
-The MCP registry currently exposes 45 explicit tools when all scopes are
-enabled. The full tool and scope matrix is documented in
+The registry has 45 standard tools and one optional offline simulation tool.
+Discovery depends on permissions and writer capabilities. The full tool and scope matrix is documented in
 [docs/mcp-local.md](docs/mcp-local.md) and [docs/scopes.md](docs/scopes.md).
 
 ## Safety Model 🛡️
@@ -124,33 +126,40 @@ Defaults are deliberately conservative:
 - 🚨 live workflows require scope, config, approval, risk, kill switch, audit,
   durable idempotency, and paper-to-live migration gates.
 
-## Quick Start 🚀
+## Quick Start
 
-Smoke-test the local fake backend from a checkout:
-
-```bash
-cargo run --bin ibkr-agent -- health --json
-cargo run --bin ibkr-agent -- accounts list --json
-cargo run --bin ibkr-agent -- mcp serve --transport stdio --describe --json
-```
-
-Install the CLI from the checkout:
+For the onboarding commands in this checkout, install the current source.
+The published crate can be installed with `cargo install --locked ibkr-agent-gateway`.
+Available commands depend on the installed version.
 
 ```bash
-cargo install --path .
-ibkr-agent health --json
+cargo install --locked --path .
+ibkr-agent init
+ibkr-agent doctor
 ```
 
-Or install the binary from crates.io:
+Accept the defaults for an offline demo. Merge the generated server entry
+from `~/.ibkr-agent/` into the selected MCP client and reload it. Ask the
+client to list the sample accounts and summarize their positions. The client
+manages LLM access. Local stdio needs no provider key in the gateway and no
+OAuth service.
+
+See [first connection](docs/getting-started-local.md) for Claude Desktop,
+Cursor, Continue, VS Code, Codex and generic stdio settings. The default
+profile grants portfolio reads. Use a new directory to switch to
+[Client Portal](docs/ibkr-client-portal-gateway.md) or
+[paper simulation](docs/mcp-local.md#offline-paper-simulation).
+
+Without setup, these commands use embedded sample data from any directory.
 
 ```bash
-cargo install ibkr-agent-gateway
-ibkr-agent health --json
+ibkr-agent accounts list --json
+ibkr-agent mcp serve --transport stdio --describe --json
 ```
 
-`health` checks process liveness. It does not prove a broker session, account
-access or trading integration. Qualify those through explicit backend config,
-session checks and actual reads.
+`health` checks process liveness. `doctor` checks local audit, session and
+permitted account access. Only `doctor` automatically selects the installed
+gateway configuration. Other broker commands use an explicit `--config`.
 
 Use the SDK from another Rust project:
 

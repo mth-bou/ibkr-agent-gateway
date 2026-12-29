@@ -16,6 +16,21 @@ These guarantees depend on the filesystem and hardware honoring synchronization.
 In-memory databases are ephemeral and cannot use the full-state backup API.
 Custom SDK persistence and writers require application-owned coordination.
 
+## Profile key files
+
+`init` creates a new profile directory containing `gateway.json`, `audit.key`
+and client fragments. The database is `audit.sqlite3`. Remote initialization
+adds an independent `token.key`. On Unix the directory and files are created
+with modes 0700 and 0600. On Windows choose a parent directory with private
+inherited permissions. Keep configuration and key files outside version control.
+
+For each secret choose one source. Use `audit.hmac_secret_file` or
+`audit.hmac_secret_env` for audit, and `remote_mcp.token_id_hmac_secret_file`
+or `remote_mcp.token_id_hmac_secret_env` for token identifiers. Use a private
+regular file with one UTF-8 line of at most 4096 bytes, without symlinks.
+Generated client settings contain paths to the gateway and configuration.
+The key values stay outside the client settings.
+
 ## Complete-State Backup
 
 JSONL audit exports contain audit evidence; they cannot restore workflow state.
@@ -29,6 +44,10 @@ ibkr-agent state backup \
   --hmac-secret-env IBKR_AUDIT_HMAC_SECRET \
   --json
 ```
+
+For a generated profile, pass `--database "$HOME/.ibkr-agent/audit.sqlite3"`
+for backup. Replace `--hmac-secret-env IBKR_AUDIT_HMAC_SECRET` with
+`--hmac-secret-file "$HOME/.ibkr-agent/audit.key"` for both backup and restore.
 
 The command uses explicit files and does not accept `--config`. It opens no
 broker backend and performs no startup broker recovery. Keep the original HMAC

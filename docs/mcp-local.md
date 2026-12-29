@@ -6,69 +6,113 @@ remote HTTP clients.
 Broker authentication remains separate from MCP authorization. MCP bearer
 tokens must never be forwarded to IBKR.
 
+## Local Stdio
+
+Stdio needs no MCP OAuth service. Without `--config`, the server uses embedded
+sample data and the `read-only` profile. Pass a configuration file explicitly
+to use another [permission profile](scopes.md#local-profiles) or a broker.
+
+```bash
+ibkr-agent init --non-interactive --profile read-only --backend fake
+ibkr-agent --config "$HOME/.ibkr-agent/gateway.json" mcp serve --transport stdio --describe --json
+ibkr-agent --config "$HOME/.ibkr-agent/gateway.json" mcp serve --transport stdio
+```
+
+`init` requires a new directory and writes client configuration fragments.
+Merge the selected entry into the client settings. The command with
+`--describe` prints `transport`, `status`, `tool_count` and the ordered list of
+tool names in `tools`, then exits. Omit `--describe` in the client to start
+the line-oriented JSON-RPC server.
+
+## Remote HTTP
+
+HTTP requires explicit [OAuth configuration](remote-mcp-oauth.md) and remote
+enablement. Use the same configuration for inspection and serving.
+
+```bash
+ibkr-agent --config config/remote.example.yaml mcp serve --transport http --enable-remote-mcp --describe --json
+ibkr-agent --config config/remote.example.yaml mcp serve --transport http --enable-remote-mcp --bind 127.0.0.1:8080
+```
+
+The HTTP description reports the maximum set allowed by
+`remote_mcp.allowed_scopes`. Each authenticated client sees the intersection
+with its validated bearer token scopes. The listener serves protected-resource
+metadata and accepts JSON-RPC requests on `POST /mcp`.
+
+## Discovery and calls
+
+`tools/list` includes descriptions, input and output schemas, the primary
+scope in `annotations.scope` and the MCP hints `readOnlyHint`,
+`destructiveHint`, `idempotentHint` and `openWorldHint`. Hints guide the
+client UI. The gateway checks permissions and audits calls independently.
+Some tools require additional broker capabilities or trading gates.
+
+Start with `ibkr_health` to check the gateway, `ibkr_backend_status` to check
+the broker session and `ibkr_accounts_list` to obtain account IDs.
+`ibkr_session_requirements` reports the same session state for login guidance.
+`ibkr_session_renew` sends a keepalive. Manual login may still be required.
+
 ## Result Contract
 
-Successful `tools/call` responses use an object envelope:
+On success, `structuredContent.data` holds the returned object or collection.
+`content` also carries the redacted data as JSON text. A typical result for an
+empty list includes the following fields.
 
 ```json
 { "structuredContent": { "data": [] }, "isError": false }
 ```
 
-`data` contains the tool's underlying object or collection. `content` also
-contains that value serialized as JSON text. The advertised `outputSchema`
-describes the structured envelope; clients reading structured results must use
-`structuredContent.data`. Input schemas are enforced before handlers execute,
-including required, unknown and nested properties. Redaction is performed at
-the output boundary, not by schema annotations alone.
+Inspect the receipt status after order calls. A completed tool can return
+`Refused`, `Cancelled` or `Filled`.
 
-When a valid tool invocation fails with a broker/business error, it returns
-`isError: true` with sanitized text. Unknown tools and invalid arguments are
-JSON-RPC invalid-params errors. Authorization or audit failures remain
-fail-closed protocol/permission errors; they do not become successful data.
-A returned lifecycle receipt can itself have `Refused`, `Cancelled` or `Filled`
-status. Inspect that domain status: `isError: false` means the tool completed,
-not that a working broker order exists.
+| Failure | Client behavior |
+|---------|-----------------|
+| Unknown tool or invalid arguments | JSON-RPC `-32602`. Check the field and type against `tools/list`. Validation messages omit input values and unknown field names. |
+| Missing scope | JSON-RPC `-32000` on stdio. Check the local profile or remote token grants. |
+| Audit or output safety failure | JSON-RPC `-32603` for tool calls. Investigate before continuing. |
+| Broker or business refusal | `isError: true` with sanitized text and `_meta.code`, `_meta.retryable` and `_meta.user_action`. The action is null when absent or filtered. |
 
-The server negotiates protocol versions `2025-11-25`, `2025-06-18`,
-`2025-03-26` and `2024-11-05`; its default is `2025-11-25`. Local protocol and
-schema tests do not prove compatibility with an actual provider client.
+A retry hint never authorizes an order retry. Reconcile uncertain outcomes
+before any further write. See [approval guidance](provider-approval-ux.md).
 
-## Local Stdio
+The default protocol version is `2025-11-25`. The server also negotiates
+`2025-06-18`, `2025-03-26` and `2024-11-05`.
 
-```bash
-ibkr-agent mcp serve --transport stdio --describe --json
-ibkr-agent mcp serve --transport stdio --json
-```
+## Offline paper simulation
 
-Use `--describe` for a smoke check that exits immediately. Omit it when wiring
-an MCP client; the command then runs a line-oriented JSON-RPC stdio loop.
-
-The local server lists only tools whose scopes are enabled by the current CLI
-config. Every `tools/call` enforces the tool scope before backend access and
-writes an audit event for completion, denial, refusal, or failure.
-
-Example client configs live under `examples/mcp-clients/`.
-
-## Remote HTTP
-
-Remote MCP is disabled by default and requires explicit configuration plus the
-independent safety flag. See [remote-mcp-oauth.md](remote-mcp-oauth.md).
-
-Use `--describe` for a config smoke check, or omit it to bind the HTTP listener
-and serve JSON-RPC requests on `POST /mcp`:
+Create a separate fake profile and inspect the same options used by its
+generated client entry.
 
 ```bash
-ibkr-agent mcp serve --transport http --describe --enable-remote-mcp --json
-ibkr-agent --config config/remote.example.yaml mcp serve --transport http --enable-remote-mcp --bind 127.0.0.1:8080
+ibkr-agent init --non-interactive --directory "$HOME/.ibkr-paper-demo" --backend fake --profile paper
+ibkr-agent --config "$HOME/.ibkr-paper-demo/gateway.json" mcp serve --transport stdio --enable-paper-simulation --describe --json
 ```
 
-The HTTP transport validates OAuth/OIDC bearer tokens, serves protected-resource
-metadata, filters tool discovery by granted scopes, and routes authorized
-`tools/call` requests through the same handlers as stdio.
+For a running client, omit `--describe --json`. Call `ibkr_order_preview` with
+these arguments for the generated demo account.
+
+```json
+{
+  "account_id": "DU1234567",
+  "symbol": "AAPL",
+  "side": "buy",
+  "quantity": "1",
+  "order_type": "limit",
+  "limit_price": "100",
+  "time_in_force": "day"
+}
+```
+
+Pass only the returned `preview_id` to `ibkr_paper_order_simulate` before
+expiry. The receipt includes `simulation: true` and `broker_submitted: false`.
+Simulation creates no reusable approval or broker order. It requires both
+preview and paper-submit scopes, enabled paper trading, an explicit fake stdio
+configuration and local candidate writers. HTTP and Client Portal
+configurations cannot enable this tool.
 
 ## Tool Registry
 
-Read tools:
+### Account, market, session and audit tools
 
 | Tool | Scope |
 |------|-------|
@@ -107,19 +151,20 @@ Read tools:
 | `ibkr_audit_tail` | `ibkr:audit:read` |
 | `ibkr_audit_export` | `ibkr:audit:export` |
 
-Preview and paper tools are discoverable when their scopes are enabled:
+### Preview and paper tools
 
 | Tool | Scope |
 |------|-------|
 | `ibkr_order_preview` | `ibkr:orders:preview` |
 | `ibkr_bracket_order_preview` | `ibkr:orders:preview` |
+| `ibkr_paper_order_simulate` (offline opt-in) | `ibkr:orders:preview` and `ibkr:orders:paper:submit` |
 | `ibkr_paper_order_submit` | `ibkr:orders:paper:submit` |
 | `ibkr_paper_order_cancel` | `ibkr:orders:paper:cancel` |
 | `ibkr_paper_order_modify` | `ibkr:orders:paper:modify` |
-| `ibkr_paper_bracket_order_submit` | `ibkr:orders:paper:submit` |
+| `ibkr_paper_bracket_order_submit` (local candidate only) | `ibkr:orders:paper:submit` |
 | `ibkr_approvals_create` | `ibkr:approvals:create` |
 
-Live tools are discoverable when live scopes are enabled:
+### Live tools
 
 | Tool | Scope |
 |------|-------|
@@ -136,35 +181,24 @@ Live submit arguments are `account_id`, `approval_id`, `preview_id`, and
 `idempotency_key`. Live modify arguments are `account_id`, `broker_order_id`,
 `approval_id`, `preview_id`, `idempotency_key`, and at least one bounded
 change. The handlers load approval, preview, live policy, writer, market
-snapshot, and audit state from the server runtime; these values are not trusted
-from the MCP payload. Successful submits are added to the live reconciliation
-backlog. Cancel and modify results preserve the broker status, and only
-terminal states are removed from pending reconciliation.
+snapshot and audit state from the server runtime. Successful submits enter
+the live reconciliation backlog. Cancel and modify results preserve the
+broker status. Only terminal states leave pending reconciliation.
 
-Bracket submit tools require three approvals that belong to the same
-server-persisted bracket preview. Mixed approvals from different preview groups
-are refused before any paper or live writer boundary. Paper bracket submit also
-persists durable idempotency state and consumes the three approvals after a
-successful grouped submit.
+Bracket submit tools require three approvals for the same stored bracket
+preview. Paper bracket submission is a simulation available only with
+`--paper-broker local-candidate`. It records the idempotency key and consumes
+the approvals. With `client-portal` or `refusing`, both transports omit this
+tool from `--describe` and `tools/list` and reject direct calls.
 
-The first `specs/009-mcp-tool-maturity/` additions are consultative and safety
-read tools: PnL, order history, account metadata, kill switch status, live
-limits status, MCP audit export, and explicit session renewal. Write-capable
-modify additions are explicit (`ibkr_paper_order_modify` and
-`ibkr_live_order_modify`), while the generic `ibkr_order_modify` name remains
-forbidden.
-
-The same maturity spec declares contextual reads for news, fundamentals,
-market session/holiday data, FX rates and transfer history. The fake backend
-supports those fixtures; real CPAPI capability is narrower and explicitly
-refuses unimplemented operations. See [production readiness](production-readiness.md). `ibkr_approvals_create`
-is a gateway workflow write, not a broker write: it requires
-`ibkr:approvals:create` and an existing unexpired preview persisted by the
-server.
+Contextual reads such as news, fundamentals, calendars, FX rates and transfer
+history depend on the backend. The fake backend includes fixtures. Unsupported
+Client Portal operations return an explicit refusal.
+See [production readiness](production-readiness.md).
 
 ## Forbidden Generic Write Tools
 
-These generic write-like names remain forbidden:
+The gateway rejects these names before execution.
 
 - `ibkr_order_intent_validate`
 - `ibkr_order_preview_explain`
@@ -173,12 +207,12 @@ These generic write-like names remain forbidden:
 - `ibkr_order_modify`
 - `ibkr_order_approve`
 
-Use the explicit preview, paper, or live-gated tools instead. Direct calls to
-forbidden names return `READONLY_WRITE_FORBIDDEN` and are auditable.
+Use explicit preview, paper or live tools. The gateway audits forbidden calls
+and returns JSON-RPC `-32602`.
 
 ## Safety Boundary
 
 Tool outputs must not include broker cookies, tokens, credentials, sensitive
 headers, local secret paths, or raw Client Portal Gateway session material.
-Scope checks happen before broker access. Missing scope returns
-`AUTH_MISSING_SCOPE` and does not call the backend.
+Missing scopes prevent broker access. The gateway records the denial as
+`AUTH_MISSING_SCOPE`.

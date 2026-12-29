@@ -42,8 +42,11 @@ production.
 - HTTPS always verifies the certificate chain and hostname. Keep
   `broker.allow_insecure_tls_for_localhost: false` and `verify_broker_tls: true`
   for the sidecar. Omit `with_verify_tls(false)` in SDK clients.
-- For a private CA on `localhost` or a loopback IP, set
-  `IBKR_CPAPI_LOCAL_CA_FILE` to a trusted PEM CA bundle (maximum 64 KiB).
+- For a private CA on `localhost` or a loopback IP, pass `--ca-file` to
+  [init](getting-started-local.md#connect-a-local-broker). The resulting
+  `broker.local_ca_file` takes precedence over `IBKR_CPAPI_LOCAL_CA_FILE` for
+  CLI and MCP reads and writes. The SDK can use the environment variable.
+  Supply a trusted PEM CA bundle of at most 64 KiB.
   The file replaces public roots for that local broker client only. Use a
   certificate with a subject alternative name matching the configured host.
   Loopback calls bypass proxies. HTTP is restricted to loopback.

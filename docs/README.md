@@ -5,6 +5,9 @@ documentation.
 
 ## Start Here
 
+For a first connection, follow [local setup](getting-started-local.md) to
+generate a client profile, run diagnostics and query the sample portfolio.
+
 - [Developer Guide](developer-guide.md): install, CLI, SDK, MCP, order workflows,
   audit, and validation commands.
 - [Production Readiness](production-readiness.md): deployment checklist,

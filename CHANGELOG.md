@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Generate private gateway configurations and MCP client entries with
+  `ibkr-agent init`. Diagnose the active profile with `ibkr-agent doctor`.
+  Local CLI and stdio demos include sample data in the executable.
+- Select read-only, research, paper or live presets. Local fake paper profiles
+  offer explicit preview simulation without broker submission.
+- Support private key files for audit, state maintenance and OAuth token
+  correlation. Configure a trusted loopback CA with `broker.local_ca_file`.
+
+### Changed
+
+- Stdio without `--config` now grants portfolio reads only. Pass a profile or
+  an explicit scope list for additional capabilities. Existing explicit scope
+  lists remain supported.
+- MCP discovery describes effects, filters unavailable simulated paper
+  brackets and reports visible tool names. Invalid arguments and execution
+  failures provide redacted recovery guidance.
+- MCP transport inspection skips order recovery. Generated live client
+  settings use a refusing writer until the operator explicitly changes it.
+
 ### Security
 
 - Check order and approval deadlines after asynchronous preparation. Live

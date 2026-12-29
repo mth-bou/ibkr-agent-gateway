@@ -1,7 +1,7 @@
 # Developer Guide
 
-This guide is the shortest path for developers who want to use or extend
-`ibkr-agent-gateway`.
+See [local setup](getting-started-local.md) for CLI installation, profiles,
+diagnostics and MCP client settings. This guide covers integration and development.
 
 ## Codebase and Current Scope
 
@@ -62,8 +62,8 @@ async fn main() -> Result<(), GatewayError> {
 `GatewayConfig::fake_local()` resolves `tests/fixtures/cpapi/` relative to the
 process working directory. When embedding outside this checkout, use
 `GatewayConfig::fake_with_fixture_root(...)` with a fixture directory or use an
-explicit Client Portal configuration. Installing the binary does not install a
-fixture directory into every caller's working directory.
+explicit Client Portal configuration. The CLI and MCP server embed sample
+data for use without a source checkout.
 
 ## Backend Modes
 
@@ -76,12 +76,10 @@ project. HTTPS requires certificate verification. For a private loopback CA,
 see [Client Portal Gateway](ibkr-client-portal-gateway.md).
 
 For production-like deployments, read
-[production-readiness.md](production-readiness.md). The CLI runner defaults to
-fake fixtures only when `--config` is omitted. A real broker CLI run should pass
-an explicit YAML config, such as `config/local.example.yaml`, and supply the
-configured audit HMAC secret through the environment. Offline fixture timestamps
-are historical; do not disable live freshness guards to make a fake quote look
-current.
+[production-readiness.md](production-readiness.md). Pass `--config` to run broker
+commands with an installed JSON profile or a YAML file such as
+`config/local.example.yaml`. Choose one audit key source, `hmac_secret_file` or
+`hmac_secret_env`. Historical demo quotes cannot establish live freshness.
 
 Use `GatewayConfig::sidecar_relay(url)` to read through the authenticated remote
 relay, with `IBKR_RELAY_GATEWAY_TOKEN` in the gateway environment. In CLI YAML,
