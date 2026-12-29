@@ -42,6 +42,30 @@ async fn fixture(
 }
 
 #[tokio::test]
+async fn paper_runtime_never_routes_live_or_generic_submit_tools() -> TestResult {
+    let (db, config, scopes, _) = fixture("DU1234567").await?;
+    let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi"));
+    let context = McpOrderWorkflowContext {
+        backend: &backend,
+        audit_writer: &db,
+    };
+    let runtime = McpPaperOrderRuntime {
+        config: &config,
+        writer: &LocalCandidatePaperWriter,
+    };
+    for name in ["ibkr_live_order_submit", "ibkr_order_submit"] {
+        let result =
+            handle_order_workflow_tool_with_runtime(&context, &runtime, &scopes, name, &json!({}))
+                .await;
+        assert_eq!(
+            result.err().map(|e| e.code),
+            Some(ErrorCode::ReadonlyWriteForbidden)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn repeated_simulations_leave_no_broker_order_or_reusable_approval() -> TestResult {
     let (db, config, scopes, args) = fixture("DU1234567").await?;
     let first = handle_paper_simulation(&db, &config, &scopes, &args).await?;

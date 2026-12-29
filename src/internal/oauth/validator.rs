@@ -528,6 +528,8 @@ mod verifier_boundaries {
     fn only_a_supported_well_formed_jwt_can_hint_at_key_rotation() -> TestResult {
         let jwt = token(json!({"alg":"RS256","kid":"rotated"}), claims())?;
         assert_eq!(refresh_key_id(&jwt).as_deref(), Some("rotated"));
+        let (signed_part, _) = jwt.rsplit_once('.').ok_or("signature")?;
+        assert!(refresh_key_id(&format!("{signed_part}.")).is_none());
         assert!(refresh_key_id("invalid.jwt.parts").is_none());
         for header in [
             json!({"alg":"RS256"}),
@@ -642,6 +644,14 @@ mod verifier_boundaries {
     }
     #[test]
     fn prepared_keys_refuse_missing_invalid_unsupported_or_ambiguous_material() -> TestResult {
+        let mut weak_config = config();
+        weak_config.token_id_hmac_secret.truncate(31);
+        assert_eq!(
+            PreparedOAuthVerifier::new(weak_config, &Jwks { keys: vec![key()] })
+                .err()
+                .map(|error| error.code),
+            Some(ErrorCode::ConfigInvalid)
+        );
         let mut missing = key();
         missing.k = None;
         let mut malformed = key();
@@ -688,12 +698,18 @@ mod verifier_boundaries {
             )
             .is_err()
         );
+        // Even when the JWK omits alg the validator still enforces the key type.
+        let mut unspecified = key();
+        unspecified.alg = None;
+        let keys = Jwks {
+            keys: vec![unspecified],
+        };
         for algorithm in ["RS256", "none"] {
             assert!(
                 validate_bearer_jwt(
                     &token(json!({"alg":algorithm,"kid":"fixture"}), claims())?,
                     &config(),
-                    &Jwks { keys: vec![key()] },
+                    &keys,
                     None,
                     now
                 )

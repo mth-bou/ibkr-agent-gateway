@@ -8,6 +8,7 @@ use super::{
     },
     tools::{
         approvals::approvals_create_schema,
+        audit::{audit_export_schema, audit_tail_schema},
         order_groups::{
             bracket_order_preview_schema, live_bracket_order_submit_schema,
             paper_bracket_order_submit_schema,
@@ -23,10 +24,10 @@ use super::{
     },
 };
 use crate::internal::auth::{
-    ACCOUNTS_READ, AUDIT_EXPORT, AUDIT_READ, CALENDAR_READ, CURRENCY_READ, FUNDAMENTALS_READ,
-    HEALTH_READ, MARKETDATA_DEPTH_READ, MARKETDATA_READ, NEWS_READ, OPTIONS_READ,
-    ORDERS_PAPER_SUBMIT, ORDERS_PREVIEW, ORDERS_READ, PORTFOLIO_READ, POSITIONS_READ, RISK_READ,
-    SCANNER_READ, ScopeSet, TRANSFERS_READ,
+    ACCOUNTS_READ, AUDIT_READ, CALENDAR_READ, CURRENCY_READ, FUNDAMENTALS_READ, HEALTH_READ,
+    MARKETDATA_DEPTH_READ, MARKETDATA_READ, NEWS_READ, OPTIONS_READ, ORDERS_PAPER_SUBMIT,
+    ORDERS_PREVIEW, ORDERS_READ, PORTFOLIO_READ, POSITIONS_READ, RISK_READ, SCANNER_READ, ScopeSet,
+    TRANSFERS_READ,
 };
 use crate::internal::domain::{ErrorCode, GatewayError};
 use std::{collections::BTreeMap, sync::OnceLock};
@@ -34,6 +35,23 @@ use std::{collections::BTreeMap, sync::OnceLock};
 static BASE_BROKER_TOOL_SCHEMAS: OnceLock<Vec<ToolSchema>> = OnceLock::new();
 static INPUT_VALIDATORS: OnceLock<Result<BTreeMap<String, jsonschema::Validator>, GatewayError>> =
     OnceLock::new();
+
+fn compile_input_validator(
+    tool: ToolSchema,
+) -> Result<(String, jsonschema::Validator), GatewayError> {
+    jsonschema::options()
+        .should_validate_formats(true)
+        .build(&tool.input_schema)
+        .map(|validator| (tool.name, validator))
+        .map_err(|_| {
+            GatewayError::new(
+                ErrorCode::ConfigInvalid,
+                "MCP input schema could not be compiled",
+                false,
+                Some("Repair the gateway tool schema before accepting requests".to_string()),
+            )
+        })
+}
 
 /// Validates a tools/call argument object with cached schemas before dispatch.
 /// External HTTP and file reference resolution is disabled in the validator dependency.
@@ -46,23 +64,7 @@ pub fn validate_tool_arguments(
             local_tool_schemas()
                 .into_iter()
                 .chain([paper_order_simulate_schema()])
-                .map(|tool| {
-                    jsonschema::options()
-                        .should_validate_formats(true)
-                        .build(&tool.input_schema)
-                        .map(|validator| (tool.name, validator))
-                        .map_err(|_| {
-                            GatewayError::new(
-                                ErrorCode::ConfigInvalid,
-                                "MCP input schema could not be compiled",
-                                false,
-                                Some(
-                                    "Repair the gateway tool schema before accepting requests"
-                                        .to_string(),
-                                ),
-                            )
-                        })
-                })
+                .map(compile_input_validator)
                 .collect()
         })
         .as_ref()
@@ -286,8 +288,8 @@ fn base_broker_tool_schemas() -> &'static [ToolSchema] {
             ),
             tool("ibkr_executions_list", ORDERS_READ, &["account_id"]),
             tool("ibkr_limits_status", RISK_READ, &["account_id"]),
-            tool("ibkr_audit_tail", AUDIT_READ, &[]),
-            tool("ibkr_audit_export", AUDIT_EXPORT, &[]),
+            audit_tail_schema(),
+            audit_export_schema(),
         ];
         tools.extend(super::insights::schemas());
         tools
@@ -324,9 +326,6 @@ fn tool(name: &str, scope: &str, required: &[&str]) -> ToolSchema {
             "ibkr_orders_history" => {
                 object_schema_with_optional(required, &["from", "to", "status", "limit"])
             }
-            "ibkr_audit_tail" | "ibkr_audit_export" => {
-                object_schema_with_optional(required, &["limit"])
-            }
             _ => object_schema(required),
         },
         output_schema: match name {
@@ -339,4 +338,17 @@ fn tool(name: &str, scope: &str, required: &[&str]) -> ToolSchema {
             _ => safe_output_schema(),
         },
     }
+}
+
+#[test]
+fn malformed_schema_refuses_compilation_without_echoing_its_contents()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut schema = audit_tail_schema();
+    schema.input_schema["type"] = serde_json::json!("private-schema-marker");
+    let error = compile_input_validator(schema)
+        .err()
+        .ok_or("schema accepted")?;
+    assert_eq!(error.code, ErrorCode::ConfigInvalid);
+    assert!(!serde_json::to_string(&error)?.contains("private-schema-marker"));
+    Ok(())
 }

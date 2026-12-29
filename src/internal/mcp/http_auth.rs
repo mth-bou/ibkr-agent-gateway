@@ -253,3 +253,23 @@ fn invalid_time() -> GatewayError {
         Some("Use a token with a valid exp claim".to_string()),
     )
 }
+
+#[test]
+fn unavailable_auth_service_does_not_expose_internal_diagnostics_or_challenge() {
+    let response = auth_error_response(
+        &RemoteMcpConfig::default(),
+        GatewayError::new(
+            ErrorCode::BrokerBackendUnavailable,
+            "internal-service-name",
+            true,
+            Some("internal-action".into()),
+        ),
+    );
+    assert_eq!(response.status, 503);
+    assert_eq!(
+        response.body["message"],
+        "Authentication service unavailable"
+    );
+    assert!(!response.body.to_string().contains("internal-"));
+    assert!(!response.headers.contains_key("www-authenticate"));
+}

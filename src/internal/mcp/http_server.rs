@@ -351,6 +351,20 @@ fn rate_limit_allows(rate_limiter: &Arc<Mutex<RateLimiter>>, key: String) -> boo
 mod tests {
     use super::*;
     #[test]
+    fn quota_resets_at_the_window_boundary_even_between_prunes() {
+        assert!(HttpMcpRateLimiter::default().allows(&BTreeMap::new()));
+        let mut state = RateLimiter::from_config(&RemoteMcpConfig {
+            rate_limit_window_seconds: 60,
+            rate_limit_max_requests: 1,
+            ..Default::default()
+        });
+        assert!(state.allow("first".into(), 100));
+        assert!(!state.allow("first".into(), 159));
+        assert!(state.allow("first".into(), 160));
+        assert!(!state.allow("first".into(), 161));
+    }
+
+    #[test]
     fn bounded_quotas_ignore_forwarding_headers_and_expire() {
         let config = RemoteMcpConfig {
             rate_limit_max_requests: 1,
