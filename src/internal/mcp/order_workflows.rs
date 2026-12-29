@@ -4,7 +4,6 @@ use super::tools::{
     order_preview::ORDER_PREVIEW_TOOL,
     orders_paper::{PAPER_ORDER_CANCEL_TOOL, PAPER_ORDER_MODIFY_TOOL, PAPER_ORDER_SUBMIT_TOOL},
 };
-use crate::cli::commands::account::parse_account_id;
 use crate::internal::{
     approval::{ApprovalId, ApprovalService},
     audit::{
@@ -17,15 +16,19 @@ use crate::internal::{
     backend::{IbkrBackend, account_context::preview_account_mode},
     config::PaperTradingConfig,
     domain::{
-        AccountMode, AssetClass, BrokerOrderId, CurrencyCode, ErrorCode, GatewayError, LocalUserId,
-        Money, OrderContractInput, OrderIntent, OrderIntentId, OrderPreviewId, OrderSide,
-        PreviewOrderType, Quantity, TimeInForce,
+        AccountMode, AssetClass, CurrencyCode, ErrorCode, GatewayError, LocalUserId, Money,
+        OrderContractInput, OrderIntent, OrderIntentId, OrderPreviewId, Quantity, TimeInForce,
     },
     mcp::enforce_scope,
     orders::{
         IdempotencyKey, IdempotencyStore, LocalCandidatePaperWriter, OrderModifyFields,
         PaperCancelRequest, PaperModifyRequest, PaperOrderWriter, PaperSubmitRequest,
-        cancel_paper_order, handle_pending_order_error, modify_paper_order,
+        cancel_paper_order, handle_pending_order_error,
+        inputs::{
+            parse_account_id, parse_broker_order_id, parse_currency, parse_decimal,
+            parse_order_type, parse_side,
+        },
+        modify_paper_order,
         preview::preview_single,
         receipt::{receipt_payload, replay_payload},
         stable_request_hash, submit_paper_order,
@@ -562,46 +565,6 @@ fn arg_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, GatewayError> {
         })
 }
 
-fn parse_decimal(value: &str, label: &str) -> Result<Decimal, GatewayError> {
-    Decimal::from_str(value).map_err(|_| {
-        GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            format!("Invalid decimal {label}"),
-            false,
-            Some(format!("Provide a valid decimal {label}")),
-        )
-    })
-}
-
-fn parse_side(value: &str) -> Result<OrderSide, GatewayError> {
-    match value {
-        "buy" => Ok(OrderSide::Buy),
-        "sell" => Ok(OrderSide::Sell),
-        _ => Err(GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Side must be buy or sell",
-            false,
-            Some("Use side buy or sell".to_string()),
-        )),
-    }
-}
-
-fn parse_order_type(value: &str) -> Result<PreviewOrderType, GatewayError> {
-    match value {
-        "limit" => Ok(PreviewOrderType::Limit),
-        "market" => Ok(PreviewOrderType::Market),
-        "stop" => Ok(PreviewOrderType::Stop),
-        "stop_limit" | "stop-limit" => Ok(PreviewOrderType::StopLimit),
-        "trailing_stop" | "trailing-stop" => Ok(PreviewOrderType::TrailingStop),
-        _ => Err(GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Unsupported order type",
-            false,
-            Some("Use limit, market, stop, stop_limit, or trailing_stop".to_string()),
-        )),
-    }
-}
-
 fn parse_optional_decimal(
     args: &Value,
     key: &str,
@@ -662,28 +625,6 @@ pub(crate) fn parse_modify_fields(args: &Value) -> Result<OrderModifyFields, Gat
         ));
     }
     Ok(fields)
-}
-
-fn parse_currency(value: &str) -> Result<CurrencyCode, GatewayError> {
-    CurrencyCode::new(value).ok_or_else(|| {
-        GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Currency must be a three-letter code",
-            false,
-            Some("Use a valid ISO currency code".to_string()),
-        )
-    })
-}
-
-fn parse_broker_order_id(value: &str) -> Result<BrokerOrderId, GatewayError> {
-    BrokerOrderId::new(value).ok_or_else(|| {
-        GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Broker order id is required",
-            false,
-            Some("Provide a broker order id".to_string()),
-        )
-    })
 }
 
 fn missing_approval() -> GatewayError {

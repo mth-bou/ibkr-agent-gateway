@@ -4,12 +4,11 @@ use crate::cli::{commands::account::parse_account_id, output::print_output};
 use crate::internal::audit::SqliteAuditWriter;
 use crate::internal::backend::{IbkrBackend, account_context::preview_account_mode};
 use crate::internal::domain::{
-    AssetClass, CurrencyCode, ErrorCode, GatewayError, LocalUserId, Money, OrderContractInput,
-    OrderIntent, OrderIntentId, OrderSide, PreviewOrderType, Quantity,
+    AssetClass, ErrorCode, GatewayError, LocalUserId, Money, OrderContractInput, OrderIntent,
+    OrderIntentId, PreviewOrderType, Quantity,
 };
+use crate::internal::orders::inputs::{parse_currency, parse_decimal, parse_side};
 use crate::internal::orders::preview::preview_single;
-use rust_decimal::Decimal;
-use std::str::FromStr;
 use time::OffsetDateTime;
 
 /// CLI request for preview.
@@ -51,15 +50,7 @@ pub async fn preview(
     let account_id = parse_account_id(request.account)?;
     let quantity = parse_decimal(request.quantity, "quantity")?;
     let limit_price = parse_decimal(request.limit_price, "limit price")?;
-    let Some(currency) = CurrencyCode::new(request.currency) else {
-        return Err(GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Currency must be a three-letter code",
-            false,
-            Some("Use a valid ISO currency code".to_string()),
-        ));
-    };
-
+    let currency = parse_currency(request.currency)?;
     let side = parse_side(request.side)?;
     let time_in_force = request.time_in_force.parse()?;
     let intent = OrderIntent {
@@ -91,28 +82,4 @@ pub async fn preview(
     let preview = preview_single(backend, audit_writer, &intent).await?;
     let summary = format!("order preview created ({:?})", preview.account_mode);
     print_output(json, &summary, &preview)
-}
-
-fn parse_decimal(value: &str, label: &str) -> Result<Decimal, GatewayError> {
-    Decimal::from_str(value).map_err(|_| {
-        GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            format!("Invalid decimal {label}"),
-            false,
-            Some(format!("Provide a valid decimal {label}")),
-        )
-    })
-}
-
-fn parse_side(value: &str) -> Result<OrderSide, GatewayError> {
-    match value {
-        "buy" => Ok(OrderSide::Buy),
-        "sell" => Ok(OrderSide::Sell),
-        _ => Err(GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Side must be buy or sell",
-            false,
-            Some("Use --side buy or --side sell".to_string()),
-        )),
-    }
 }

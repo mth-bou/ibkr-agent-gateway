@@ -12,12 +12,13 @@ use crate::internal::{
     auth::{ORDERS_LIVE_CANCEL, ORDERS_LIVE_MODIFY, ORDERS_LIVE_SUBMIT, ScopeSet},
     backend::IbkrBackend,
     config::LiveTradingConfig,
-    domain::{AccountId, AccountMode, BrokerOrderId, ErrorCode, GatewayError, OrderPreviewId},
+    domain::{AccountMode, ErrorCode, GatewayError, OrderPreviewId},
     mcp::enforce_scope,
     orders::{
         IdempotencyKey, KillSwitch, LiveCancelRequest, LiveModifyRequest, LiveOrderWriter,
         LiveSubmitRequest, OrderModifyFields, PaperToLiveMigrationChecklist,
         cancel_live_order_without_local_idempotency, handle_pending_order_error,
+        inputs::{parse_account_id, parse_broker_order_id},
         modify_live_order_without_local_idempotency,
         receipt::{receipt_payload, replay_payload},
         stable_request_hash, submit_live_order_without_local_idempotency,
@@ -481,28 +482,6 @@ fn arg_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, GatewayError> {
                 Some("Send a valid MCP live order request".to_string()),
             )
         })
-}
-
-fn parse_account_id(account_id: &str) -> Result<AccountId, GatewayError> {
-    AccountId::new(account_id).ok_or_else(|| {
-        GatewayError::new(
-            ErrorCode::InputMissingAccount,
-            "Account id is required",
-            false,
-            Some("Select one account explicitly".to_string()),
-        )
-    })
-}
-
-fn parse_broker_order_id(broker_order_id: &str) -> Result<BrokerOrderId, GatewayError> {
-    BrokerOrderId::new(broker_order_id).ok_or_else(|| {
-        GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Broker order id is required",
-            false,
-            Some("Provide a broker order id".to_string()),
-        )
-    })
 }
 
 fn missing_approval() -> GatewayError {

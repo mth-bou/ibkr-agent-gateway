@@ -11,6 +11,7 @@ pub mod group_paper_submit;
 pub mod group_preview;
 pub mod group_writer;
 pub mod idempotency;
+pub(crate) mod inputs;
 pub mod kill_switch;
 pub mod lifecycle;
 pub mod live_cancel;

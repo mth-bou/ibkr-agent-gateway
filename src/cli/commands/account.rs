@@ -2,7 +2,8 @@
 
 use crate::cli::output::print_output;
 use crate::internal::backend::IbkrBackend;
-use crate::internal::domain::{AccountId, ErrorCode, GatewayError};
+use crate::internal::domain::GatewayError;
+pub(crate) use crate::internal::orders::inputs::parse_account_id;
 
 /// Runs `ibkr-agent account summary`.
 pub async fn summary(
@@ -13,15 +14,4 @@ pub async fn summary(
     let account_id = parse_account_id(account)?;
     let value = backend.account_summary(&account_id).await?;
     print_output(json, "account summary returned", &value)
-}
-
-pub(crate) fn parse_account_id(account: &str) -> Result<AccountId, GatewayError> {
-    AccountId::new(account).ok_or_else(|| {
-        GatewayError::new(
-            ErrorCode::InputMissingAccount,
-            "Account id is required",
-            false,
-            Some("Select one account explicitly".to_string()),
-        )
-    })
 }

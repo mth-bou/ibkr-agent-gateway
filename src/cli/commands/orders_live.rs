@@ -9,9 +9,9 @@ use crate::internal::audit::{
 use crate::internal::backend::IbkrBackend;
 use crate::internal::config::LiveTradingConfig;
 use crate::internal::domain::{
-    AccountMode, BrokerOrderId, ErrorCode, GatewayError, LocalUserId, MarketSnapshot,
-    ValidatedOrder,
+    AccountMode, ErrorCode, GatewayError, LocalUserId, MarketSnapshot, ValidatedOrder,
 };
+use crate::internal::orders::inputs::parse_broker_order_id;
 use crate::internal::orders::receipt::{receipt_payload, replay_payload};
 use crate::internal::orders::{
     IdempotencyKey, IdempotencyStore, LiveCancelRequest, LiveOrderWriter, LiveSubmitRequest,
@@ -164,14 +164,7 @@ pub async fn cancel(
     validate_live_command_flags(gates)?;
     let audit_writer = runtime.audit_writer;
     let account_id = parse_account_id(account)?;
-    let Some(broker_order_id) = BrokerOrderId::new(broker_order_id) else {
-        return Err(GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Broker order id is required",
-            false,
-            Some("Provide a broker order id".to_string()),
-        ));
-    };
+    let broker_order_id = parse_broker_order_id(broker_order_id)?;
     let idempotency_key = IdempotencyKey::new(idempotency_key)?;
     let request_hash = stable_request_hash(
         "cli.live.cancel",

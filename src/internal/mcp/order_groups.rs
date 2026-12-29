@@ -3,7 +3,6 @@
 use super::tools::order_groups::{
     BRACKET_ORDER_PREVIEW_TOOL, LIVE_BRACKET_ORDER_SUBMIT_TOOL, PAPER_BRACKET_ORDER_SUBMIT_TOOL,
 };
-use crate::cli::commands::account::parse_account_id;
 use crate::internal::{
     approval::{ApprovalId, ApprovalPurpose, ApprovalRecord, ApprovalStatus},
     audit::{
@@ -23,6 +22,7 @@ use crate::internal::{
         IdempotencyKey, IdempotencyStore, KillSwitch, LiveGroupSubmitRequest, LiveOrderGroupWriter,
         LocalCandidatePaperGroupWriter, PaperGroupSubmitRequest, PaperToLiveMigrationChecklist,
         build_validated_order, create_bracket_order_preview, handle_pending_order_error,
+        inputs::{parse_account_id, parse_currency, parse_decimal, parse_side},
         preview::{AccountPreview, preview_warnings},
         receipt::{receipt_payload, replay_payload},
         stable_request_hash, submit_live_group_order, submit_paper_group_order,
@@ -31,9 +31,7 @@ use crate::internal::{
         LiveLimitContext, LiveLimitPolicy, apply_live_rate_counters, live_limit_context_for_order,
     },
 };
-use rust_decimal::Decimal;
 use serde_json::Value;
-use std::str::FromStr;
 use time::OffsetDateTime;
 
 /// Server-owned dependencies for group order MCP handlers.
@@ -569,46 +567,11 @@ fn arg_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, GatewayError> {
         })
 }
 
-fn parse_decimal(value: &str, label: &str) -> Result<Decimal, GatewayError> {
-    Decimal::from_str(value).map_err(|_| {
-        GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            format!("Invalid decimal {label}"),
-            false,
-            Some(format!("Provide a valid decimal {label}")),
-        )
-    })
-}
-
 fn parse_money(args: &Value, key: &str, currency: &CurrencyCode) -> Result<Money, GatewayError> {
     Ok(Money {
         amount: parse_decimal(arg_string(args, key)?, key)?,
         currency: currency.clone(),
     })
-}
-
-fn parse_currency(value: &str) -> Result<CurrencyCode, GatewayError> {
-    CurrencyCode::new(value).ok_or_else(|| {
-        GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Currency must be a three-letter code",
-            false,
-            Some("Use a valid ISO currency code".to_string()),
-        )
-    })
-}
-
-fn parse_side(value: &str) -> Result<OrderSide, GatewayError> {
-    match value {
-        "buy" => Ok(OrderSide::Buy),
-        "sell" => Ok(OrderSide::Sell),
-        _ => Err(GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Side must be buy or sell",
-            false,
-            Some("Use side buy or sell".to_string()),
-        )),
-    }
 }
 
 fn missing_approval() -> GatewayError {

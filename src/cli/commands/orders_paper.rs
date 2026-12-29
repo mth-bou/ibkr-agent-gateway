@@ -7,7 +7,8 @@ use crate::internal::audit::{
     SqliteAuditWriter,
 };
 use crate::internal::config::PaperTradingConfig;
-use crate::internal::domain::{AccountMode, BrokerOrderId, ErrorCode, GatewayError};
+use crate::internal::domain::{AccountMode, ErrorCode, GatewayError};
+use crate::internal::orders::inputs::parse_broker_order_id;
 use crate::internal::orders::receipt::{receipt_payload, replay_payload};
 use crate::internal::orders::{
     IdempotencyKey, IdempotencyStore, LocalCandidatePaperWriter, PaperCancelRequest,
@@ -182,14 +183,7 @@ pub async fn cancel_with_runtime(
 ) -> Result<(), GatewayError> {
     let audit_writer = runtime.audit_writer;
     let account_id = parse_account_id(account)?;
-    let Some(broker_order_id) = BrokerOrderId::new(broker_order_id) else {
-        return Err(GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Broker order id is required",
-            false,
-            Some("Provide a broker order id".to_string()),
-        ));
-    };
+    let broker_order_id = parse_broker_order_id(broker_order_id)?;
     let idempotency_key = IdempotencyKey::new(idempotency_key)?;
     let request_hash = stable_request_hash(
         "cli.paper.cancel",
