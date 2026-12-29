@@ -1,6 +1,6 @@
 use super::{
     AuditConfigFile, CliConfigFile, LiveTradingConfigFile, RemoteMcpConfigFile, SidecarConfigFile,
-    parse_url,
+    parse_broker_url,
 };
 use crate::internal::config::{
     validate_audit_retention_config, validate_client_portal_url, validate_sidecar_config,
@@ -42,16 +42,13 @@ async fn client_portal_writer_without_a_base_url_refuses_to_guess_an_endpoint()
 #[test]
 fn malformed_explicit_endpoints_cannot_fall_back_to_defaults()
 -> Result<(), Box<dyn std::error::Error>> {
-    let missing = parse_url(None, "broker.base_url")
+    let missing = parse_broker_url(None)
         .err()
         .ok_or("missing endpoint accepted")?;
     assert_eq!(missing.code, ErrorCode::ConfigMissingBrokerBaseUrl);
     let invalid = "malformed private value";
     for (error, field) in [
-        (
-            parse_url(Some(invalid), "broker.base_url").err(),
-            "broker.base_url",
-        ),
+        (parse_broker_url(Some(invalid)).err(), "broker.base_url"),
         (
             RemoteMcpConfigFile {
                 issuer: Some(invalid.into()),
@@ -386,7 +383,7 @@ fn cli_sidecar_config_file_accepts_complete_enabled_sidecar()
 
 #[test]
 fn cli_runtime_rejects_remote_tls_bypass() -> Result<(), Box<dyn std::error::Error>> {
-    let remote_url = parse_url(Some("https://broker.example.com"), "broker.base_url")?;
+    let remote_url = parse_broker_url(Some("https://broker.example.com"))?;
     let error = validate_client_portal_url(&remote_url, false);
     let error = error.err().ok_or("remote TLS bypass must be rejected")?;
 

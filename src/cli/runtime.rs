@@ -130,14 +130,10 @@ impl CliRuntime {
                 Some("Configure broker.backend: client_portal_gateway".to_string()),
             ));
         }
-        let base_url = self.client_portal_base_url.clone().ok_or_else(|| {
-            GatewayError::new(
-                ErrorCode::ConfigMissingBrokerBaseUrl,
-                "Client Portal Gateway base URL is required for order writes",
-                false,
-                Some("Configure broker.base_url".to_string()),
-            )
-        })?;
+        let base_url = self
+            .client_portal_base_url
+            .clone()
+            .ok_or_else(missing_broker_url)?;
         ClientPortalClient::with_local_ca_file(
             base_url,
             self.verify_tls,
@@ -268,9 +264,9 @@ impl CliRuntimeConfig {
         let backend = parse_backend(&file_config.broker.backend)?;
         let client_portal_base_url = match backend {
             BrokerBackendKind::Fake => None,
-            BrokerBackendKind::ClientPortalGateway | BrokerBackendKind::SidecarRelay => Some(
-                parse_url(file_config.broker.base_url.as_deref(), "broker.base_url")?,
-            ),
+            BrokerBackendKind::ClientPortalGateway | BrokerBackendKind::SidecarRelay => {
+                Some(parse_broker_url(file_config.broker.base_url.as_deref())?)
+            }
         };
         let verify_tls = !file_config
             .broker
@@ -679,38 +675,32 @@ fn parse_backend(value: &str) -> Result<BrokerBackendKind, GatewayError> {
     }
 }
 
-fn parse_url(value: Option<&str>, field: &str) -> Result<Url, GatewayError> {
-    let Some(value) = value else {
-        return Err(GatewayError::new(
-            ErrorCode::ConfigMissingBrokerBaseUrl,
-            format!("{field} is required for Client Portal Gateway"),
-            false,
-            Some("Configure broker.base_url".to_string()),
-        ));
-    };
+fn missing_broker_url() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::ConfigMissingBrokerBaseUrl,
+        "broker.base_url is required for the selected backend",
+        false,
+        Some("Configure broker.base_url".to_string()),
+    )
+}
+
+fn parse_broker_url(value: Option<&str>) -> Result<Url, GatewayError> {
+    parse_url(value.ok_or_else(missing_broker_url)?, "broker.base_url")
+}
+
+fn parse_url(value: &str, field: &str) -> Result<Url, GatewayError> {
     Url::parse(value).map_err(|_| {
         GatewayError::new(
             ErrorCode::ConfigInvalid,
             format!("{field} must be a valid URL"),
             false,
-            Some("Use a valid Client Portal Gateway URL".to_string()),
+            Some(format!("Configure a valid URL for {field}")),
         )
     })
 }
 
 fn parse_optional_url(value: Option<String>, field: &str) -> Result<Option<Url>, GatewayError> {
-    value
-        .map(|value| {
-            Url::parse(&value).map_err(|_| {
-                GatewayError::new(
-                    ErrorCode::ConfigInvalid,
-                    format!("{field} must be a valid URL"),
-                    false,
-                    Some(format!("Configure a valid URL for {field}")),
-                )
-            })
-        })
-        .transpose()
+    value.map(|value| parse_url(&value, field)).transpose()
 }
 
 pub(super) fn secret_from_env(
