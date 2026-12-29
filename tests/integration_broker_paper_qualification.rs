@@ -22,6 +22,21 @@ use wiremock::{
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const ACCOUNT: &str = "DU1234567";
 const SECRET: &str = "synthetic-r055-key-for-isolated-process-tests";
+const PREVIEW: &[&str] = &[
+    "orders",
+    "preview",
+    "--account",
+    ACCOUNT,
+    "--symbol",
+    "AAPL",
+    "--side",
+    "buy",
+    "--quantity",
+    "10",
+    "--limit-price",
+    "100",
+    "--enable-preview",
+];
 
 struct Harness {
     directory: PathBuf,
@@ -101,24 +116,40 @@ impl Harness {
         Ok(serde_json::from_slice(&output.stdout)?)
     }
 
+    async fn expect_account_discovery(&self) {
+        Mock::given(method("GET"))
+            .and(path("/portfolio/accounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "id": ACCOUNT, "accountId": ACCOUNT, "accountType": "INDIVIDUAL", "currency": "USD"
+            }])))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&self.server)
+            .await;
+    }
+
     async fn approval(&self) -> TestResult<String> {
-        let preview = self
-            .value(&[
-                "orders",
-                "preview",
-                "--account",
-                ACCOUNT,
-                "--symbol",
-                "AAPL",
-                "--side",
-                "buy",
-                "--quantity",
-                "10",
-                "--limit-price",
-                "100",
-                "--enable-preview",
-            ])
-            .await?;
+        self.expect_account_discovery().await;
+        let before = self
+            .server
+            .received_requests()
+            .await
+            .ok_or("requests")?
+            .len();
+        let preview = self.value(PREVIEW).await?;
+        assert_eq!(preview["account_mode"], "paper");
+        let requests = self.server.received_requests().await.ok_or("requests")?;
+        assert_eq!(
+            requests[before..]
+                .iter()
+                .map(|request| request.url.path())
+                .collect::<Vec<_>>(),
+            [
+                "/portfolio/accounts",
+                "/iserver/secdef/search",
+                "/iserver/contract/265598/info"
+            ]
+        );
         let id = preview["preview_id"].as_str().ok_or("preview id")?;
         let approval = self
             .value(&[
@@ -219,8 +250,7 @@ async fn processes_exercise_reads_preview_approval_paper_lifecycle_and_restart_r
         .expect(1)
         .mount(&harness.server)
         .await;
-    Mock::given(method("GET")).and(path("/portfolio/accounts"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"id":ACCOUNT, "accountId":ACCOUNT, "accountType":"INDIVIDUAL", "currency":"USD"}]))).expect(1).mount(&harness.server).await;
+    harness.expect_account_discovery().await;
     let state = Arc::new(Mutex::new(("Submitted", 10_u64)));
     let read_state = state.clone();
     Mock::given(method("GET")).and(path("/iserver/account/orders"))
@@ -498,7 +528,7 @@ async fn broker_login_expiry_and_selected_account_mismatch_refuse_reads() -> Tes
     Mock::given(method("GET"))
         .and(path("/portfolio/accounts"))
         .respond_with(ResponseTemplate::new(401))
-        .expect(1)
+        .expect(2)
         .mount(&harness.server)
         .await;
     Mock::given(method("GET"))
@@ -511,9 +541,11 @@ async fn broker_login_expiry_and_selected_account_mismatch_refuse_reads() -> Tes
         .expect(1)
         .mount(&harness.server)
         .await;
-    let expired = harness.cli(&["accounts", "list"]).await?;
-    assert!(!expired.status.success());
-    assert!(String::from_utf8_lossy(&expired.stderr).contains("BROKER_SESSION_REQUIRED"));
+    for args in [&["accounts", "list"][..], PREVIEW] {
+        let expired = harness.cli(args).await?;
+        assert!(!expired.status.success());
+        assert!(String::from_utf8_lossy(&expired.stderr).contains("BROKER_SESSION_REQUIRED"));
+    }
     let mismatch = harness
         .cli(&[
             "orders",
@@ -527,7 +559,7 @@ async fn broker_login_expiry_and_selected_account_mismatch_refuse_reads() -> Tes
     assert!(!mismatch.status.success());
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("BROKER_CAPABILITY_UNAVAILABLE"));
     let requests = harness.server.received_requests().await.ok_or("requests")?;
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     assert!(requests.iter().all(|request| request.method == "GET"));
     Ok(())
 }

@@ -157,15 +157,15 @@ fn metadata(name: &str) -> (Effect, &'static str) {
         ),
         "ibkr_order_preview" => (
             Preview,
-            "Validate and save an expiring order preview without submitting an order.",
+            "Validate and save an expiring preview for one visible account without submitting an order. Check account_mode before requesting approval.",
         ),
         "ibkr_bracket_order_preview" => (
             Preview,
-            "Save previews for entry, take-profit and stop-loss legs without submitting orders.",
+            "Save entry, take-profit and stop-loss previews for one visible account and account_mode without submitting orders.",
         ),
         "ibkr_approvals_create" => (
             Approval,
-            "Record a time-limited approval for an existing preview. Requires explicit authorization.",
+            "Record a time-limited approval for an existing paper preview. Requires explicit authorization.",
         ),
         PAPER_ORDER_SIMULATE_TOOL => (
             LocalRead,

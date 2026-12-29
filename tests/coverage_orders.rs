@@ -471,8 +471,9 @@ async fn persist_approved(
 > {
     order.limit_price = Some(money(200));
     let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
-    db.append_order_preview(&preview, &order).await?;
     let approval = live::approval_for_order(order.account_id.clone(), &order);
+    db.append_order_preview_for_mode(&preview, &order, approval.purpose.account_mode())
+        .await?;
     db.append_approval(&approval).await?;
     Ok((order, approval))
 }

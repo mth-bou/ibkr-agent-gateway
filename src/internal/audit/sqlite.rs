@@ -9,8 +9,8 @@ use super::{
 };
 use crate::internal::approval::{ApprovalRecord, ApprovalStatus};
 use crate::internal::domain::{
-    AccountId, BracketOrderPreview, BrokerOrderId, CurrencyCode, ErrorCode, GatewayError, Money,
-    OrderPreview, OrderPreviewId, ValidatedOrder, ValidatedOrderGroup,
+    AccountId, AccountMode, BracketOrderPreview, BrokerOrderId, CurrencyCode, ErrorCode,
+    GatewayError, Money, OrderPreview, OrderPreviewId, ValidatedOrder, ValidatedOrderGroup,
 };
 use crate::internal::orders::{IdempotencyKey, LiveOrderLifecycleRecord, LiveOrderLifecycleStatus};
 use serde::{Deserialize, Serialize};
@@ -42,10 +42,28 @@ pub struct SqliteAuditWriter {
 /// Persisted order preview bound to the validated order it authorized.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OrderPreviewRecord {
+    /// Legacy records without an environment remain readable for inspection and replay.
+    #[serde(default)]
+    pub account_mode: Option<AccountMode>,
     /// Non-executable preview returned to the operator.
     pub preview: OrderPreview,
     /// Validated order candidate that must match approval at submit time.
     pub validated_order: ValidatedOrder,
+}
+
+impl OrderPreviewRecord {
+    /// Require a known, matching preview environment before reusing this candidate.
+    pub fn require_mode(&self, expected: AccountMode) -> Result<(), GatewayError> {
+        if expected == AccountMode::Unknown || self.account_mode != Some(expected) {
+            return Err(GatewayError::new(
+                ErrorCode::ApprovalPreviewMismatch,
+                "Preview account mode is missing or differs from the requested operation",
+                false,
+                Some("Create a fresh preview for the intended account and environment".into()),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Persisted bracket preview bound to its three validated legs.
@@ -570,12 +588,31 @@ impl SqliteAuditWriter {
         Ok(())
     }
 
-    /// Persists a created order preview for later approval binding.
+    /// Persists a paper preview. Use an explicit mode for live candidates.
     pub async fn append_order_preview(
         &self,
         preview: &OrderPreview,
         validated_order: &ValidatedOrder,
     ) -> Result<(), GatewayError> {
+        self.append_order_preview_for_mode(preview, validated_order, AccountMode::Paper)
+            .await
+    }
+
+    /// Binds the preview to the account mode used during risk evaluation.
+    pub async fn append_order_preview_for_mode(
+        &self,
+        preview: &OrderPreview,
+        validated_order: &ValidatedOrder,
+        account_mode: AccountMode,
+    ) -> Result<(), GatewayError> {
+        if account_mode == AccountMode::Unknown {
+            return Err(GatewayError::new(
+                ErrorCode::OrderValidationFailed,
+                "An explicit account mode is required to persist a preview",
+                false,
+                None,
+            ));
+        }
         if preview.preview_id != validated_order.preview_id
             || preview.validated_order_id != validated_order.validated_order_id
         {
@@ -588,6 +625,7 @@ impl SqliteAuditWriter {
         }
 
         let record = OrderPreviewRecord {
+            account_mode: Some(account_mode),
             preview: preview.clone(),
             validated_order: validated_order.clone(),
         };

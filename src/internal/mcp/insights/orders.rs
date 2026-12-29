@@ -1,7 +1,7 @@
 //! Non-executable estimates for previously validated, account-bound previews.
 use crate::internal::{
     audit::SqliteAuditWriter,
-    backend::IbkrBackend,
+    backend::{IbkrBackend, account_context::preview_account_mode},
     domain::{AccountId, BrokerBackendKind, ErrorCode, GatewayError, OrderPreviewId},
     orders::create_order_preview,
 };
@@ -39,7 +39,10 @@ pub(crate) async fn impact(
     {
         return Err(unavailable());
     }
+    let mode = preview_account_mode(backend, account).await?;
+    record.require_mode(mode)?;
     let mut result = json!({
+        "account_mode":mode,
         "preview_id":id,
         "broker_submitted":false,
         "local_estimated_cost":preview.estimated_cost,

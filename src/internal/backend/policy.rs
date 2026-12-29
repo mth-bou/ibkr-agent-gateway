@@ -2,9 +2,18 @@
 use super::{BackendResult, IbkrBackend};
 use crate::internal::domain::*;
 use async_trait::async_trait;
-pub(super) struct PolicyBackend {
+pub(crate) struct PolicyBackend {
     pub inner: Box<dyn IbkrBackend>,
     pub policy: MarketDataPolicy,
+    pub(super) paper_accounts: Vec<AccountId>,
+    pub(super) live_accounts: Vec<AccountId>,
+}
+
+impl PolicyBackend {
+    pub(crate) fn set_preview_accounts(&mut self, paper: &[AccountId], live: &[AccountId]) {
+        self.paper_accounts = paper.to_vec();
+        self.live_accounts = live.to_vec();
+    }
 }
 #[async_trait]
 impl IbkrBackend for PolicyBackend {
@@ -25,6 +34,17 @@ impl IbkrBackend for PolicyBackend {
     }
     async fn list_accounts(&self) -> BackendResult<Vec<BrokerAccount>> {
         self.inner.list_accounts().await
+    }
+    fn configured_account_mode(&self, account: &AccountId) -> Option<AccountMode> {
+        match (
+            self.paper_accounts.contains(account),
+            self.live_accounts.contains(account),
+        ) {
+            (true, false) => Some(AccountMode::Paper),
+            (false, true) => Some(AccountMode::Live),
+            (true, true) => Some(AccountMode::Unknown),
+            (false, false) => None,
+        }
     }
     async fn account_summary(&self, account_id: &AccountId) -> BackendResult<serde_json::Value> {
         self.inner.account_summary(account_id).await

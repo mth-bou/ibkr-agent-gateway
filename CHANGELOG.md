@@ -53,6 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Resolve paper or live account mode for CLI and MCP previews, including
+  bracket orders. Verify the saved mode for estimates, approvals and order
+  execution. Recreate older previews that lack an account mode.
 - The in-memory SDK idempotency store retains unresolved writes and protects
   receipts from eviction until their lifetime expires. Receipt retention starts
   at completion. New writes fail when all slots are protected.

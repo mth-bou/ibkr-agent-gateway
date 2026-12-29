@@ -14,8 +14,8 @@ use crate::internal::{
     auth::{
         ORDERS_PAPER_CANCEL, ORDERS_PAPER_MODIFY, ORDERS_PAPER_SUBMIT, ORDERS_PREVIEW, ScopeSet,
     },
-    backend::IbkrBackend,
-    config::{OrderPreviewConfig, PaperTradingConfig},
+    backend::{IbkrBackend, account_context::preview_account_mode},
+    config::PaperTradingConfig,
     domain::{
         AccountMode, AssetClass, BrokerOrderId, CurrencyCode, ErrorCode, GatewayError, LocalUserId,
         Money, OrderContractInput, OrderIntent, OrderIntentId, OrderPreviewId, OrderSide,
@@ -25,10 +25,9 @@ use crate::internal::{
     orders::{
         IdempotencyKey, IdempotencyStore, LocalCandidatePaperWriter, OrderModifyFields,
         PaperCancelRequest, PaperModifyRequest, PaperOrderWriter, PaperSubmitRequest,
-        build_validated_order, cancel_paper_order, create_order_preview,
-        handle_pending_order_error, modify_paper_order, stable_request_hash, submit_paper_order,
+        cancel_paper_order, handle_pending_order_error, modify_paper_order,
+        preview::preview_single, stable_request_hash, submit_paper_order,
     },
-    risk::{RiskDecision, RiskPolicy, validate_order_intent},
 };
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -128,14 +127,10 @@ pub async fn handle_order_preview(
         parse_optional_money(args, "trailing_amount", "trailing amount", &currency)?;
     let trailing_percent = parse_optional_decimal(args, "trailing_percent", "trailing percent")?;
 
-    let config = OrderPreviewConfig {
-        enabled: true,
-        ..OrderPreviewConfig::default()
-    };
     let intent = OrderIntent {
         intent_id: OrderIntentId::new(),
+        account_mode: preview_account_mode(context.backend, &account_id).await?,
         account_id,
-        account_mode: AccountMode::Paper,
         contract: OrderContractInput::Query {
             symbol: symbol.to_string(),
             asset_class: AssetClass::Stock,
@@ -155,40 +150,7 @@ pub async fn handle_order_preview(
         created_at: OffsetDateTime::now_utc(),
     };
 
-    let policy = RiskPolicy {
-        enabled: true,
-        ..RiskPolicy::default()
-    };
-    let decision = validate_order_intent(&intent, &policy)?;
-    let RiskDecision::Allow { warnings } = decision else {
-        return Err(GatewayError::new(
-            ErrorCode::OrderPolicyRefused,
-            "Order preview was refused by deterministic risk policy",
-            false,
-            Some("Inspect risk refusal details".to_string()),
-        ));
-    };
-
-    let contract = context.backend.resolve_contract(symbol).await?;
-    let validated = build_validated_order(
-        &intent,
-        &contract,
-        warnings
-            .into_iter()
-            .map(|warning| warning.message)
-            .collect(),
-        config.preview_expiration_seconds,
-    )?;
-    let preview = create_order_preview(
-        &validated,
-        crate::internal::domain::AuditEventId::new(),
-        None,
-        None,
-    )?;
-    context
-        .audit_writer
-        .append_order_preview(&preview, &validated)
-        .await?;
+    let preview = preview_single(context.backend, context.audit_writer, &intent).await?;
     serde_json::to_value(preview).map_err(output_error)
 }
 
@@ -228,6 +190,7 @@ pub(crate) async fn handle_paper_simulation(
                 Some("Create a fresh preview with ibkr_order_preview".to_string()),
             )
         })?;
+    record.require_mode(AccountMode::Paper)?;
     let order = record.validated_order;
     if !crate::internal::cpapi::orders_write::is_paper_account(&order.account_id) {
         return Err(GatewayError::new(
@@ -332,6 +295,7 @@ pub async fn handle_paper_submit_with_runtime(
         return Ok(payload);
     }
 
+    preview_record.require_mode(AccountMode::Paper)?;
     let request = PaperSubmitRequest {
         order: preview_record.validated_order,
         approval,

@@ -1591,6 +1591,7 @@ async fn execute_tool(
                     Some("Create the approval for the account used by the preview".to_string()),
                 ));
             }
+            preview_record.require_mode(crate::internal::domain::AccountMode::Paper)?;
             if preview_record.preview.expires_at <= OffsetDateTime::now_utc() {
                 return Err(GatewayError::new(
                     ErrorCode::PaperApprovalRequired,
@@ -4411,6 +4412,65 @@ mod runtime_regression_tests {
                 assert!(!response.to_string().contains(secret));
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn paper_approval_refuses_a_live_preview_for_the_same_account()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::internal::domain::{AccountMode, OrderPreviewId};
+        let harness = Harness::new().await?;
+        let account = "DU1234567";
+        let preview = successful_data(
+            harness
+                .call("ibkr_order_preview", single_preview_args(account))
+                .await?,
+        )?;
+        assert_eq!(preview["account_mode"], "paper");
+        let id = OrderPreviewId::parse(preview["preview_id"].as_str().ok_or("preview")?)?;
+        let mut record = harness
+            .audit
+            .load_order_preview(&id)
+            .await?
+            .ok_or("stored preview")?;
+        record.preview.preview_id = OrderPreviewId::new();
+        record.validated_order.preview_id = record.preview.preview_id.clone();
+        let refused = harness
+            .audit
+            .append_order_preview_for_mode(
+                &record.preview,
+                &record.validated_order,
+                AccountMode::Unknown,
+            )
+            .await
+            .err()
+            .ok_or("stored unknown mode")?;
+        assert_eq!(refused.code, ErrorCode::OrderValidationFailed);
+        harness
+            .audit
+            .append_order_preview_for_mode(
+                &record.preview,
+                &record.validated_order,
+                AccountMode::Live,
+            )
+            .await?;
+        let response = harness
+            .call(
+                "ibkr_approvals_create",
+                json!({
+                    "account_id":account,"preview_id":record.preview.preview_id
+                }),
+            )
+            .await?;
+        assert_eq!(
+            response["result"]["_meta"]["code"],
+            "APPROVAL_PREVIEW_MISMATCH"
+        );
+        let count: i64 =
+            sqlx_core::query_scalar::query_scalar("SELECT COUNT(*) FROM approval_records")
+                .fetch_one(harness.audit.test_pool())
+                .await?;
+        assert_eq!(count, 0);
         Ok(())
     }
 

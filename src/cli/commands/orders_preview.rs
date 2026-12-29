@@ -2,15 +2,12 @@
 
 use crate::cli::{commands::account::parse_account_id, output::print_output};
 use crate::internal::audit::SqliteAuditWriter;
-use crate::internal::backend::IbkrBackend;
-use crate::internal::config::OrderPreviewConfig;
+use crate::internal::backend::{IbkrBackend, account_context::preview_account_mode};
 use crate::internal::domain::{
-    AccountMode, AssetClass, CurrencyCode, ErrorCode, GatewayError, LocalUserId, Money,
-    OrderContractInput, OrderIntent, OrderIntentId, OrderSide, PreviewOrderType, Quantity,
-    TimeInForce,
+    AssetClass, CurrencyCode, ErrorCode, GatewayError, LocalUserId, Money, OrderContractInput,
+    OrderIntent, OrderIntentId, OrderSide, PreviewOrderType, Quantity, TimeInForce,
 };
-use crate::internal::orders::{build_validated_order, create_order_preview};
-use crate::internal::risk::{RiskDecision, RiskPolicy, validate_order_intent};
+use crate::internal::orders::preview::preview_single;
 use rust_decimal::Decimal;
 use std::str::FromStr;
 use time::OffsetDateTime;
@@ -40,11 +37,7 @@ pub async fn preview(
     request: PreviewRequest<'_>,
     json: bool,
 ) -> Result<(), GatewayError> {
-    let config = OrderPreviewConfig {
-        enabled: request.enable_preview,
-        ..OrderPreviewConfig::default()
-    };
-    if !config.enabled {
+    if !request.enable_preview {
         return Err(GatewayError::new(
             ErrorCode::OrderPreviewDisabled,
             "Order preview is disabled by default",
@@ -68,8 +61,8 @@ pub async fn preview(
     let side = parse_side(request.side)?;
     let intent = OrderIntent {
         intent_id: OrderIntentId::new(),
-        account_id: account_id.clone(),
-        account_mode: AccountMode::Paper,
+        account_mode: preview_account_mode(backend, &account_id).await?,
+        account_id,
         contract: OrderContractInput::Query {
             symbol: request.symbol.to_string(),
             asset_class: AssetClass::Stock,
@@ -92,40 +85,9 @@ pub async fn preview(
         created_at: OffsetDateTime::now_utc(),
     };
 
-    let policy = RiskPolicy {
-        enabled: true,
-        ..RiskPolicy::default()
-    };
-    let decision = validate_order_intent(&intent, &policy)?;
-    let RiskDecision::Allow { warnings } = decision else {
-        return Err(GatewayError::new(
-            ErrorCode::OrderPolicyRefused,
-            "Order preview was refused by deterministic risk policy",
-            false,
-            Some("Inspect risk refusal details".to_string()),
-        ));
-    };
-
-    let contract = backend.resolve_contract(request.symbol).await?;
-    let validated = build_validated_order(
-        &intent,
-        &contract,
-        warnings
-            .into_iter()
-            .map(|warning| warning.message)
-            .collect(),
-        config.preview_expiration_seconds,
-    )?;
-    let preview = create_order_preview(
-        &validated,
-        crate::internal::domain::AuditEventId::new(),
-        None,
-        None,
-    )?;
-    audit_writer
-        .append_order_preview(&preview, &validated)
-        .await?;
-    print_output(json, "order preview created", &preview)
+    let preview = preview_single(backend, audit_writer, &intent).await?;
+    let summary = format!("order preview created ({:?})", preview.account_mode);
+    print_output(json, &summary, &preview)
 }
 
 fn parse_decimal(value: &str, label: &str) -> Result<Decimal, GatewayError> {

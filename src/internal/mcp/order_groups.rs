@@ -11,8 +11,8 @@ use crate::internal::{
         SqliteAuditWriter,
     },
     auth::{ORDERS_LIVE_SUBMIT, ORDERS_PAPER_SUBMIT, ORDERS_PREVIEW, ScopeSet},
-    backend::IbkrBackend,
-    config::{LiveTradingConfig, PaperTradingConfig},
+    backend::{IbkrBackend, account_context::preview_account_mode},
+    config::{LiveTradingConfig, OrderPreviewConfig, PaperTradingConfig},
     domain::{
         AccountId, AccountMode, AssetClass, CurrencyCode, ErrorCode, GatewayError, LocalUserId,
         Money, OrderContractInput, OrderGroupId, OrderGroupLifecycle, OrderIntent, OrderIntentId,
@@ -23,11 +23,11 @@ use crate::internal::{
         IdempotencyKey, IdempotencyStore, KillSwitch, LiveGroupSubmitRequest, LiveOrderGroupWriter,
         LocalCandidatePaperGroupWriter, PaperGroupSubmitRequest, PaperToLiveMigrationChecklist,
         build_validated_order, create_bracket_order_preview, handle_pending_order_error,
+        preview::{AccountPreview, preview_warnings},
         stable_request_hash, submit_live_group_order, submit_paper_group_order,
     },
     risk::{
-        LiveLimitContext, LiveLimitPolicy, RiskDecision, RiskPolicy, apply_live_rate_counters,
-        live_limit_context_for_order, validate_order_intent,
+        LiveLimitContext, LiveLimitPolicy, apply_live_rate_counters, live_limit_context_for_order,
     },
 };
 use rust_decimal::Decimal;
@@ -80,25 +80,27 @@ pub async fn handle_bracket_preview(
     args: &Value,
 ) -> Result<Value, GatewayError> {
     enforce_scope(scopes, ORDERS_PREVIEW)?;
-    let group = build_group_from_args(context.backend, args).await?;
+    let (group, account_mode) = build_group_from_args(context.backend, args).await?;
     let preview = create_bracket_order_preview(&group)?;
-    context
-        .audit_writer
-        .append_order_preview(&preview.parent, &group.parent)
-        .await?;
-    context
-        .audit_writer
-        .append_order_preview(&preview.take_profit, &group.take_profit)
-        .await?;
-    context
-        .audit_writer
-        .append_order_preview(&preview.stop_loss, &group.stop_loss)
-        .await?;
+    for (leg, order) in [
+        (&preview.parent, &group.parent),
+        (&preview.take_profit, &group.take_profit),
+        (&preview.stop_loss, &group.stop_loss),
+    ] {
+        context
+            .audit_writer
+            .append_order_preview_for_mode(leg, order, account_mode)
+            .await?;
+    }
     context
         .audit_writer
         .append_order_group(&preview, &group)
         .await?;
-    serde_json::to_value(preview).map_err(output_error)
+    serde_json::to_value(AccountPreview {
+        account_mode,
+        preview,
+    })
+    .map_err(output_error)
 }
 
 /// Handles `ibkr_paper_bracket_order_submit`.
@@ -278,7 +280,7 @@ fn check_bracket_expiry(
 async fn build_group_from_args(
     backend: &dyn IbkrBackend,
     args: &Value,
-) -> Result<ValidatedOrderGroup, GatewayError> {
+) -> Result<(ValidatedOrderGroup, AccountMode), GatewayError> {
     let account_id = parse_account_id(arg_string(args, "account_id")?)?;
     let symbol = arg_string(args, "symbol")?;
     let side = parse_side(arg_string(args, "side")?)?;
@@ -292,106 +294,49 @@ async fn build_group_from_args(
             .and_then(Value::as_str)
             .unwrap_or("USD"),
     )?;
+    let entry = parse_money(args, "entry_limit_price", &currency)?;
+    let target = parse_money(args, "take_profit_limit_price", &currency)?;
+    let stop = parse_money(args, "stop_loss_stop_price", &currency)?;
+    let account_mode = preview_account_mode(backend, &account_id).await?;
     let contract = backend.resolve_contract(symbol).await?;
-    let group_id = OrderGroupId::new();
-    let parent = build_leg(
-        &account_id,
-        symbol,
-        side,
-        quantity,
-        PreviewOrderType::Limit,
-        Some(parse_money(args, "entry_limit_price", &currency)?),
-        None,
-        &currency,
-        &contract,
-    )?;
-    let take_profit = build_leg(
-        &account_id,
-        symbol,
-        exit_side,
-        quantity,
-        PreviewOrderType::Limit,
-        Some(parse_money(args, "take_profit_limit_price", &currency)?),
-        None,
-        &currency,
-        &contract,
-    )?;
-    let stop_loss = build_leg(
-        &account_id,
-        symbol,
-        exit_side,
-        quantity,
-        PreviewOrderType::Stop,
-        None,
-        Some(parse_money(args, "stop_loss_stop_price", &currency)?),
-        &currency,
-        &contract,
-    )?;
-    Ok(ValidatedOrderGroup {
-        group_id,
+    let leg = |side, order_type, limit_price, stop_price| {
+        let intent = OrderIntent {
+            intent_id: OrderIntentId::new(),
+            account_id: account_id.clone(),
+            account_mode,
+            contract: OrderContractInput::Query {
+                symbol: symbol.to_string(),
+                asset_class: AssetClass::Stock,
+                currency: currency.clone(),
+                exchange: Some("SMART".to_string()),
+            },
+            side,
+            quantity: Quantity::new(quantity),
+            order_type,
+            limit_price,
+            stop_price,
+            trailing_amount: None,
+            trailing_percent: None,
+            time_in_force: TimeInForce::Day,
+            rationale: None,
+            created_by: LocalUserId::from_static("mcp-local-user"),
+            created_at: OffsetDateTime::now_utc(),
+        };
+        build_validated_order(
+            &intent,
+            &contract,
+            preview_warnings(&intent)?,
+            OrderPreviewConfig::default().preview_expiration_seconds,
+        )
+    };
+    let group = ValidatedOrderGroup {
+        group_id: OrderGroupId::new(),
+        parent: leg(side, PreviewOrderType::Limit, Some(entry), None)?,
+        take_profit: leg(exit_side, PreviewOrderType::Limit, Some(target), None)?,
+        stop_loss: leg(exit_side, PreviewOrderType::Stop, None, Some(stop))?,
         account_id,
-        parent,
-        take_profit,
-        stop_loss,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_leg(
-    account_id: &AccountId,
-    symbol: &str,
-    side: OrderSide,
-    quantity: Decimal,
-    order_type: PreviewOrderType,
-    limit_price: Option<Money>,
-    stop_price: Option<Money>,
-    currency: &CurrencyCode,
-    contract: &crate::internal::domain::ContractCandidate,
-) -> Result<crate::internal::domain::ValidatedOrder, GatewayError> {
-    let intent = OrderIntent {
-        intent_id: OrderIntentId::new(),
-        account_id: account_id.clone(),
-        account_mode: AccountMode::Paper,
-        contract: OrderContractInput::Query {
-            symbol: symbol.to_string(),
-            asset_class: AssetClass::Stock,
-            currency: currency.clone(),
-            exchange: Some("SMART".to_string()),
-        },
-        side,
-        quantity: Quantity::new(quantity),
-        order_type,
-        limit_price,
-        stop_price,
-        trailing_amount: None,
-        trailing_percent: None,
-        time_in_force: TimeInForce::Day,
-        rationale: None,
-        created_by: LocalUserId::from_static("mcp-local-user"),
-        created_at: OffsetDateTime::now_utc(),
     };
-    let policy = RiskPolicy {
-        enabled: true,
-        ..RiskPolicy::default()
-    };
-    let decision = validate_order_intent(&intent, &policy)?;
-    let RiskDecision::Allow { warnings } = decision else {
-        return Err(GatewayError::new(
-            ErrorCode::OrderPolicyRefused,
-            "Bracket leg was refused by deterministic risk policy",
-            false,
-            Some("Inspect bracket leg risk refusal details".to_string()),
-        ));
-    };
-    build_validated_order(
-        &intent,
-        contract,
-        warnings
-            .into_iter()
-            .map(|warning| warning.message)
-            .collect(),
-        300,
-    )
+    Ok((group, account_mode))
 }
 
 struct ApprovedOrderGroup {
@@ -489,6 +434,7 @@ async fn load_approved_order(
             Some("Create fresh bracket previews and approvals".to_string()),
         ));
     }
+    preview.require_mode(approval.purpose.account_mode())?;
     Ok((preview.validated_order, approval))
 }
 
@@ -696,10 +642,11 @@ mod tests {
     #[tokio::test]
     async fn bracket_deadlines_are_exclusive_at_dispatch() -> Result<(), GatewayError> {
         let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi"));
-        let mut group = build_group_from_args(&backend, &serde_json::json!({
+        let (mut group, mode) = build_group_from_args(&backend, &serde_json::json!({
             "account_id": "DU1234567", "symbol": "AAPL", "side": "buy", "quantity": "1",
             "entry_limit_price": "100", "take_profit_limit_price": "110", "stop_loss_stop_price": "95"
         })).await?;
+        assert_eq!(mode, AccountMode::Paper);
         let mut service = ApprovalService::default();
         let mut approvals = [&group.parent, &group.take_profit, &group.stop_loss].map(|leg| {
             service.create_for(

@@ -1,9 +1,10 @@
 //! Read-only broker backend trait.
 
 use crate::internal::domain::{
-    AccountCapabilityProfile, AccountId, BrokerAccount, BrokerSessionStatus, ContractCandidate,
-    ContractId, ErrorCode, GatewayError, HistoricalBar, HistoricalBarsRequest, MarketSnapshot,
-    OrdersHistory, OrdersHistoryRequest, PnlRealtime, PnlSnapshot, ReadOnlyOrderRecord,
+    AccountCapabilityProfile, AccountId, AccountMode, BrokerAccount, BrokerSessionStatus,
+    ContractCandidate, ContractId, ErrorCode, GatewayError, HistoricalBar, HistoricalBarsRequest,
+    MarketSnapshot, OrdersHistory, OrdersHistoryRequest, PnlRealtime, PnlSnapshot,
+    ReadOnlyOrderRecord,
 };
 use crate::internal::domain::{
     CurrencyRate, FundamentalsReport, MarketHolidays, MarketSession, NewsArticle, NewsList,
@@ -41,6 +42,11 @@ pub trait IbkrBackend: Send + Sync {
 
     /// Lists accounts visible to the current session.
     async fn list_accounts(&self) -> BackendResult<Vec<BrokerAccount>>;
+
+    /// Operator-declared environment, independent of write permissions.
+    fn configured_account_mode(&self, _account: &AccountId) -> Option<AccountMode> {
+        None
+    }
 
     /// Returns account summary as a JSON-compatible broker payload.
     async fn account_summary(&self, account_id: &AccountId) -> BackendResult<serde_json::Value>;

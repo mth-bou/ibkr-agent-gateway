@@ -78,7 +78,7 @@ impl CliRuntime {
         };
 
         let audit_hmac_key = Arc::new(AuditHmacKey::new(config.audit_hmac_secret)?);
-        let backend = if config.backend == BrokerBackendKind::Fake
+        let mut backend = if config.backend == BrokerBackendKind::Fake
             && config.fixture_root.is_none()
             && config.local_ca_file.is_none()
         {
@@ -96,6 +96,10 @@ impl CliRuntime {
                 config.local_ca_file.as_deref(),
             )?
         };
+        backend.set_preview_accounts(
+            &config.paper_trading_config.allowed_accounts,
+            &config.live_trading_config.allowed_accounts,
+        );
         let audit_writer =
             SqliteAuditWriter::connect(&config.audit_database_url, audit_hmac_key.clone()).await?;
         Ok(Self {

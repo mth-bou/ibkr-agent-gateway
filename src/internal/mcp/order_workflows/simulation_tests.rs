@@ -3,6 +3,7 @@ use crate::internal::{
     audit::AuditHmacKey,
     backend::{FakeBackend, FakeFixtureStore},
     domain::{AccountId, AuditEventId},
+    orders::create_order_preview,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -88,7 +89,34 @@ async fn simulation_requires_both_scopes_and_a_configured_paper_account() -> Tes
             .ok_or("missing allowlist")?;
         assert_eq!(err.code, ErrorCode::PaperTradingDisabled);
     }
-    let (db, config, scopes, args) = fixture("U1234567").await?;
+    let err = fixture("U1234567")
+        .await
+        .err()
+        .ok_or("undiscovered account accepted")?;
+    assert_eq!(err.code, ErrorCode::OrderPolicyRefused);
+
+    let id = OrderPreviewId::parse(arg_string(&args, "preview_id")?)?;
+    let mut order = db
+        .load_order_preview(&id)
+        .await?
+        .ok_or("preview")?
+        .validated_order;
+    order.preview_id = OrderPreviewId::new();
+    let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
+    db.append_order_preview_for_mode(&preview, &order, AccountMode::Live)
+        .await?;
+    let args = json!({"preview_id":preview.preview_id});
+    let err = handle_paper_simulation(&db, &config, &scopes, &args)
+        .await
+        .err()
+        .ok_or("live preview accepted")?;
+    assert_eq!(err.code, ErrorCode::ApprovalPreviewMismatch);
+
+    order.account_id = AccountId::from_static("U1234567");
+    order.preview_id = OrderPreviewId::new();
+    let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
+    db.append_order_preview(&preview, &order).await?;
+    let args = json!({"preview_id":preview.preview_id});
     let err = handle_paper_simulation(&db, &config, &scopes, &args)
         .await
         .err()

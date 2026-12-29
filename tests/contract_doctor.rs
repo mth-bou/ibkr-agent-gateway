@@ -1,5 +1,6 @@
-//! Exercises doctor through the CLI with isolated profiles and a local mock.
+//! Exercises doctor and local profile boundaries through the CLI and stdio MCP.
 
+use rmcp::{ServiceExt, model::CallToolRequestParams, transport::TokioChildProcess};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 use tokio::process::Command;
@@ -35,14 +36,18 @@ impl Home {
     }
 
     fn configure_cpapi(&self, server: &MockServer, scopes: &[&str]) -> std::io::Result<()> {
-        let broker = json!({
-            "backend": "client_portal_gateway",
-            "base_url": format!("{}/v1/api/", server.uri()),
-        });
         fs::write(
             self.0.join("config.json"),
-            config(broker, scopes).to_string(),
+            config(cpapi(server), scopes).to_string(),
         )
+    }
+
+    fn stdio_command(&self) -> Command {
+        let mut command = self.command();
+        command
+            .args(CONFIG)
+            .args(["mcp", "serve", "--transport", "stdio"]);
+        command
     }
 
     async fn check(&self, flags: &[&str], expected_error: Option<&str>) -> TestResult<Value> {
@@ -90,6 +95,13 @@ fn config(broker: Value, scopes: &[&str]) -> Value {
     })
 }
 
+fn cpapi(server: &MockServer) -> Value {
+    json!({
+        "backend": "client_portal_gateway",
+        "base_url": format!("{}/v1/api/", server.uri()),
+    })
+}
+
 async fn request_count(server: &MockServer) -> TestResult<usize> {
     Ok(server
         .received_requests()
@@ -100,7 +112,6 @@ async fn request_count(server: &MockServer) -> TestResult<usize> {
 
 #[tokio::test]
 async fn portfolio_only_profile_does_not_fetch_positions_over_cli_or_mcp() -> TestResult {
-    use rmcp::{ServiceExt, model::CallToolRequestParams, transport::TokioChildProcess};
     let server = MockServer::start().await;
     let home = Home::new()?;
     home.configure_cpapi(&server, &["ibkr:health:read", "ibkr:portfolio:read"])?;
@@ -127,11 +138,7 @@ async fn portfolio_only_profile_does_not_fetch_positions_over_cli_or_mcp() -> Te
         snapshot,
         json!({"account_id":"DU1234567","summary":summary,"positions_included":false})
     );
-    let mut command = home.command();
-    command
-        .args(CONFIG)
-        .args(["mcp", "serve", "--transport", "stdio"]);
-    let client = ().serve(TokioChildProcess::new(command)?).await?;
+    let client = ().serve(TokioChildProcess::new(home.stdio_command())?).await?;
     let response = client
         .call_tool(
             CallToolRequestParams::new("ibkr_portfolio_snapshot")
@@ -142,6 +149,134 @@ async fn portfolio_only_profile_does_not_fetch_positions_over_cli_or_mcp() -> Te
     assert_eq!(data["data"], snapshot);
     client.cancel().await?;
     assert_eq!(request_count(&server).await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn research_previews_live_accounts_without_granting_write_access() -> TestResult {
+    check_research_previews(Some("live"), false, true).await?;
+    check_research_previews(None, true, true).await
+}
+
+#[tokio::test]
+async fn research_refuses_undeclared_or_conflicting_modes_without_leaking_accounts() -> TestResult {
+    check_research_previews(None, false, false).await?;
+    check_research_previews(Some("paper"), true, false).await
+}
+
+async fn check_research_previews(
+    mode: Option<&str>,
+    declared_live: bool,
+    accepted: bool,
+) -> TestResult {
+    const ACCOUNT: &str = "U1234567";
+    const ACCOUNTS: &str = "/v1/api/portfolio/accounts";
+    const SEARCH: &str = "/v1/api/iserver/secdef/search";
+    const INFO: &str = "/v1/api/iserver/contract/265598/info";
+    let server = MockServer::start().await;
+    let home = Home::new()?;
+    let mut profile = config(cpapi(&server), &[]);
+    profile["auth"] = json!({"profile":"research"});
+    if declared_live {
+        profile["live_trading"] = json!({"enabled":false,"allowed_accounts":[ACCOUNT]});
+    }
+    fs::write(home.0.join("config.json"), profile.to_string())?;
+    let mut account = json!({"accountId":ACCOUNT,"currency":"USD"});
+    if let Some(mode) = mode {
+        account["account_mode"] = json!(mode);
+    }
+    for (endpoint, body) in [
+        (ACCOUNTS, json!([account])),
+        (
+            SEARCH,
+            json!([{"conid":"265598","symbol":"AAPL","secType":"STK"}]),
+        ),
+        (
+            INFO,
+            json!({"con_id":265598,"symbol":"AAPL","instrument_type":"STK","currency":"USD","exchange":"SMART"}),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+
+    let output = home
+        .command()
+        .args(CONFIG)
+        .args(["orders", "preview", "--account", ACCOUNT])
+        .args(["--symbol", "AAPL", "--side", "buy", "--quantity", "1"])
+        .args(["--limit-price", "100", "--enable-preview", "--json"])
+        .output()
+        .await?;
+    assert_eq!(
+        output.status.success(),
+        accepted,
+        "mode={mode:?}, declared_live={declared_live}"
+    );
+    if accepted {
+        let preview: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(preview["account_mode"], "live");
+    } else {
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(ACCOUNT));
+        let error: Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(error["code"], "ORDER_POLICY_REFUSED");
+    }
+
+    let client = ().serve(TokioChildProcess::new(home.stdio_command())?).await?;
+    let tools = client.list_all_tools().await?;
+    assert!(!tools.iter().any(|tool| {
+        ["_submit", "_modify", "_cancel"]
+            .into_iter()
+            .any(|suffix| tool.name.ends_with(suffix))
+    }));
+    for (name, args) in [
+        (
+            "ibkr_order_preview",
+            json!({
+                "account_id":ACCOUNT,"symbol":"AAPL","side":"buy","quantity":"1",
+                "order_type":"limit","limit_price":"100","time_in_force":"day"
+            }),
+        ),
+        (
+            "ibkr_bracket_order_preview",
+            json!({
+                "account_id":ACCOUNT,"symbol":"AAPL","side":"buy","quantity":"1",
+                "entry_limit_price":"100","take_profit_limit_price":"110","stop_loss_stop_price":"90"
+            }),
+        ),
+    ] {
+        let response = client
+            .call_tool(
+                CallToolRequestParams::new(name).with_arguments(serde_json::from_value(args)?),
+            )
+            .await?;
+        assert_eq!(response.is_error, Some(!accepted), "{name}");
+        if accepted {
+            let preview = response.structured_content.ok_or("missing preview")?;
+            assert_eq!(preview["data"]["account_mode"], "live", "{name}");
+        } else {
+            let error = serde_json::to_value(response)?;
+            assert!(!error.to_string().contains(ACCOUNT));
+            assert_eq!(error["_meta"]["code"], "ORDER_POLICY_REFUSED", "{name}");
+        }
+    }
+    client.cancel().await?;
+    // Exactly one account lookup per preview, including the three-leg bracket.
+    let requests = server.received_requests().await.ok_or("missing requests")?;
+    let expected: &[&str] = if accepted {
+        &[ACCOUNTS, SEARCH, INFO]
+    } else {
+        &[ACCOUNTS]
+    };
+    assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    assert_eq!(
+        requests.iter().map(|r| r.url.path()).collect::<Vec<_>>(),
+        expected.repeat(3)
+    );
     Ok(())
 }
 

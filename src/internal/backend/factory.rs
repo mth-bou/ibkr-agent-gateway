@@ -33,7 +33,7 @@ pub fn create_backend_with_market_policy(
     config: BackendFactoryConfig,
     policy: MarketDataPolicy,
 ) -> Result<Box<dyn IbkrBackend>, GatewayError> {
-    create_backend_with_local_ca(config, policy, None)
+    Ok(create_backend_with_local_ca(config, policy, None)?)
 }
 
 /// Applies a private trust bundle only to explicitly configured Client Portal connections.
@@ -41,7 +41,7 @@ pub(crate) fn create_backend_with_local_ca(
     config: BackendFactoryConfig,
     policy: MarketDataPolicy,
     path: Option<&Path>,
-) -> Result<Box<dyn IbkrBackend>, GatewayError> {
+) -> Result<Box<super::policy::PolicyBackend>, GatewayError> {
     if path.is_some() && config.backend != BrokerBackendKind::ClientPortalGateway {
         return Err(GatewayError::new(
             ErrorCode::ConfigInvalid,
@@ -56,18 +56,20 @@ pub(crate) fn create_backend_with_local_ca(
 /// Creates the offline CLI demo with the same market-data safeguards.
 pub(crate) fn create_demo_backend(
     policy: MarketDataPolicy,
-) -> Result<Box<dyn IbkrBackend>, GatewayError> {
+) -> Result<Box<super::policy::PolicyBackend>, GatewayError> {
     with_market_policy(policy, || Ok(Box::new(FakeBackend::embedded())))
 }
 
 fn with_market_policy(
     policy: MarketDataPolicy,
     build: impl FnOnce() -> Result<Box<dyn IbkrBackend>, GatewayError>,
-) -> Result<Box<dyn IbkrBackend>, GatewayError> {
+) -> Result<Box<super::policy::PolicyBackend>, GatewayError> {
     crate::internal::config::validate_market_data_policy(&policy)?;
     Ok(Box::new(super::policy::PolicyBackend {
         inner: build()?,
         policy,
+        paper_accounts: Vec::new(),
+        live_accounts: Vec::new(),
     }))
 }
 

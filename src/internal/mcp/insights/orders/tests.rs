@@ -24,14 +24,22 @@ async fn db() -> Test<SqliteAuditWriter> {
 }
 
 async fn preview(audit: &SqliteAuditWriter) -> Test<ValidatedOrder> {
+    preview_for(audit, &demo(), "DU1234567").await
+}
+
+async fn preview_for(
+    audit: &SqliteAuditWriter,
+    backend: &dyn IbkrBackend,
+    account: &str,
+) -> Test<ValidatedOrder> {
     let preview = handle_order_preview(
         &McpOrderWorkflowContext {
-            backend: &demo(),
+            backend,
             audit_writer: audit,
         },
         &ScopeSet::local_with_paper([ORDERS_PREVIEW])?,
         &json!({
-            "account_id":"DU1234567","symbol":"AAPL","side":"buy","quantity":"2",
+            "account_id":account,"symbol":"AAPL","side":"buy","quantity":"2",
             "order_type":"limit","limit_price":"100","time_in_force":"day"
         }),
     )
@@ -69,6 +77,7 @@ async fn demo_has_no_synthetic_fees_or_margin_and_binds_the_preview_to_its_owner
     let id = order.preview_id.as_uuid().to_string();
     let result = impact(&demo(), &audit, &order.account_id, &id).await?;
     assert_eq!(result["local_estimated_cost"]["amount"], "200");
+    assert_eq!(result["account_mode"], "paper");
     assert_eq!(result["simulation"], true);
     assert_eq!(result["broker_submitted"], false);
     assert!(result["broker_estimate"].is_null());
@@ -95,21 +104,71 @@ async fn demo_has_no_synthetic_fees_or_margin_and_binds_the_preview_to_its_owner
 }
 
 #[tokio::test]
-async fn only_the_nonexecuting_broker_endpoint_is_used_after_snapshot_preflight() -> Test {
+async fn impact_refuses_changed_or_ambiguous_modes_before_quotes_and_estimates() -> Test {
     let audit = db().await?;
     let order = preview(&audit).await?;
     let id = order.preview_id.as_uuid().to_string();
+    let paper = json!({"accountId":order.account_id,"account_mode":"paper"});
+    let live = json!({"accountId":order.account_id,"account_mode":"live"});
+    for (accounts, expected) in [
+        (json!([live]), ErrorCode::ApprovalPreviewMismatch),
+        (json!([paper, paper]), ErrorCode::OrderPolicyRefused),
+        (json!([paper, live]), ErrorCode::OrderPolicyRefused),
+        (json!([]), ErrorCode::OrderPolicyRefused),
+    ] {
+        let (server, backend) = portal().await?;
+        Mock::given(method("GET"))
+            .and(path("/v1/api/portfolio/accounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(accounts))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = impact(&backend, &audit, &order.account_id, &id)
+            .await
+            .err()
+            .ok_or("unverified account accepted")?;
+        assert_eq!(error.code, expected);
+        assert_eq!(server.received_requests().await.ok_or("requests")?.len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_nonexecuting_broker_endpoint_is_used_after_snapshot_preflight() -> Test {
+    check_estimate("DU1234567", "paper").await?;
+    check_estimate("U1234567", "live").await
+}
+
+async fn check_estimate(account: &str, mode: &str) -> Test {
+    let audit = db().await?;
     let (server, backend) = portal().await?;
-    mock_read(&server, "accounts", json!({"selectedAccount":"DU1234567"})).await;
+    Mock::given(method("GET"))
+        .and(path("/v1/api/portfolio/accounts"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"accountId":account,"account_mode":mode}])),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+    mock_read(&server, "accounts", json!({"selectedAccount":account})).await;
+    mock_read(
+        &server,
+        "secdef/search",
+        json!([{"conid":"265598","symbol":"AAPL","secType":"STK"}]),
+    )
+    .await;
     mock_read(
         &server,
         "contract/265598/info",
         json!({"con_id":265598,"currency":"USD"}),
     )
     .await;
-    let post = "/v1/api/iserver/account/DU1234567/orders/whatif";
+    let order = preview_for(&audit, &backend, account).await?;
+    let id = order.preview_id.as_uuid().to_string();
+    let post = format!("/v1/api/iserver/account/{account}/orders/whatif");
     Mock::given(method("POST"))
-        .and(path(post))
+        .and(path(post.as_str()))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "amount":{"commission":"1 USD"},"initial":{"change":"20"},"warn":"private"
         })))
@@ -130,6 +189,7 @@ async fn only_the_nonexecuting_broker_endpoint_is_used_after_snapshot_preflight(
         .mount(&server)
         .await;
     let result = impact(&backend, &audit, &order.account_id, &id).await?;
+    assert_eq!(result["account_mode"], mode);
     assert_eq!(result["simulation"], false);
     assert_eq!(result["broker_submitted"], false);
     assert_eq!(
@@ -146,7 +206,7 @@ async fn only_the_nonexecuting_broker_endpoint_is_used_after_snapshot_preflight(
     assert_eq!(
         last.body_json::<Value>()?,
         json!({"orders":[{
-            "acctId":"DU1234567", "conid":265598, "side":"BUY", "orderType":"LMT",
+            "acctId":account, "conid":265598, "side":"BUY", "orderType":"LMT",
             "quantity":2, "price":100, "tif":"DAY"
         }]})
     );

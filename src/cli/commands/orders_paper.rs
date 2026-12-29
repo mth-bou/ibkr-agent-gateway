@@ -7,7 +7,7 @@ use crate::internal::audit::{
     SqliteAuditWriter,
 };
 use crate::internal::config::PaperTradingConfig;
-use crate::internal::domain::{BrokerOrderId, ErrorCode, GatewayError};
+use crate::internal::domain::{AccountMode, BrokerOrderId, ErrorCode, GatewayError};
 use crate::internal::orders::{
     IdempotencyKey, IdempotencyStore, LocalCandidatePaperWriter, PaperCancelRequest,
     PaperOrderWriter, PaperSubmitRequest, cancel_paper_order, handle_pending_order_error,
@@ -96,6 +96,7 @@ pub async fn submit_with_runtime(
         return print_output(json, "paper order candidate replayed", &payload);
     }
 
+    preview_record.require_mode(AccountMode::Paper)?;
     let request = PaperSubmitRequest {
         order: preview_record.validated_order,
         approval,

@@ -151,7 +151,8 @@ ID or the original order request's idempotency key for the same account.
 {"name":"ibkr_order_reconciliation","arguments":{"account_id":"DU1234567","idempotency_key":"paper-submit-001"}}
 ```
 
-Impact requires `ibkr:orders:preview` and `ibkr:marketdata:read`. Client Portal
+Impact requires `ibkr:orders:preview`, `ibkr:marketdata:read` and the same
+[account mode](order-preview.md#account-mode) as the saved preview. Client Portal
 checks a quote and the selected account before
 [estimating commission and margin changes](https://www.interactivebrokers.com/docs/web-api/v1/endpoints/orders/preview-order-what-if-order).
 Currency can be unspecified.

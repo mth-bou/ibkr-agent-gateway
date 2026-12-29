@@ -12,7 +12,7 @@ use crate::internal::{
     auth::{ORDERS_LIVE_CANCEL, ORDERS_LIVE_MODIFY, ORDERS_LIVE_SUBMIT, ScopeSet},
     backend::IbkrBackend,
     config::LiveTradingConfig,
-    domain::{AccountId, BrokerOrderId, ErrorCode, GatewayError, OrderPreviewId},
+    domain::{AccountId, AccountMode, BrokerOrderId, ErrorCode, GatewayError, OrderPreviewId},
     mcp::enforce_scope,
     orders::{
         IdempotencyKey, KillSwitch, LiveCancelRequest, LiveModifyRequest, LiveOrderWriter,
@@ -119,6 +119,7 @@ pub async fn handle_live_submit(
         ));
     }
 
+    preview_record.require_mode(AccountMode::Live)?;
     let market_snapshot = context
         .backend
         .market_snapshot(&preview_record.validated_order.contract_id)
@@ -339,6 +340,7 @@ pub async fn handle_live_modify(
             Some("Use the account id from the approved replacement preview".to_string()),
         ));
     }
+    preview_record.require_mode(AccountMode::Live)?;
     let market_snapshot = context
         .backend
         .market_snapshot(&preview_record.validated_order.contract_id)

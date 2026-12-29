@@ -9,7 +9,8 @@ use crate::internal::audit::{
 use crate::internal::backend::IbkrBackend;
 use crate::internal::config::LiveTradingConfig;
 use crate::internal::domain::{
-    BrokerOrderId, ErrorCode, GatewayError, LocalUserId, MarketSnapshot, ValidatedOrder,
+    AccountMode, BrokerOrderId, ErrorCode, GatewayError, LocalUserId, MarketSnapshot,
+    ValidatedOrder,
 };
 use crate::internal::orders::{
     IdempotencyKey, IdempotencyStore, LiveCancelRequest, LiveOrderWriter, LiveSubmitRequest,
@@ -72,6 +73,7 @@ pub async fn submit(
         return print_output(json, "live order candidate replayed", &payload);
     }
 
+    preview_record.require_mode(AccountMode::Live)?;
     let market_snapshot = runtime
         .backend
         .market_snapshot(&preview_record.validated_order.contract_id)

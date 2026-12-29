@@ -95,7 +95,7 @@ async fn mcp_live_bracket_submit_consumes_approvals_and_replays()
         SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
     let live_writer = LocalCandidateLiveWriter;
     let live_group_writer = SequentialLiveOrderGroupWriter::new(&live_writer);
-    let account = AccountId::from_static("DU1234567");
+    let account = live::account_id();
     let mut context = McpOrderGroupContext {
         backend: &fixtures.backend,
         audit_writer: &writer,
@@ -121,6 +121,7 @@ async fn mcp_live_bracket_submit_consumes_approvals_and_replays()
         }),
     )
     .await?;
+    assert_eq!(preview["account_mode"], "live");
     let mut service = ApprovalService::default();
     let parent = approve_leg(&writer, &mut service, &preview, "parent", &account).await?;
     let take_profit = approve_leg(&writer, &mut service, &preview, "take_profit", &account).await?;

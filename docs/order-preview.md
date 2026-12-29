@@ -22,6 +22,29 @@ ibkr-agent orders preview \
 
 Without `--enable-preview`, the command returns `ORDER_PREVIEW_DISABLED`.
 
+## Account mode
+
+CLI and MCP previews require one visible account matching the requested ID.
+The gateway uses its reported mode and checks it against any account declaration
+in the operator configuration. When the broker omits the mode, declare the
+account in exactly one of `paper_trading.allowed_accounts` or
+`live_trading.allowed_accounts`. The profile and account ID prefix alone
+cannot establish the mode. Missing or conflicting information stops the preview.
+
+For example, a research profile can preview an explicitly selected live account
+with trading disabled. Replace the example ID with the intended account.
+
+```yaml
+live_trading:
+  enabled: false
+  allowed_accounts: ["U1234567"]
+```
+
+The result includes `account_mode` (`paper` or `live`). The saved mode applies
+to every leg of a bracket. Approvals and new submissions require a matching
+mode. Recreate previews saved without a mode before requesting an estimate,
+approval or new submission. Existing receipts remain available for replay.
+
 ## MCP
 
 The MCP registry advertises `ibkr_order_preview` when
@@ -44,7 +67,8 @@ the explicit preview, paper, and live-gated tools.
 ### Estimate order impact
 
 Call [`ibkr_order_impact`](agent-analytics.md#order-estimates-and-recovery)
-with the same account and an unexpired preview ID. A direct Client Portal
+with the same account and an unexpired preview ID. The gateway rechecks the
+current account mode before requesting a quote. A direct Client Portal
 connection can supply estimated commission and margin changes. The demo
 returns the local estimate. The call leaves approval and submission separate.
 

@@ -1,9 +1,70 @@
 //! Non-executable order preview construction.
 
-use crate::internal::domain::{
-    AuditEventId, ErrorCode, GatewayError, Money, OrderPreview, PreviewOrderType, ValidatedOrder,
+use crate::internal::{
+    audit::SqliteAuditWriter,
+    backend::IbkrBackend,
+    config::OrderPreviewConfig,
+    domain::{
+        AccountMode, AuditEventId, ErrorCode, GatewayError, Money, OrderContractInput, OrderIntent,
+        OrderPreview, PreviewOrderType, ValidatedOrder,
+    },
+    risk::{RiskDecision, RiskPolicy, validate_order_intent},
 };
 use rust_decimal::Decimal;
+use serde::Serialize;
+
+/// Expose the validated environment without changing the public SDK's preview types.
+#[derive(Serialize)]
+pub(crate) struct AccountPreview<T> {
+    pub account_mode: AccountMode,
+    #[serde(flatten)]
+    pub preview: T,
+}
+
+/// Explicit non-executable preview policy. Execution keeps its own independent gates.
+pub(crate) fn preview_warnings(intent: &OrderIntent) -> Result<Vec<String>, GatewayError> {
+    let policy = RiskPolicy {
+        enabled: true,
+        allowed_account_modes: vec![AccountMode::Paper, AccountMode::Live],
+        ..RiskPolicy::default()
+    };
+    match validate_order_intent(intent, &policy)? {
+        RiskDecision::Allow { warnings } => Ok(warnings.into_iter().map(|w| w.message).collect()),
+        RiskDecision::Refuse { .. } => Err(GatewayError::new(
+            ErrorCode::OrderPolicyRefused,
+            "Order preview was refused by deterministic risk policy",
+            false,
+            Some("Inspect risk refusal details".into()),
+        )),
+    }
+}
+
+pub(crate) async fn preview_single(
+    backend: &dyn IbkrBackend,
+    audit: &SqliteAuditWriter,
+    intent: &OrderIntent,
+) -> Result<AccountPreview<OrderPreview>, GatewayError> {
+    let warnings = preview_warnings(intent)?;
+    let query = match &intent.contract {
+        OrderContractInput::Query { symbol, .. } => symbol.as_str(),
+        OrderContractInput::ContractId { contract_id } => contract_id.as_str(),
+    };
+    let contract = backend.resolve_contract(query).await?;
+    let order = super::build_validated_order(
+        intent,
+        &contract,
+        warnings,
+        OrderPreviewConfig::default().preview_expiration_seconds,
+    )?;
+    let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
+    audit
+        .append_order_preview_for_mode(&preview, &order, intent.account_mode)
+        .await?;
+    Ok(AccountPreview {
+        account_mode: intent.account_mode,
+        preview,
+    })
+}
 
 /// Creates a preview result without calling broker submit/cancel endpoints.
 pub fn create_order_preview(
