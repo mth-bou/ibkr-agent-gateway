@@ -70,6 +70,7 @@ async fn demo_compares_only_aligned_prices_in_the_same_currency() -> TestResult 
     let args = json!({"benchmark_contract_id":"265598","include_series":true});
     let report = execute(backend.as_ref(), name, &account, &args).await?;
     assert_eq!(report["source"], "demo");
+    assert_eq!(report["sample_window"], true);
     assert_eq!(report["baseline_date"], "2026-05-08");
     assert_eq!(report["end"], "2026-05-14");
     assert_eq!(report["observations"], 4);
@@ -134,6 +135,7 @@ async fn performance_preserves_ibkr_return_instead_of_dividing_nav_after_deposit
     assert_eq!(result["end_nav"], "150000");
     assert_eq!(result["return_pct"], "0");
     assert_eq!(result["source"], "client_portal");
+    assert_eq!(result["sample_window"], false);
     assert!(!result.to_string().contains("private"));
     Ok(())
 }

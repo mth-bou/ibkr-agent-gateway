@@ -3,7 +3,6 @@ use super::*;
 use crate::internal::{
     audit::AuditHmacKey,
     backend::{ClientPortalBackend, FakeBackend, FakeFixtureStore, factory::create_demo_backend},
-    cpapi::ClientPortalClient,
 };
 use std::sync::Arc;
 use wiremock::{
@@ -35,6 +34,25 @@ fn portal(server: &MockServer) -> TestResult<ClientPortalBackend> {
 
 fn transaction() -> Value {
     json!({"acctid":DEMO_ACCOUNT,"conid":CONTRACT,"date":"2026-03-19","type":"Dividend","cur":"USD","amt":"1.55","note":"private-field"})
+}
+
+#[test]
+fn report_source_rejects_mismatched_clients_and_unsupported_backends() -> TestResult {
+    use BrokerBackendKind::{ClientPortalGateway, Fake, SidecarRelay};
+    let client = ClientPortalClient::new("http://127.0.0.1:5000/v1/api/".parse()?, true)?;
+    for (kind, portal) in [
+        (ClientPortalGateway, None),
+        (Fake, Some(&client)),
+        (SidecarRelay, Some(&client)),
+        (SidecarRelay, None),
+    ] {
+        let err = ReportSource::resolve(kind, portal, &account()).err();
+        assert_eq!(
+            err.map(|e| e.code),
+            Some(ErrorCode::BrokerCapabilityUnavailable)
+        );
+    }
+    Ok(())
 }
 
 #[test]

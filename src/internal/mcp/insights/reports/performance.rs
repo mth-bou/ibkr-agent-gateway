@@ -1,5 +1,5 @@
 //! Use broker-reported cumulative returns. Deposits and withdrawals change NAV.
-use super::{Result, currency, invalid, unavailable, wire_decimal};
+use super::{ReportSource, Result, currency, invalid, unavailable, wire_decimal};
 use crate::internal::{
     backend::IbkrBackend,
     domain::{AccountId, ContractId, HistoricalBarsRequest},
@@ -253,6 +253,7 @@ fn demo(account: &str, period: &str) -> Value {
 
 pub(super) async fn report(
     backend: &dyn IbkrBackend,
+    source: ReportSource<'_>,
     account: &AccountId,
     args: &Value,
     risk: bool,
@@ -261,7 +262,7 @@ pub(super) async fn report(
     if !PERIODS.contains(&period) {
         return Err(unavailable());
     }
-    let data = if let Some(client) = backend.portal_client() {
+    let data = if let ReportSource::ClientPortal(client) = source {
         client
             .post_json(
                 &["pa", "performance"],
@@ -274,7 +275,7 @@ pub(super) async fn report(
     let series = Series::parse(&data, account.as_str())?;
     let mut report = series.summary()?;
     report["requested_period"] = json!(period);
-    report["sample_window"] = json!(backend.portal_client().is_none());
+    report["sample_window"] = json!(matches!(source, ReportSource::Demo));
     if risk {
         report["risk"] = series.risk()?;
     } else {

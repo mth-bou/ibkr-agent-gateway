@@ -1,7 +1,10 @@
 //! Bounded, account-bound read reports. Never relay an arbitrary broker response.
 use crate::internal::{
     backend::IbkrBackend,
-    cpapi::mapper::{invalid_wire_response as invalid, wire_decimal, wire_id},
+    cpapi::{
+        ClientPortalClient,
+        mapper::{invalid_wire_response as invalid, wire_decimal, wire_id},
+    },
     domain::{AccountId, BrokerBackendKind, CurrencyCode, ErrorCode, GatewayError},
     mcp::schemas::{object_schema, object_schema_with_optional},
 };
@@ -14,6 +17,36 @@ mod performance;
 type Result<T> = std::result::Result<T, GatewayError>;
 const DEMO_ACCOUNT: &str = "DU1234567";
 const MAX_ROWS: usize = 500;
+
+/// Resolve the data provider and its response label together, before any reads.
+#[derive(Clone, Copy)]
+enum ReportSource<'a> {
+    Demo,
+    ClientPortal(&'a ClientPortalClient),
+}
+
+impl<'a> ReportSource<'a> {
+    fn resolve(
+        kind: BrokerBackendKind,
+        client: Option<&'a ClientPortalClient>,
+        account: &AccountId,
+    ) -> Result<Self> {
+        match (kind, client) {
+            (BrokerBackendKind::ClientPortalGateway, Some(client)) => {
+                Ok(Self::ClientPortal(client))
+            }
+            (BrokerBackendKind::Fake, None) if account.as_str() == DEMO_ACCOUNT => Ok(Self::Demo),
+            _ => Err(unavailable()),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Demo => "demo",
+            Self::ClientPortal(_) => "client_portal",
+        }
+    }
+}
 
 pub(crate) fn schema(name: &str) -> Value {
     match name {
@@ -60,28 +93,35 @@ pub(crate) async fn execute(
     account: &AccountId,
     args: &Value,
 ) -> Result<Value> {
-    let source = match backend.kind() {
-        BrokerBackendKind::ClientPortalGateway => "client_portal",
-        BrokerBackendKind::Fake if account.as_str() == DEMO_ACCOUNT => "demo",
-        _ => return Err(unavailable()),
-    };
+    let source = ReportSource::resolve(backend.kind(), backend.portal_client(), account)?;
     let mut report = match name {
         "ibkr_portfolio_performance" | "ibkr_portfolio_risk" => {
-            performance::report(backend, account, args, name == "ibkr_portfolio_risk").await?
+            performance::report(
+                backend,
+                source,
+                account,
+                args,
+                name == "ibkr_portfolio_risk",
+            )
+            .await?
         }
-        "ibkr_cash_balances" => cash(backend, account).await?,
+        "ibkr_cash_balances" => cash(backend, source, account).await?,
         "ibkr_transactions_history" | "ibkr_dividends" => {
-            transactions(backend, account, args, name == "ibkr_dividends").await?
+            transactions(source, account, args, name == "ibkr_dividends").await?
         }
         _ => return Err(unavailable()),
     };
-    report["source"] = json!(source);
+    report["source"] = json!(source.label());
     report["account_id"] = json!(account.as_str());
     Ok(report)
 }
 
-async fn cash(backend: &dyn IbkrBackend, account: &AccountId) -> Result<Value> {
-    let Some(client) = backend.portal_client() else {
+async fn cash(
+    backend: &dyn IbkrBackend,
+    source: ReportSource<'_>,
+    account: &AccountId,
+) -> Result<Value> {
+    let ReportSource::ClientPortal(client) = source else {
         let snapshot = backend.portfolio_snapshot(account).await?;
         if snapshot["account_id"] != account.as_str() {
             return Err(invalid());
@@ -161,7 +201,7 @@ fn ledger(account: &AccountId, rows: &Value) -> Result<Value> {
 }
 
 async fn transactions(
-    backend: &dyn IbkrBackend,
+    source: ReportSource<'_>,
     account: &AccountId,
     args: &Value,
     dividends: bool,
@@ -173,7 +213,7 @@ async fn transactions(
         .ok_or_else(invalid)?;
     let display = currency(&args["currency"])?;
     let days = args["days"].as_u64().unwrap_or(90);
-    let response: Value = if let Some(client) = backend.portal_client() {
+    let response: Value = if let ReportSource::ClientPortal(client) = source {
         client
             .post_json(
                 &["pa", "transactions"],
