@@ -113,6 +113,28 @@ fn daemon_requires_a_valid_loopback_client_portal_url() -> Result<(), Box<dyn st
     Ok(())
 }
 #[tokio::test]
+async fn relay_requires_a_single_json_media_type() -> Result<(), Box<dyn std::error::Error>> {
+    for (types, allowed) in [
+        (vec!["application/jsonp"], false),
+        (vec!["application/json", "text/plain"], false),
+        (vec!["Application/JSON; charset=utf-8"], true),
+        (vec!["application/json"], true),
+    ] {
+        let mut builder = axum::http::Request::builder();
+        for value in &types {
+            builder = builder.header("content-type", *value);
+        }
+        let request = builder.body(axum::body::Body::from(serde_json::to_vec(&hello())?))?;
+        assert_eq!(
+            super::decode::<Hello>(request).await.is_ok(),
+            allowed,
+            "{types:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn unavailable_session_records_a_failed_read_with_the_original_request_id()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::internal::audit::{AuditResultStatus, AuditTailRequest};

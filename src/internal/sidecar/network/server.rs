@@ -340,13 +340,13 @@ fn response<T: Serialize>(result: Result<T, GatewayError>) -> Response {
         .into_response()
 }
 async fn decode<T: DeserializeOwned>(request: Request) -> Result<T, GatewayError> {
-    if request.headers().contains_key("origin")
-        || request
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_none_or(|v| !v.starts_with("application/json"))
-    {
+    let mut types = request.headers().get_all("content-type").iter();
+    let json = types
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
+    if request.headers().contains_key("origin") || !json || types.next().is_some() {
         return Err(super::invalid());
     }
     let body = tokio::time::timeout(
