@@ -90,6 +90,36 @@ fn check_links(document: &str) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn all_workflows_require_node_24_for_javascript_actions() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = Path::new(".github/workflows");
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if !matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("yml" | "yaml")
+        ) {
+            continue;
+        }
+        let workflow = config::Config::builder()
+            .add_source(config::File::from(path.clone()))
+            .build()?;
+        assert_eq!(
+            workflow
+                .get_bool("env.FORCE_JAVASCRIPT_ACTIONS_TO_NODE24")
+                .ok(),
+            Some(true),
+            "{} must enforce Node 24, including when called as a reusable workflow",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn ci_collects_all_test_binary_failures() -> Result<(), Box<dyn std::error::Error>> {
     let workflow = Path::new(".github/workflows/ci.yml");
     if !workflow.exists() {
