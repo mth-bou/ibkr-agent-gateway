@@ -1,4 +1,5 @@
 //! Fail-closed daemon and relay configuration; secrets are environment-only.
+use crate::internal::config::{validate_client_portal_url, validation::is_loopback};
 use crate::internal::domain::{ErrorCode, GatewayError};
 use serde::Deserialize;
 use std::{net::SocketAddr, path::Path};
@@ -79,11 +80,9 @@ pub fn validate_token(value: &str) -> Result<(), GatewayError> {
     Ok(())
 }
 pub fn validate_url(url: &Url) -> Result<(), GatewayError> {
-    let local = url
-        .host_str()
-        .and_then(|h| h.parse::<std::net::IpAddr>().ok())
-        .is_some_and(|ip| ip.is_loopback());
-    if !(url.scheme() == "https" || url.scheme() == "http" && local)
+    // Plain HTTP on the relay requires a literal loopback IP, never a DNS name.
+    let loopback_ip = url.domain().is_none() && is_loopback(url);
+    if !(url.scheme() == "https" || url.scheme() == "http" && loopback_ip)
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
@@ -126,23 +125,9 @@ impl DaemonSettings {
     pub fn validate(&self) -> Result<(), GatewayError> {
         binding(self.enabled, &self.sidecar_id, &self.remote_instance_id)?;
         validate_url(&self.relay_url)?;
-        crate::internal::config::validate_client_portal_url(
-            &self.local_client_portal_base_url,
-            self.verify_broker_tls,
-        )?;
+        validate_client_portal_url(&self.local_client_portal_base_url, self.verify_broker_tls)?;
         // A sidecar serves only the local manually authenticated retail gateway.
-        let host = self
-            .local_client_portal_base_url
-            .host_str()
-            .unwrap_or_default();
-        if !(host == "localhost"
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback()))
-            || !self.local_client_portal_base_url.username().is_empty()
-            || self.local_client_portal_base_url.password().is_some()
-            || self.local_client_portal_base_url.query().is_some()
-            || self.local_client_portal_base_url.fragment().is_some()
+        if !is_loopback(&self.local_client_portal_base_url)
             || !(1..=10).contains(&self.heartbeat_interval_seconds)
             || !(1..=128).contains(&self.max_concurrent_reads)
         {

@@ -59,6 +59,8 @@ fn closed_protocol_and_configuration_refuse_unsafe_inputs() -> Result<(), Box<dy
     .validate()?;
     for url in [
         "http://evil.test/",
+        "http://localhost/",
+        "http://[::2]/",
         "https://u:p@relay.test/",
         "https://relay.test/path",
         "https://relay.test/?token=a",
@@ -66,7 +68,11 @@ fn closed_protocol_and_configuration_refuse_unsafe_inputs() -> Result<(), Box<dy
     ] {
         assert!(validate_url(&url::Url::parse(url)?).is_err(), "{url}");
     }
-    for url in ["https://relay.test/", "http://127.0.0.1:1/"] {
+    for url in [
+        "https://relay.test/",
+        "http://127.0.0.1:1/",
+        "http://[::1]:8090/",
+    ] {
         validate_url(&url::Url::parse(url)?)?;
     }
     let mut s = settings()?;
@@ -79,6 +85,31 @@ fn closed_protocol_and_configuration_refuse_unsafe_inputs() -> Result<(), Box<dy
     assert!(validate_token("short").is_err());
     assert!(validate_token(&" ".repeat(32)).is_err());
     validate_token(LOCAL)?;
+    Ok(())
+}
+#[test]
+fn daemon_requires_a_valid_loopback_client_portal_url() -> Result<(), Box<dyn std::error::Error>> {
+    let mut daemon: DaemonSettings = serde_json::from_value(json!({
+        "enabled": true,
+        "sidecar_id": "sidecar-test",
+        "remote_instance_id": "remote-test",
+        "relay_url": "https://relay.test/",
+        "sidecar_token_env": "local",
+        "local_client_portal_base_url": "https://[::1]:5000/v1/api"
+    }))?;
+    daemon.validate()?;
+    daemon.local_client_portal_base_url = url::Url::parse("https://localhost:5000/v1/api")?;
+    daemon.validate()?;
+    for url in [
+        "https://remote.test/",
+        "https://[::2]/",
+        "https://[::1]/?token=a",
+        "https://user@localhost/",
+        "https://127.0.0.1/#fragment",
+    ] {
+        daemon.local_client_portal_base_url = url::Url::parse(url)?;
+        assert!(daemon.validate().is_err(), "{url}");
+    }
     Ok(())
 }
 #[tokio::test]
