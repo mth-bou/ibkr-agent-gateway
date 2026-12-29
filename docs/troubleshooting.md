@@ -35,6 +35,8 @@ Compare its `tools` with the client's `tools/list` after reloading the client.
 | `ORDER_POLICY_REFUSED` | Check the [account mode](order-preview.md#account-mode), resolved contract, prices and policy. |
 | `APPROVAL_PREVIEW_MISMATCH` | Verify the profile, database, account, mode and operation. Create a fresh preview for a changed order or a legacy preview without a mode. |
 | `APPROVAL_CONSUMED` or uncertain submission | Check the original receipt and reconcile with IBKR before any new request. Preserve the idempotency key. |
+| `BROKER_REQUEST_NOT_SENT` | Restore Client Portal connectivity and check the request before retrying. |
+| Unresolved live writer | Follow the [offline resolution procedure](live-runbook.md#resolve-an-uncertain-write). A missing order in a snapshot does not prove absence. |
 | `LIVE_KILL_SWITCH_CLOSED` | Inspect [operator status](live-runbook.md#durable-kill-switch). A [restored database](package-operations.md#guarded-restoration) stays quarantined. |
 | `AUDIT_CHAIN_INVALID` | Suspend writes. Preserve the database and original key for [incident review](incident-review.md). |
 

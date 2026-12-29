@@ -118,6 +118,39 @@ call can report a filled, cancelled or refused order. The gateway never
 confirms broker warnings automatically. Reconcile ambiguous outcomes before
 a new submission.
 
+### Resolve an uncertain write
+
+A failed connection before dispatch returns `BROKER_REQUEST_NOT_SENT`.
+HTTP errors, prompts and timeouts cannot prove absence. A pending submit or
+modify reserves the account against further exposure. A separate cancellation
+still requires its own key, scope, permitted account and open kill switch.
+A closed switch blocks every broker write.
+
+1. [Disable live writes](#emergency-disable) and stop all gateway writers.
+   Inspect IBKR orders, confirmations and executions. Preserve the original
+   database, key and incident evidence. A missing row in a snapshot is
+   insufficient evidence.
+2. For an accepted submit, use normal recovery with the original database.
+   It matches the account and client order ID. Session exposure comes from
+   the reserved approval and matching preview. Missing or contradictory
+   evidence can still prevent a new submit.
+3. **Only if IBKR independently confirms the submit or modification had no
+   effect**, retire the reservation offline. After a crash, a pending record
+   must be at least one minute old. Use an opaque incident reference.
+
+```bash
+ibkr-agent state resolve-live --database "$HOME/.ibkr-live/audit.sqlite3" \
+  --hmac-secret-file "$HOME/.ibkr-live/audit.key" \
+  --account "${ACCOUNT:?}" --idempotency-key "${ORIGINAL_KEY:?}" \
+  --evidence-reference "${INCIDENT_ID:?}" --confirm-not-applied --json
+```
+
+The command verifies the chain, records the decision and releases only the
+matching account reservation in one transaction. The old key and approvals
+remain unusable. It leaves the switch closed and refuses restored databases.
+It never confirms a prompt, resends an order or reactivates a blocked ticket.
+If the outcome remains unclear, keep writes disabled and escalate to IBKR.
+
 ## Live modify
 
 `ibkr_live_order_modify` requires a replacement preview and approval covering

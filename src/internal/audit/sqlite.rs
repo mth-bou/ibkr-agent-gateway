@@ -1,5 +1,7 @@
 //! SQLite append-only audit persistence.
 
+mod resolution;
+
 use super::account_hash::AuditHmacKey;
 use super::query::{AuditChainVerifyReport, AuditTail, AuditTailRecord, AuditTailRequest};
 use super::redaction::{hmac_sha256_hex, scrub_audit_metadata, sha256_hex};
@@ -504,13 +506,21 @@ impl SqliteAuditWriter {
 
     async fn scan_chain(
         &self,
-        mut visit: impl FnMut(i64, String),
+        visit: impl FnMut(i64, String),
     ) -> Result<AuditChainVerifyReport, GatewayError> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|err| map_audit_error(err, "begin audit verification"))?;
+        self.scan_chain_in(&mut tx, visit).await
+    }
+
+    async fn scan_chain_in(
+        &self,
+        tx: &mut sqlx_sqlite::SqliteConnection,
+        mut visit: impl FnMut(i64, String),
+    ) -> Result<AuditChainVerifyReport, GatewayError> {
         let mut after: Option<i64> = None;
         let mut prev = String::new();
         let mut events_scanned = 0usize;
@@ -852,6 +862,7 @@ impl SqliteAuditWriter {
             .map_err(|err| map_audit_error(err, "decode idempotency status"))?;
         match status.as_str() {
             "submitted" => {}
+            "resolved_not_applied" => return Err(retired_key()),
             "pending_writer" => {
                 return Err(GatewayError::new(
                     ErrorCode::PaperIdempotencyConflict,
@@ -1246,15 +1257,21 @@ impl SqliteAuditWriter {
         approval_payloads: Vec<(String, String, String)>,
     ) -> Result<(), GatewayError> {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        let row =
-            query("SELECT request_hash FROM order_idempotency_records WHERE idempotency_key = ?1")
-                .bind(idempotency_key.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|error| {
-                    map_audit_error(error, "load order idempotency record for completion")
-                })?;
+        let row = query(
+            "SELECT request_hash, status FROM order_idempotency_records WHERE idempotency_key = ?1",
+        )
+        .bind(idempotency_key.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| map_audit_error(error, "load order idempotency record for completion"))?;
         if let Some(row) = row {
+            if row
+                .try_get::<&str, _>("status")
+                .map_err(|e| map_audit_error(e, "decode workflow status"))?
+                == "resolved_not_applied"
+            {
+                return Err(retired_key());
+            }
             let stored_hash: String = row
                 .try_get("request_hash")
                 .map_err(|error| map_audit_error(error, "decode idempotency request_hash"))?;
@@ -1358,56 +1375,8 @@ impl SqliteAuditWriter {
         request_hash: &str,
         payload: &serde_json::Value,
     ) -> Result<(), GatewayError> {
-        let payload_json = serialize_audit_payload(payload, "serialize idempotency payload")?;
-        let result_hash = sha256_hex(payload_json.as_bytes());
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        let row =
-            query("SELECT request_hash FROM order_idempotency_records WHERE idempotency_key = ?1")
-                .bind(idempotency_key.as_str())
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|err| {
-                    map_audit_error(err, "load order idempotency record for completion")
-                })?;
-        if let Some(row) = row {
-            let stored_hash = row
-                .try_get::<String, _>("request_hash")
-                .map_err(|err| map_audit_error(err, "decode idempotency request_hash"))?;
-            if stored_hash != request_hash {
-                return Err(GatewayError::new(
-                    ErrorCode::PaperIdempotencyConflict,
-                    "Idempotency key conflicts with a previous request",
-                    false,
-                    Some("Use a new idempotency key for a different request".to_string()),
-                ));
-            }
-            query(
-                "UPDATE order_idempotency_records SET usage_count=NULL, result_hash = ?1, payload_json = ?2, status = ?3, updated_at = ?4, failure_json = NULL WHERE idempotency_key = ?5",
-            )
-            .bind(result_hash)
-            .bind(payload_json)
-            .bind("submitted")
-            .bind(now)
-            .bind(idempotency_key.as_str())
-            .execute(&self.pool)
+        self.complete_order_workflow(idempotency_key, request_hash, payload, &[])
             .await
-            .map_err(|err| map_audit_error(err, "complete order idempotency record"))?;
-        } else {
-            query(
-                "INSERT INTO order_idempotency_records (idempotency_key, request_hash, result_hash, created_at, payload_json, status, updated_at, failure_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
-            )
-            .bind(idempotency_key.as_str())
-            .bind(request_hash)
-            .bind(result_hash)
-            .bind(now)
-            .bind(payload_json)
-            .bind("submitted")
-            .bind(now)
-            .execute(&self.pool)
-            .await
-            .map_err(|err| map_audit_error(err, "insert completed order idempotency record"))?;
-        }
-        Ok(())
     }
 
     /// Adds or updates one live order in the reconciliation backlog.
@@ -1877,6 +1846,15 @@ pub(super) fn map_audit_error(error: SqlxError, operation: &'static str) -> Gate
         "Audit storage operation failed",
         true,
         Some("Check local audit SQLite storage".to_string()),
+    )
+}
+
+fn retired_key() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::PaperIdempotencyConflict,
+        "This operation was retired by an operator and cannot be replayed",
+        false,
+        None,
     )
 }
 

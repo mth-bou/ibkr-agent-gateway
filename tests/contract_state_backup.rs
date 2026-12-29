@@ -355,3 +355,134 @@ fn private_key_file_is_shared_by_the_runtime_and_offline_maintenance() -> TestRe
     assert!(!run()?.status.success());
     Ok(())
 }
+
+#[cfg(feature = "unstable-internal-test-support")]
+#[tokio::test]
+async fn offline_resolution_requires_confirmation_and_retires_only_the_verified_key() -> TestResult
+{
+    use ibkr_agent_gateway::testing::{
+        audit::{
+            AuditTailRequest, OrderIdempotencyOperation, OrderIdempotencyRecoveryContext,
+            OrderIdempotencyWorkflow,
+        },
+        domain::{AccountId, ErrorCode, GatewayError, LocalUserId},
+        orders::KillSwitch,
+    };
+    use tokio::process::Command;
+
+    let temp = Temp::new()?;
+    let database = temp.file("runtime.sqlite");
+    let secret = "synthetic-resolution-test-hmac-key-001";
+    let db = SqliteAuditWriter::connect(
+        &format!("sqlite://{}?mode=rwc", database.display()),
+        Arc::new(AuditHmacKey::new(secret.as_bytes().to_vec())?),
+    )
+    .await?;
+    let account = AccountId::from_static("U1234567");
+    let context = OrderIdempotencyRecoveryContext {
+        workflow: OrderIdempotencyWorkflow::Live,
+        operation: OrderIdempotencyOperation::Submit,
+        account_id: account.clone(),
+        broker_order_id: None,
+    };
+    let id = IdempotencyKey::new("unresolved-private-order")?;
+    let hash = "request";
+    db.insert_order_pending_with_context(&id, hash, Some(&context))
+        .await?;
+    let run = |account: &str, key: &str, confirm: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibkr-agent"));
+        cmd.args(["--json", "state", "resolve-live", "--database"])
+            .arg(&database)
+            .args([
+                "--account",
+                account,
+                "--idempotency-key",
+                id.as_str(),
+                "--hmac-secret-env",
+                "IBKR_STATE_TEST_KEY",
+                "--evidence-reference",
+                "private-incident-reference",
+            ])
+            .env("IBKR_STATE_TEST_KEY", key)
+            .kill_on_drop(true);
+        if confirm {
+            cmd.arg("--confirm-not-applied");
+        }
+        async move { cmd.output().await }
+    };
+    let operator = LocalUserId::from_static("operator");
+    db.set_live_kill_switch(&KillSwitch::closed(operator.clone(), "incident"))
+        .await?;
+    // A freshly pending writer may still be in flight.
+    assert!(!run(account.as_str(), secret, true).await?.status.success());
+    db.mark_order_failed_after_writer(
+        &id,
+        hash,
+        &GatewayError::new(ErrorCode::BrokerResponseInvalid, "warning", false, None),
+    )
+    .await?;
+    db.set_live_kill_switch(&KillSwitch::open(operator.clone(), "test"))
+        .await?;
+    assert!(!run(account.as_str(), secret, true).await?.status.success());
+    db.set_live_kill_switch(&KillSwitch::closed(operator, "incident"))
+        .await?;
+    assert!(!run(account.as_str(), secret, false).await?.status.success());
+    assert!(
+        !run(
+            account.as_str(),
+            "different-resolution-test-hmac-key-001",
+            true
+        )
+        .await?
+        .status
+        .success()
+    );
+    assert!(!run("U7654321", secret, true).await?.status.success());
+    assert_eq!(db.pending_order_idempotency_records().await?.len(), 1);
+    let next = IdempotencyKey::new("fresh")?;
+    assert!(
+        db.insert_order_pending_with_context(&next, "next", Some(&context))
+            .await
+            .is_err()
+    );
+    let result = run(account.as_str(), secret, true).await?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(report["status"], "resolved_not_applied");
+    assert!(!db.live_kill_switch().await?.is_open());
+    assert!(!run(account.as_str(), secret, true).await?.status.success());
+    assert!(db.pending_order_idempotency_records().await?.is_empty());
+    assert_eq!(
+        db.replay_order_idempotency(&id, hash)
+            .await
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::PaperIdempotencyConflict)
+    );
+    assert!(
+        db.complete_order_idempotency(&id, hash, &serde_json::json!({}))
+            .await
+            .is_err()
+    );
+    let tail = db.tail_verified(AuditTailRequest::new(10)).await?;
+    assert_eq!(tail.events.len(), 1);
+    let event = serde_json::to_value(&tail.events[0].event)?;
+    assert_eq!(event["event_id"], report["audit_event_id"]);
+    assert_eq!(event["metadata"]["resolution"], "not_applied");
+    for private in [
+        id.as_str(),
+        account.as_str(),
+        secret,
+        "private-incident-reference",
+    ] {
+        assert!(!event.to_string().contains(private));
+        assert!(!report.to_string().contains(private));
+    }
+    db.insert_order_pending_with_context(&next, "next", Some(&context))
+        .await?;
+    Ok(())
+}

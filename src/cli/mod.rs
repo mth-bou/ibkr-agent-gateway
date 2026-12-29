@@ -491,6 +491,23 @@ pub enum StateCommand {
         #[command(flatten)]
         key: StateKey,
     },
+    /// Resolve a live submit or modify independently verified as never applied.
+    ResolveLive {
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        idempotency_key: String,
+        /// External incident or broker evidence reference (stored as a digest).
+        #[arg(long)]
+        evidence_reference: String,
+        /// Attest all writers are stopped and the broker confirmed no effect.
+        #[arg(long, required = true)]
+        confirm_not_applied: bool,
+        #[command(flatten)]
+        key: StateKey,
+    },
     /// Restore an authenticated backup to a new, write-quarantined database.
     Restore {
         #[arg(long)]
