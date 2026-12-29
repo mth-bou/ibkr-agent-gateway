@@ -397,3 +397,24 @@ async fn http_connection_poller_does_not_wait_for_earlier_pending_connection()
     assert_eq!(connections.len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn wire_replies_for_missing_routes_and_exhausted_quotas_are_self_delimiting()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (status, reason) in [
+        (404, "Not Found"),
+        (429, "Too Many Requests"),
+        (503, "Service Unavailable"),
+    ] {
+        let response = http_json_response(status, json!({"error":"unavailable"}));
+        let mut bytes = vec![];
+        write_http_response(&mut bytes, response).await?;
+        let rendered = String::from_utf8(bytes)?;
+        let (headers, body) = rendered.split_once("\r\n\r\n").ok_or("missing headers")?;
+        assert!(headers.starts_with(&format!("HTTP/1.1 {status} {reason}\r\n")));
+        assert!(headers.contains("connection: close"));
+        assert!(headers.contains(&format!("content-length: {}", body.len())));
+        assert_eq!(serde_json::from_str::<Value>(body)?["error"], "unavailable");
+    }
+    Ok(())
+}

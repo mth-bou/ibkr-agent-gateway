@@ -164,6 +164,7 @@ async fn mcp_distinguishes_protocol_errors_from_business_and_broker_failures()
     ])?;
     for (name, arguments) in [
         ("synthetic_unknown_tool", json!({})),
+        ("ibkr_order_submit", json!({})),
         (
             "ibkr_order_preview",
             json!({"account_id":"DU1234567", "quantity":2}),

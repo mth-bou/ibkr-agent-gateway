@@ -537,3 +537,53 @@ async fn paused_time_keeps_periodic_broker_failures_nonfatal()
     ));
     exercise_periodic_tasks(&missing, &harness.audit, AuditResultStatus::Failed).await
 }
+
+#[tokio::test]
+async fn periodic_keepalive_survives_unavailable_reconciliation_storage()
+-> Result<(), Box<dyn std::error::Error>> {
+    let harness = Harness::new().await?;
+    sqlx_core::query::query("DROP TABLE live_orders_pending")
+        .execute(harness.audit.test_pool())
+        .await?;
+    assert!(
+        run_reconciliation_tick(&harness.backend, &harness.audit)
+            .await
+            .is_err()
+    );
+    exercise_periodic_tasks(
+        &harness.backend,
+        &harness.audit,
+        AuditResultStatus::Completed,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn closed_stdio_reader_stops_dispatch_after_the_first_failed_response()
+-> Result<(), Box<dyn std::error::Error>> {
+    let harness = Harness::new().await?;
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ibkr_health","arguments":{}}});
+    let frames = format!("{request}\n{request}\n");
+    let (reader, writer) = tokio::io::duplex(128);
+    drop(reader);
+    let error = drive_stdio(
+        &harness.tools(),
+        frames.as_bytes(),
+        writer,
+        std::future::pending(),
+    )
+    .await
+    .err()
+    .ok_or("write to closed pipe succeeded")?;
+    assert_eq!(error.code, ErrorCode::BrokerBackendUnavailable);
+    assert_eq!(
+        harness
+            .audit
+            .tail_verified(AuditTailRequest::new(10))
+            .await?
+            .events
+            .len(),
+        2
+    );
+    Ok(())
+}

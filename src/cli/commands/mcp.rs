@@ -320,14 +320,7 @@ async fn drive_stdio(
             let Some(response) = response else {
                 continue;
             };
-            let rendered = serde_json::to_string(&response).map_err(|_| {
-                GatewayError::new(
-                    ErrorCode::OutputUnsafe,
-                    "Failed to serialize MCP response",
-                    false,
-                    Some("Retry the MCP request".to_string()),
-                )
-            })?;
+            let rendered = serde_json::to_string(&response).map_err(output_error)?;
             stdout
                 .write_all(rendered.as_bytes())
                 .await
