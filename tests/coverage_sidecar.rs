@@ -77,3 +77,27 @@ async fn token_denial_is_terminal_at_handshake_poll_and_result_delivery() -> Tes
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn overload_and_transient_failures_are_retryable_without_a_json_body() -> TestResult {
+    use ibkr_agent_gateway::testing::sidecar::network::http::WireClient;
+    for status in [408, 429, 500, 503] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/broker"))
+            .respond_with(ResponseTemplate::new(status).set_body_string("private backend status"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = WireClient::new(server.uri().parse()?, TOKEN)?;
+        let error = client
+            .post::<_, serde_json::Value>("v1/broker", &json!({"operation":"list_accounts"}))
+            .await
+            .err()
+            .ok_or("false success")?;
+        assert_eq!(error.code, ErrorCode::SidecarUnavailable, "{status}");
+        assert!(error.retryable);
+        assert!(!error.message.contains("private backend"));
+    }
+    Ok(())
+}

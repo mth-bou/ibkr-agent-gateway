@@ -63,7 +63,16 @@ impl WireClient {
                 None,
             ));
         }
-        let successful_status = response.status().is_success();
+        let status = response.status();
+        // Admission limits and transient upstream failures have no protocol envelope.
+        if status.is_server_error()
+            || matches!(
+                status,
+                reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::REQUEST_TIMEOUT
+            )
+        {
+            return Err(super::unavailable());
+        }
         if response
             .content_length()
             .is_some_and(|len| len > MAX_BODY as u64)
@@ -79,7 +88,7 @@ impl WireClient {
         }
         let result: Result<R, GatewayError> =
             serde_json::from_slice(&bytes).map_err(|_| super::invalid())?;
-        if !successful_status && result.is_ok() {
+        if !status.is_success() && result.is_ok() {
             return Err(super::unavailable());
         }
         result.map_err(super::redact_error)
