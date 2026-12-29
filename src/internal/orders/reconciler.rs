@@ -68,7 +68,6 @@ async fn reconcile(
                 warn!(
                     target: "orders.reconciler",
                     error_code = ?error.code,
-                    broker_order_id = %pending_order.broker_order_id.as_str(),
                     "live order reconciliation left order unresolved"
                 );
                 report.unresolved += 1;
@@ -81,7 +80,6 @@ async fn reconcile(
         {
             warn!(
                 target: "orders.reconciler",
-                broker_order_id = %pending_order.broker_order_id.as_str(),
                 "live order reconciliation received an unrelated broker order"
             );
             report.unresolved += 1;
@@ -153,6 +151,10 @@ fn build_live_lifecycle_event(
         metadata,
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/common/diagnostics.rs"]
+mod diagnostics;
 
 #[cfg(test)]
 mod tests {
@@ -291,5 +293,43 @@ mod tests {
         let mut order = broker_order("DU1234567", "client-id", status);
         order.broker_order_id = BrokerOrderId::from_static(id);
         order
+    }
+
+    #[tokio::test]
+    async fn reconciliation_diagnostics_redact_broker_ids() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use tracing::instrument::WithSubscriber;
+        let writer =
+            SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                .await?;
+        let sensitive = "sensitive-broker-order";
+        writer
+            .upsert_live_order_pending(&LiveOrderLifecycleRecord {
+                account_id: AccountId::from_static("DU1234567"),
+                broker_order_id: BrokerOrderId::from_static(sensitive),
+                status: LiveOrderLifecycleStatus::Submitted,
+                notional: None,
+                execution_correlation: None,
+                updated_at: OffsetDateTime::now_utc(),
+            })
+            .await?;
+        for fixture in [
+            OrderFixture::default(),
+            OrderFixture::found(
+                sensitive,
+                response("foreign-broker-order", ReadOnlyOrderStatus::Filled),
+            ),
+        ] {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let report = reconcile(&writer, &fixture)
+                .with_subscriber(super::diagnostics::Diagnostics(sender))
+                .await?;
+            assert_eq!(report.unresolved, 1);
+            let event = receiver.try_recv()?;
+            assert!(event.contains("orders.reconciler"));
+            assert!(!event.contains(sensitive));
+            assert!(!event.contains("foreign-broker-order"));
+        }
+        Ok(())
     }
 }

@@ -4,7 +4,7 @@ impl tracing::Subscriber for Diagnostics {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         matches!(
             metadata.target(),
-            "audit" | "backend.fake" | "backend.client_portal"
+            "audit" | "backend.fake" | "backend.client_portal" | "orders.reconciler"
         )
     }
 
