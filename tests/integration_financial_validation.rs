@@ -247,6 +247,36 @@ fn unpriced_orders_cannot_bypass_configured_notional_limits() -> TestResult {
 }
 
 #[test]
+fn an_ignored_limit_cannot_make_a_stop_appear_bounded() -> TestResult {
+    for kind in [PreviewOrderType::Stop, PreviewOrderType::TrailingStop] {
+        let mut candidate = intent()?;
+        candidate.order_type = kind;
+        match kind {
+            PreviewOrderType::Stop => candidate.stop_price = candidate.limit_price.clone(),
+            _ => candidate.trailing_percent = Some(Decimal::ONE),
+        }
+        assert!(validate_order_intent(&candidate, &policy()).is_err());
+        refused(
+            run_risk_checks(&candidate, &policy()),
+            "ORDER_LIMIT_PRICE_INCOMPATIBLE",
+        );
+        let mut old = live::validated_order(live::account_id())?;
+        old.order_type = kind;
+        old.stop_price = candidate.stop_price;
+        old.trailing_percent = candidate.trailing_percent;
+        refused(
+            evaluate_live_limits(
+                &old,
+                &live::live_limit_policy()?,
+                &live::live_limit_context()?,
+            ),
+            "LIVE_LIMIT_PRICE_INCOMPATIBLE",
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn unsupported_preview_controls_are_explicitly_reported() -> TestResult {
     let mut policy = policy();
     policy.max_order_count_per_window = Some(2);

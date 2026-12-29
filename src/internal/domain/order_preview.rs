@@ -102,6 +102,13 @@ pub enum PreviewOrderType {
     TrailingStop,
 }
 
+impl PreviewOrderType {
+    /// These broker tickets execute without a limit even if an input supplies one.
+    pub(crate) const fn is_unbounded_stop(self) -> bool {
+        matches!(self, Self::Stop | Self::TrailingStop)
+    }
+}
+
 /// Time in force for preview-only order candidates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

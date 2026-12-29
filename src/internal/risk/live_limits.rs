@@ -237,6 +237,14 @@ pub fn evaluate_live_limits(
             "Correct the trailing offset",
         ));
     }
+    // Also cover tickets persisted before preview validation rejected this combination.
+    if order.order_type.is_unbounded_stop() && order.limit_price.is_some() {
+        refusals.push(refusal(
+            "LIVE_LIMIT_PRICE_INCOMPATIBLE",
+            "The broker ignores limit prices on stop and trailing stop orders",
+            "Create a fresh preview with a compatible order type",
+        ));
+    }
     let candidate_notional = order.limit_price.as_ref().and_then(|price| {
         let notional = price.amount.checked_mul(order.quantity.value);
         if notional.is_none() {

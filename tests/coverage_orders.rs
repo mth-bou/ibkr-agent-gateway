@@ -708,6 +708,9 @@ async fn mcp_preview_parsing_and_policy_failures_preserve_boundary_errors() -> T
         let mut args = base.clone();
         args["side"] = json!("sell");
         args["order_type"] = json!(kind);
+        if kind != "stop-limit" {
+            args.as_object_mut().ok_or("preview")?.remove("limit_price");
+        }
         args[price_field] = json!("2");
         assert!(handle_order_preview(&context, &scopes, &args).await?["preview_id"].is_string());
     }

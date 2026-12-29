@@ -76,6 +76,11 @@ pub(crate) fn validate_financial_values(intent: &OrderIntent) -> Result<(), Gate
     if intent.quantity.value <= Decimal::ZERO {
         return Err(financial_error("Quantity must be positive"));
     }
+    if intent.order_type.is_unbounded_stop() && intent.limit_price.is_some() {
+        return Err(financial_error(
+            "Stop and trailing stop orders cannot have a limit price",
+        ));
+    }
     let mut currency = None;
     if let crate::internal::domain::OrderContractInput::Query {
         currency: value, ..

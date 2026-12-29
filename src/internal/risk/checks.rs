@@ -99,6 +99,13 @@ pub fn run_risk_checks(intent: &OrderIntent, policy: &RiskPolicy) -> RiskDecisio
         }
     }
 
+    if intent.order_type.is_unbounded_stop() && intent.limit_price.is_some() {
+        refusals.push(refusal(
+            "ORDER_LIMIT_PRICE_INCOMPATIBLE",
+            "The broker ignores limit prices on stop and trailing stop orders",
+            "Use a stop-limit order to specify a limit price",
+        ));
+    }
     match intent.order_type {
         PreviewOrderType::Limit => {
             if intent.limit_price.is_none() {
