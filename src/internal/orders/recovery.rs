@@ -4,12 +4,15 @@ use super::lifecycle::{
     LiveOrderLifecycleRecord, LiveOrderLifecycleStatus, PaperOrderLifecycleRecord,
     PaperOrderLifecycleStatus,
 };
+use crate::internal::approval::{ApprovalPurpose, ApprovalRecord};
 use crate::internal::audit::{
     OrderIdempotencyOperation, OrderIdempotencyRecoveryContext, OrderIdempotencyWorkflow,
     SqliteAuditWriter,
 };
 use crate::internal::backend::IbkrBackend;
-use crate::internal::domain::{ErrorCode, GatewayError, ReadOnlyOrderRecord, ReadOnlyOrderStatus};
+use crate::internal::domain::{
+    AccountMode, ErrorCode, GatewayError, Money, ReadOnlyOrderRecord, ReadOnlyOrderStatus,
+};
 use crate::internal::orders::IdempotencyKey;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -73,7 +76,6 @@ pub async fn recover_pending_order_idempotency(
                 warn!(
                     target: "orders.recovery",
                     error_code = ?error.code,
-                    idempotency_key = record.idempotency_key.as_str(),
                     "order idempotency recovery left pending record unresolved"
                 );
                 report.unresolved += 1;
@@ -86,8 +88,13 @@ pub async fn recover_pending_order_idempotency(
             report.unresolved += 1;
             continue;
         }
-        let (payload, live_lifecycle) = recovered_payload(&context, order)?;
         let approvals = audit_writer.reserved_approvals(&idempotency_key).await?;
+        let notional = if context.workflow == OrderIdempotencyWorkflow::Live {
+            approved_notional(audit_writer, &approvals, &order).await?
+        } else {
+            None
+        };
+        let (payload, live_lifecycle) = recovered_payload(&context, order, notional)?;
         if let Some(lifecycle) = live_lifecycle {
             audit_writer
                 .complete_live_order_workflow(
@@ -114,9 +121,53 @@ pub async fn recover_pending_order_idempotency(
     Ok(report)
 }
 
+// Use the original approved exposure, even if the preview has since expired.
+// A legacy receipt or contradictory broker evidence cannot establish a value.
+async fn approved_notional(
+    audit: &SqliteAuditWriter,
+    approvals: &[ApprovalRecord],
+    order: &ReadOnlyOrderRecord,
+) -> Result<Option<Money>, GatewayError> {
+    let [approval] = approvals else {
+        return Ok(None);
+    };
+    if approval.purpose != ApprovalPurpose::LiveSubmit || approval.account_id != order.account_id {
+        return Ok(None);
+    }
+    let Some(record) = audit.load_order_preview(&approval.preview_id).await? else {
+        return Ok(None);
+    };
+    let candidate = &record.validated_order;
+    if record.account_mode != Some(AccountMode::Live)
+        || candidate.account_id != order.account_id
+        || candidate.preview_id != approval.preview_id
+        || order
+            .contract_id
+            .as_ref()
+            .is_some_and(|id| id != &candidate.contract_id)
+        || order.side.is_some_and(|side| side != candidate.side)
+        || order
+            .quantity
+            .as_ref()
+            .is_some_and(|q| q != &candidate.quantity)
+        || order
+            .limit_price
+            .as_ref()
+            .is_some_and(|p| Some(p) != candidate.limit_price.as_ref())
+        || order
+            .currency
+            .as_ref()
+            .is_some_and(|c| Some(c) != candidate.limit_price.as_ref().map(|p| &p.currency))
+    {
+        return Ok(None);
+    }
+    Ok(LiveOrderLifecycleStatus::from_read_only_order_status(order.status).notional(candidate))
+}
+
 fn recovered_payload(
     context: &OrderIdempotencyRecoveryContext,
     order: ReadOnlyOrderRecord,
+    notional: Option<Money>,
 ) -> Result<(serde_json::Value, Option<LiveOrderLifecycleRecord>), GatewayError> {
     let updated_at = order.updated_at.unwrap_or_else(OffsetDateTime::now_utc);
     match context.workflow {
@@ -136,7 +187,7 @@ fn recovered_payload(
                 account_id: order.account_id,
                 broker_order_id: order.broker_order_id,
                 status,
-                notional: None,
+                notional,
                 execution_correlation: None,
                 updated_at,
             };
