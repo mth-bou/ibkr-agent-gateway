@@ -10,17 +10,62 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use time::OffsetDateTime;
 
-const DURATIONS: &[&str] = &["1d", "1w", "1m", "3m", "6m", "1y"];
-const BAR_SIZES: &[&str] = &["1min", "5min", "15min", "30min", "1h", "1d"];
+// Subset of the IBKR Web API "Historical Market Data" step-size table.
+// A period must also allow at least three closing observations.
+const STEP_SIZES: &[(&str, &[&str])] = &[
+    ("1d", &["1min", "5min", "15min", "30min", "1h"]),
+    ("1w", &["15min", "30min", "1h", "1d"]),
+    ("1m", &["1h", "1d"]),
+    ("3m", &["1d"]),
+    ("6m", &["1d"]),
+    ("1y", &["1d"]),
+];
 
 pub(super) fn schema(contract: Value) -> Value {
     let mut input = object_schema(&["contract_ids", "duration", "bar_size"]);
     input["properties"]["contract_ids"] = json!({
         "type":"array","minItems":2,"maxItems":2,"uniqueItems":true,"items":contract
     });
-    input["properties"]["duration"] = json!({"type":"string","enum":DURATIONS});
-    input["properties"]["bar_size"] = json!({"type":"string","enum":BAR_SIZES});
+    let mut durations = Vec::new();
+    let mut bars = Vec::new();
+    let mut conditions = Vec::new();
+    let mut hints = Vec::new();
+    for &(duration, sizes) in STEP_SIZES {
+        durations.push(duration);
+        for &size in sizes {
+            if !bars.contains(&size) {
+                bars.push(size);
+            }
+        }
+        conditions.push(json!({
+            "if":{"properties":{"duration":{"const":duration}}},
+            "then":{"properties":{"bar_size":{"enum":sizes}}}
+        }));
+        hints.push(format!("For {duration} use {}", sizes.join(", ")));
+    }
+    input["properties"]["duration"] = json!({"type":"string","enum":durations});
+    input["properties"]["bar_size"] = json!({
+        "type":"string","enum":bars,"description":hints.join(". ")
+    });
+    input["allOf"] = Value::Array(conditions);
     input
+}
+
+fn interval(args: &Value) -> Result<(&str, &str)> {
+    let duration = args["duration"].as_str().unwrap_or_default();
+    let size = args["bar_size"].as_str().unwrap_or_default();
+    if STEP_SIZES
+        .iter()
+        .any(|&(period, sizes)| period == duration && sizes.contains(&size))
+    {
+        return Ok((duration, size));
+    }
+    Err(GatewayError::new(
+        ErrorCode::InputInvalidTimeRange,
+        "Unsupported duration and bar_size combination for correlation",
+        false,
+        Some("Choose a pair from tools/list, for example duration 1m and bar_size 1d.".into()),
+    ))
 }
 
 pub(super) async fn execute(backend: &dyn IbkrBackend, args: &Value) -> Result<Value> {
@@ -30,14 +75,7 @@ pub(super) async fn execute(backend: &dyn IbkrBackend, args: &Value) -> Result<V
             "Correlation requires exactly two distinct contract IDs",
         ));
     };
-    let duration = args["duration"]
-        .as_str()
-        .filter(|s| DURATIONS.contains(s))
-        .ok_or_else(|| invalid("Choose a supported duration"))?;
-    let bar_size = args["bar_size"]
-        .as_str()
-        .filter(|s| BAR_SIZES.contains(s))
-        .ok_or_else(|| invalid("Choose a supported bar_size"))?;
+    let (duration, bar_size) = interval(args)?;
     let request = |contract_id| HistoricalBarsRequest {
         contract_id,
         duration: duration.into(),
@@ -124,4 +162,49 @@ pub(super) fn calculate(a: &[HistoricalBar], b: &[HistoricalBar]) -> Result<(f64
         return Err(unavailable());
     }
     Ok((r.clamp(-1., 1.), common.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::internal::backend::{FakeBackend, FakeFixtureStore};
+
+    #[test]
+    fn schema_and_execution_enforce_the_same_step_sizes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let validator = jsonschema::validator_for(&schema(json!({"type":"string"})))?;
+        for duration in ["1d", "1w", "1m", "3m", "6m", "1y", "other"] {
+            for bar in ["1min", "5min", "15min", "30min", "1h", "1d", "other"] {
+                let expected = matches!(
+                    (duration, bar),
+                    ("1d", "1min" | "5min" | "15min" | "30min" | "1h")
+                        | ("1w", "15min" | "30min" | "1h" | "1d")
+                        | ("1m", "1h" | "1d")
+                        | ("3m" | "6m" | "1y", "1d")
+                );
+                let args = json!({"contract_ids":["1","2"],"duration":duration,"bar_size":bar});
+                assert_eq!(validator.is_valid(&args), expected, "{duration}/{bar}");
+                assert_eq!(interval(&args).is_ok(), expected, "{duration}/{bar}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incompatible_intervals_fail_before_history_lookup() {
+        // A history lookup against this empty fixture store would return a broker error.
+        let backend = FakeBackend::new(FakeFixtureStore::new("missing-correlation-fixtures"));
+        for (duration, bar) in [
+            ("1d", "1d"),
+            ("1w", "5min"),
+            ("1m", "30min"),
+            ("1y", "1min"),
+        ] {
+            let args = json!({"contract_ids":["1","2"],"duration":duration,"bar_size":bar});
+            assert_eq!(
+                execute(&backend, &args).await.err().map(|e| e.code),
+                Some(ErrorCode::InputInvalidTimeRange)
+            );
+        }
+    }
 }
