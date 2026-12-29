@@ -3,7 +3,7 @@
 use crate::internal::audit::{AuditHmacKey, SqliteAuditWriter};
 use crate::internal::auth::{LOCAL_SCOPES, ScopeSet};
 use crate::internal::backend::{
-    BackendFactoryConfig, IbkrBackend, create_backend_with_market_policy,
+    BackendFactoryConfig, IbkrBackend, factory::create_backend_with_local_ca,
 };
 use crate::internal::config::{
     AuditRetentionConfig, LiveTradingConfig, PaperTradingConfig, RemoteMcpConfig, SidecarConfig,
@@ -52,6 +52,7 @@ pub struct CliRuntime {
     pub sidecar_config: SidecarConfig,
     pub(super) backend_kind: BrokerBackendKind,
     client_portal_base_url: Option<Url>,
+    local_ca_file: Option<PathBuf>,
     verify_tls: bool,
 }
 
@@ -64,11 +65,13 @@ impl CliRuntime {
         };
 
         let audit_hmac_key = Arc::new(AuditHmacKey::new(config.audit_hmac_secret)?);
-        let backend = if config.backend == BrokerBackendKind::Fake && config.fixture_root.is_none()
+        let backend = if config.backend == BrokerBackendKind::Fake
+            && config.fixture_root.is_none()
+            && config.local_ca_file.is_none()
         {
             crate::internal::backend::factory::create_demo_backend(config.market_data_policy)?
         } else {
-            create_backend_with_market_policy(
+            create_backend_with_local_ca(
                 BackendFactoryConfig {
                     backend: config.backend,
                     fixture_root: config.fixture_root.unwrap_or_default(),
@@ -77,6 +80,7 @@ impl CliRuntime {
                     audit_hmac_key: audit_hmac_key.clone(),
                 },
                 config.market_data_policy,
+                config.local_ca_file.as_deref(),
             )?
         };
         let audit_writer =
@@ -94,6 +98,7 @@ impl CliRuntime {
             sidecar_config: config.sidecar_config,
             backend_kind: config.backend,
             client_portal_base_url: config.client_portal_base_url,
+            local_ca_file: config.local_ca_file,
             verify_tls: config.verify_tls,
         })
     }
@@ -123,7 +128,11 @@ impl CliRuntime {
                 Some("Configure broker.base_url".to_string()),
             )
         })?;
-        ClientPortalClient::new(base_url, self.verify_tls)
+        ClientPortalClient::with_local_ca_file(
+            base_url,
+            self.verify_tls,
+            self.local_ca_file.as_deref(),
+        )
     }
 
     /// Builds an explicit paper writer; a real writer requires the real read backend.
@@ -167,6 +176,7 @@ struct CliRuntimeConfig {
     backend: BrokerBackendKind,
     fixture_root: Option<PathBuf>,
     client_portal_base_url: Option<Url>,
+    local_ca_file: Option<PathBuf>,
     verify_tls: bool,
     audit_database_url: String,
     audit_hmac_secret: Vec<u8>,
@@ -187,6 +197,7 @@ impl CliRuntimeConfig {
             market_data_policy: MarketDataPolicy::default(),
             fixture_root: None,
             client_portal_base_url: None,
+            local_ca_file: None,
             verify_tls: true,
             audit_database_url: sqlite_url_from_path(&audit_path)?,
             audit_hmac_secret: DEFAULT_DEV_AUDIT_KEY.to_vec(),
@@ -293,6 +304,7 @@ impl CliRuntimeConfig {
             market_data_policy: file_config.market_data,
             fixture_root: file_config.broker.fixture_root.map(PathBuf::from),
             client_portal_base_url,
+            local_ca_file: file_config.broker.local_ca_file,
             verify_tls,
             audit_database_url,
             audit_hmac_secret,
@@ -355,6 +367,7 @@ struct BrokerConfigFile {
     base_url: Option<String>,
     #[serde(default)]
     fixture_root: Option<String>,
+    local_ca_file: Option<PathBuf>,
     #[serde(default)]
     allow_insecure_tls_for_localhost: Option<bool>,
 }

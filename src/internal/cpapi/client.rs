@@ -8,6 +8,7 @@ use super::models::{
 };
 use crate::internal::config::{validate_client_portal_url, validation::is_loopback};
 use crate::internal::domain::{ErrorCode, GatewayError};
+use std::path::Path;
 use std::time::Duration as StdDuration;
 use url::Url;
 
@@ -19,13 +20,13 @@ fn local_ca_error() -> GatewayError {
         ErrorCode::ConfigInvalid,
         "Invalid Client Portal loopback CA file",
         false,
-        Some("Set IBKR_CPAPI_LOCAL_CA_FILE to a readable PEM CA bundle (up to 64 KiB)".into()),
+        Some("Set broker.local_ca_file or IBKR_CPAPI_LOCAL_CA_FILE to a readable PEM CA bundle (up to 64 KiB)".into()),
     )
 }
 
 fn with_local_ca(
     builder: reqwest::ClientBuilder,
-    path: &std::path::Path,
+    path: &Path,
 ) -> Result<reqwest::ClientBuilder, GatewayError> {
     use std::io::Read;
     const MAX_PEM_BYTES: usize = 64 * 1024;
@@ -60,7 +61,22 @@ pub struct ClientPortalClient {
 impl ClientPortalClient {
     /// Creates a CPAPI client.
     pub fn new(base_url: Url, verify_tls: bool) -> Result<Self, GatewayError> {
-        Self::with_timeout(base_url, verify_tls, DEFAULT_HTTP_TIMEOUT)
+        Self::with_local_ca_file(base_url, verify_tls, None)
+    }
+
+    /// An explicit loopback CA takes precedence over the environment.
+    pub(crate) fn with_local_ca_file(
+        base_url: Url,
+        verify_tls: bool,
+        path: Option<&Path>,
+    ) -> Result<Self, GatewayError> {
+        Self::build(
+            base_url,
+            verify_tls,
+            DEFAULT_HTTP_TIMEOUT,
+            DEFAULT_MAX_BODY_BYTES,
+            path,
+        )
     }
 
     /// Creates a CPAPI client with an explicit request and connect timeout.
@@ -79,18 +95,40 @@ impl ClientPortalClient {
         timeout: StdDuration,
         max_body_bytes: usize,
     ) -> Result<Self, GatewayError> {
+        Self::build(base_url, verify_tls, timeout, max_body_bytes, None)
+    }
+
+    fn build(
+        base_url: Url,
+        verify_tls: bool,
+        timeout: StdDuration,
+        max_body_bytes: usize,
+        local_ca_file: Option<&Path>,
+    ) -> Result<Self, GatewayError> {
         validate_client_portal_url(&base_url, verify_tls)?;
 
         let https = base_url.scheme() == "https";
+        let loopback = is_loopback(&base_url);
+        if local_ca_file.is_some() && !(loopback && https) {
+            return Err(GatewayError::new(
+                ErrorCode::ConfigInvalid,
+                "broker.local_ca_file requires a loopback HTTPS Client Portal Gateway",
+                false,
+                Some("Use a local HTTPS base URL or remove broker.local_ca_file".into()),
+            ));
+        }
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .https_only(https)
             .timeout(timeout)
             .connect_timeout(timeout);
-        if is_loopback(&base_url) {
+        if loopback {
             builder = builder.no_proxy();
-            if https && let Some(path) = std::env::var_os("IBKR_CPAPI_LOCAL_CA_FILE") {
-                builder = with_local_ca(builder, std::path::Path::new(&path))?;
+            if https {
+                let env_file = std::env::var_os("IBKR_CPAPI_LOCAL_CA_FILE");
+                if let Some(path) = local_ca_file.or_else(|| env_file.as_deref().map(Path::new)) {
+                    builder = with_local_ca(builder, path)?;
+                }
             }
         }
         let http = builder.build().map_err(|_| {
@@ -844,16 +882,39 @@ mod tests {
     fn loopback_ca_requires_a_readable_bounded_certificate_bundle()
     -> Result<(), Box<dyn std::error::Error>> {
         let path = std::env::temp_dir().join(format!("ibkr-ca-{}.pem", uuid::Uuid::new_v4()));
-        let builder = || super::with_local_ca(reqwest::Client::builder(), &path);
-        assert!(builder().is_err());
+        let url = Url::parse("https://localhost:5000/v1/api/")?;
+        let client = || ClientPortalClient::with_local_ca_file(url.clone(), true, Some(&path));
+        assert!(client().is_err());
         std::fs::write(&path, "no certificates")?;
-        assert!(builder().is_err());
+        assert!(client().is_err());
         let pem = include_bytes!("../../../tests/fixtures/loopback-ca.pem");
         std::fs::write(&path, pem.repeat(1 + 65536 / pem.len()))?;
-        assert!(builder().is_err());
+        assert!(client().is_err());
         std::fs::write(&path, pem)?;
-        builder()?.build()?;
+        client()?;
         std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn configured_ca_only_accepts_verified_https_loopback_connections()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ca =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/loopback-ca.pem");
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            let url = Url::parse(&format!("https://{host}:5000/v1/api/"))?;
+            ClientPortalClient::with_local_ca_file(url.clone(), true, Some(&ca))?;
+            assert!(ClientPortalClient::with_local_ca_file(url, false, Some(&ca)).is_err());
+        }
+        for base_url in [
+            "http://localhost:5000/v1/api/",
+            "https://gateway.example.invalid/v1/api/",
+        ] {
+            let url = Url::parse(base_url)?;
+            ClientPortalClient::new(url.clone(), true)?;
+            let result = ClientPortalClient::with_local_ca_file(url, true, Some(&ca));
+            assert!(matches!(result, Err(error) if error.code == super::ErrorCode::ConfigInvalid));
+        }
         Ok(())
     }
 

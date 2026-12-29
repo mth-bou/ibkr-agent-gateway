@@ -108,3 +108,60 @@ fn simulation_cannot_be_enabled_by_flag_alone_or_on_a_gateway()
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn explicit_local_ca_applies_to_the_read_backend_and_both_writers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("ibkr-local-ca-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir)?;
+    for (backend, ca, allowed) in [
+        (
+            "client_portal_gateway",
+            "tests/fixtures/loopback-ca.pem",
+            true,
+        ),
+        ("client_portal_gateway", "missing.pem", false),
+        ("fake", "tests/fixtures/loopback-ca.pem", false),
+    ] {
+        let config = serde_json::json!({
+            "broker":{"backend":backend, "base_url":"https://localhost:5000/v1/api/", "local_ca_file":ca},
+            "auth":{"profile":"read-only"},
+            "audit":{"sqlite_path":"sqlite::memory:","hmac_secret_env":"TEST_TLS_SECRET"}
+        });
+        let file = dir.join("gateway.json");
+        std::fs::write(&file, serde_json::to_vec(&config)?)?;
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ibkr-agent"));
+        command
+            .arg("--config")
+            .arg(file)
+            .env(
+                "TEST_TLS_SECRET",
+                "synthetic-tls-key-at-least-thirty-two-bytes",
+            )
+            .env("IBKR_CPAPI_LOCAL_CA_FILE", "missing-env.pem");
+        if backend == "fake" {
+            command.arg("health");
+        } else {
+            command.args([
+                "mcp",
+                "serve",
+                "--describe",
+                "--transport",
+                "stdio",
+                "--live-broker",
+                "client-portal",
+                "--paper-broker",
+                "client-portal",
+            ]);
+        }
+        let output = command.output()?;
+        assert_eq!(
+            output.status.success(),
+            allowed,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

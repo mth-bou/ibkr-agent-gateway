@@ -4,7 +4,7 @@ use super::{ClientPortalBackend, FakeBackend, FakeFixtureStore, IbkrBackend};
 use crate::internal::audit::AuditHmacKey;
 use crate::internal::cpapi::ClientPortalClient;
 use crate::internal::domain::{BrokerBackendKind, ErrorCode, GatewayError, MarketDataPolicy};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use url::Url;
 
@@ -33,7 +33,24 @@ pub fn create_backend_with_market_policy(
     config: BackendFactoryConfig,
     policy: MarketDataPolicy,
 ) -> Result<Box<dyn IbkrBackend>, GatewayError> {
-    with_market_policy(policy, || configured_backend(config))
+    create_backend_with_local_ca(config, policy, None)
+}
+
+/// Applies a private trust bundle only to explicitly configured Client Portal connections.
+pub(crate) fn create_backend_with_local_ca(
+    config: BackendFactoryConfig,
+    policy: MarketDataPolicy,
+    path: Option<&Path>,
+) -> Result<Box<dyn IbkrBackend>, GatewayError> {
+    if path.is_some() && config.backend != BrokerBackendKind::ClientPortalGateway {
+        return Err(GatewayError::new(
+            ErrorCode::ConfigInvalid,
+            "broker.local_ca_file requires the Client Portal Gateway backend",
+            false,
+            Some("Remove broker.local_ca_file or select client_portal_gateway".into()),
+        ));
+    }
+    with_market_policy(policy, || configured_backend(config, path))
 }
 
 /// Creates the offline CLI demo with the same market-data safeguards.
@@ -54,7 +71,10 @@ fn with_market_policy(
     }))
 }
 
-fn configured_backend(config: BackendFactoryConfig) -> Result<Box<dyn IbkrBackend>, GatewayError> {
+fn configured_backend(
+    config: BackendFactoryConfig,
+    local_ca_file: Option<&Path>,
+) -> Result<Box<dyn IbkrBackend>, GatewayError> {
     match config.backend {
         BrokerBackendKind::Fake => Ok(Box::new(FakeBackend::new(FakeFixtureStore::new(
             config.fixture_root,
@@ -82,7 +102,7 @@ fn configured_backend(config: BackendFactoryConfig) -> Result<Box<dyn IbkrBacken
                 ));
             };
             Ok(Box::new(ClientPortalBackend::new(
-                ClientPortalClient::new(base_url, config.verify_tls)?,
+                ClientPortalClient::with_local_ca_file(base_url, config.verify_tls, local_ca_file)?,
                 config.audit_hmac_key,
             )))
         }
@@ -92,6 +112,33 @@ fn configured_backend(config: BackendFactoryConfig) -> Result<Box<dyn IbkrBacken
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+
+    #[test]
+    fn configured_ca_is_forwarded_to_client_portal_and_refused_for_other_backends()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = BackendFactoryConfig {
+            backend: BrokerBackendKind::ClientPortalGateway,
+            fixture_root: PathBuf::new(),
+            client_portal_base_url: Some(Url::parse("https://localhost:5000/v1/api/")?),
+            verify_tls: true,
+            audit_hmac_key: Arc::new(AuditHmacKey::ephemeral()?),
+        };
+        let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/loopback-ca.pem");
+        let build = |config, path: &Path| {
+            create_backend_with_local_ca(config, MarketDataPolicy::default(), Some(path))
+        };
+        build(config.clone(), &ca)?;
+        assert!(build(config.clone(), &ca.with_extension("missing")).is_err());
+        for backend in [BrokerBackendKind::Fake, BrokerBackendKind::SidecarRelay] {
+            config.backend = backend;
+            let result = build(config.clone(), &ca);
+            assert!(
+                matches!(result, Err(error) if error.code == ErrorCode::ConfigInvalid && error.message.contains("local_ca_file"))
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn factory_applies_read_policy_before_returning_market_data()
     -> Result<(), Box<dyn std::error::Error>> {
