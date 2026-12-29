@@ -739,3 +739,50 @@ async fn late_completion_cannot_replace_the_first_durable_receipt() -> TestResul
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn completion_requires_all_and_only_the_approvals_held_by_the_workflow() -> TestResult {
+    let (writer, pool) = database().await?;
+    let key = IdempotencyKey::new("one-reservation")?;
+    let own = live::approval(live::account_id());
+    let other = live::approval(live::account_id());
+    writer.append_approval(&own).await?;
+    writer.append_approval(&other).await?;
+    let reserved = std::slice::from_ref(&own);
+    writer
+        .insert_order_pending_with_approvals(&key, "request", None, reserved)
+        .await?;
+    for wrong in [&[][..], std::slice::from_ref(&other)] {
+        assert_error(
+            writer
+                .complete_order_workflow(&key, "request", &json!({}), wrong)
+                .await,
+            ErrorCode::ApprovalConsumed,
+        );
+        assert_eq!(writer.reserved_approvals(&key).await?, reserved);
+        assert_error(
+            writer.replay_order_idempotency(&key, "request").await,
+            ErrorCode::PaperIdempotencyConflict,
+        );
+    }
+    query("DELETE FROM approval_records WHERE approval_id=?1")
+        .bind(own.approval_id.as_uuid().to_string())
+        .execute(&pool)
+        .await?;
+    assert_error(
+        writer.reserved_approvals(&key).await,
+        ErrorCode::ApprovalConsumed,
+    );
+    assert_error(
+        writer
+            .complete_order_workflow(&key, "request", &json!({}), reserved)
+            .await,
+        ErrorCode::ApprovalConsumed,
+    );
+    assert_eq!(writer.load_approval(&other.approval_id).await?, Some(other));
+    assert_error(
+        writer.replay_order_idempotency(&key, "request").await,
+        ErrorCode::PaperIdempotencyConflict,
+    );
+    Ok(())
+}

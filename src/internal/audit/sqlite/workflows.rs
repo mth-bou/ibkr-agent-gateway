@@ -3,10 +3,9 @@
 use super::{
     OrderEvidence, OrderIdempotencyOperation, OrderIdempotencyRecoveryContext,
     OrderIdempotencyWorkflow, PendingOrderIdempotencyRecord, SqliteAuditWriter,
-    approval_status_name, deserialize_audit_payload, live_status_name, map_audit_error,
-    serialize_audit_payload,
+    deserialize_audit_payload, live_status_name, map_audit_error, serialize_audit_payload,
 };
-use crate::internal::approval::{ApprovalRecord, ApprovalStatus};
+use crate::internal::approval::ApprovalRecord;
 use crate::internal::audit::sha256_hex;
 use crate::internal::domain::{AccountId, ErrorCode, GatewayError};
 use crate::internal::orders::receipt::simulation_outside_demo;
@@ -241,14 +240,23 @@ impl SqliteAuditWriter {
         &self,
         key: &IdempotencyKey,
     ) -> Result<Vec<ApprovalRecord>, GatewayError> {
-        let rows = query("SELECT a.payload_json FROM approval_records a JOIN approval_reservations r ON a.approval_id = r.approval_id WHERE r.idempotency_key = ?1")
+        let rows = query("SELECT r.approval_id, a.payload_json FROM approval_reservations r LEFT JOIN approval_records a ON a.approval_id = r.approval_id WHERE r.idempotency_key = ?1")
             .bind(key.as_str()).fetch_all(&self.pool).await.map_err(|err| map_audit_error(err, "load reserved approvals"))?;
         rows.into_iter()
             .map(|row| {
-                let payload: String = row
+                let payload: Option<&str> = row
                     .try_get("payload_json")
                     .map_err(|err| map_audit_error(err, "decode reserved approval"))?;
-                serde_json::from_str(&payload).map_err(|_| approval_reservation_error())
+                let record: ApprovalRecord =
+                    serde_json::from_str(payload.ok_or_else(approval_reservation_error)?)
+                        .map_err(|_| approval_reservation_error())?;
+                let expected: &str = row
+                    .try_get("approval_id")
+                    .map_err(|err| map_audit_error(err, "decode reserved id"))?;
+                if record.approval_id.as_uuid().to_string() != expected {
+                    return Err(approval_reservation_error());
+                }
+                Ok(record)
             })
             .collect()
     }
@@ -410,21 +418,6 @@ impl SqliteAuditWriter {
     ) -> Result<(), GatewayError> {
         let payload_json = serialize_audit_payload(payload, "serialize idempotency payload")?;
         let result_hash = sha256_hex(payload_json.as_bytes());
-        let approval_payloads = approvals
-            .iter()
-            .map(|approval| {
-                let mut consumed = approval.clone();
-                consumed.status = ApprovalStatus::Consumed;
-                let payload =
-                    serialize_audit_payload(&consumed, "serialize consumed approval record")?;
-                Ok((
-                    approval_status_name(consumed.status).to_string(),
-                    payload,
-                    consumed.approval_id.as_uuid().to_string(),
-                ))
-            })
-            .collect::<Result<Vec<_>, GatewayError>>()?;
-
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -440,7 +433,7 @@ impl SqliteAuditWriter {
             &payload_json,
             &result_hash,
             live_lifecycle,
-            approval_payloads,
+            approvals,
         )
         .await;
 
@@ -465,7 +458,7 @@ impl SqliteAuditWriter {
         payload_json: &str,
         result_hash: &str,
         live_lifecycle: Option<&LiveOrderLifecycleRecord>,
-        approval_payloads: Vec<(String, String, String)>,
+        approvals: &[ApprovalRecord],
     ) -> Result<(), GatewayError> {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let row = query(
@@ -580,16 +573,35 @@ impl SqliteAuditWriter {
             live_result.map_err(|error| map_audit_error(error, "update pending live order"))?;
         }
 
-        for (status, payload, approval_id) in approval_payloads {
-            query(
-                "UPDATE approval_records SET status = ?1, payload_json = ?2 WHERE approval_id = ?3",
+        // A missing leg, a duplicate or an approval from another writer must roll
+        // back the entire completion. Keep the approved metadata from storage.
+        let reserved = sqlx_core::query_scalar::query_scalar::<_, i64>(
+            "SELECT count(*) FROM approval_reservations WHERE idempotency_key = ?1",
+        )
+        .bind(idempotency_key.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| map_audit_error(err, "count reserved approvals"))?;
+        if usize::try_from(reserved).ok() != Some(approvals.len()) {
+            return Err(approval_reservation_error());
+        }
+        for approval in approvals {
+            let result = query(
+                "UPDATE approval_records
+                 SET status = 'consumed', payload_json = json_set(payload_json, '$.status', 'consumed')
+                 WHERE approval_id = ?1 AND status = 'approved' AND preview_id = ?2
+                   AND EXISTS (SELECT 1 FROM approval_reservations
+                               WHERE approval_id = ?1 AND idempotency_key = ?3)",
             )
-            .bind(status)
-            .bind(payload)
-            .bind(approval_id)
+            .bind(approval.approval_id.as_uuid().to_string())
+            .bind(approval.preview_id.as_uuid().to_string())
+            .bind(idempotency_key.as_str())
             .execute(&mut *tx)
             .await
             .map_err(|error| map_audit_error(error, "mark approval consumed"))?;
+            if result.rows_affected() != 1 {
+                return Err(approval_reservation_error());
+            }
         }
 
         query("DELETE FROM live_execution_reservations WHERE idempotency_key = ?1")
