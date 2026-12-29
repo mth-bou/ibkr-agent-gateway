@@ -3,9 +3,40 @@ use crate::internal::auth::{
     ACCOUNTS_READ, HEALTH_READ, LIVE_SCOPES, MARKETDATA_READ, ORDERS_READ, PAPER_SCOPES,
     PORTFOLIO_READ, POSITIONS_READ, PREVIEW_SCOPES, ScopeSet,
 };
-use crate::internal::domain::GatewayError;
+use crate::internal::domain::{ErrorCode, GatewayError};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub(super) const CONFIG_FILE: &str = "gateway.json";
+
+pub(super) fn default_directory() -> Result<PathBuf, GatewayError> {
+    std::env::home_dir()
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(".ibkr-agent"))
+        .ok_or_else(|| {
+            GatewayError::new(
+                ErrorCode::ConfigInvalid,
+                "Cannot determine a home directory",
+                false,
+                Some("Specify an explicit directory or configuration file".into()),
+            )
+        })
+}
+
+pub(super) fn installed_config() -> Result<Option<PathBuf>, GatewayError> {
+    let directory = default_directory()?;
+    match std::fs::symlink_metadata(&directory) {
+        Ok(_) => Ok(Some(directory.join(CONFIG_FILE))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(GatewayError::new(
+            ErrorCode::ConfigInvalid,
+            "Cannot access the local gateway profile",
+            false,
+            Some("Check profile permissions or pass --config".into()),
+        )),
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]

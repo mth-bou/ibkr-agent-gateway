@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod commands;
+mod doctor;
 pub mod output;
 mod profile;
 pub mod runtime;
@@ -79,6 +80,8 @@ pub enum Command {
         #[arg(long)]
         token_env: String,
     },
+    /// Check the configuration, audit chain, broker session and MCP access without placing orders.
+    Doctor,
     /// Gateway health.
     Health,
     /// Broker backend commands.
@@ -739,8 +742,12 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
     {
         return result;
     }
-    let mut runtime = CliRuntime::load(cli.config.as_deref()).await?;
-    if cli.config.is_none() && matches!(cli.command, Command::Mcp { .. }) {
+    let selected = match (&cli.command, &cli.config) {
+        (Command::Doctor, None) => profile::installed_config()?,
+        _ => cli.config.clone(),
+    };
+    let mut runtime = CliRuntime::load(selected.as_deref()).await?;
+    if selected.is_none() && matches!(cli.command, Command::Mcp { .. } | Command::Doctor) {
         // Standalone CLI smoke commands keep their existing simulated workflows.
         runtime.scopes = profile::Profile::ReadOnly.scopes(false, false)?;
     }
@@ -767,8 +774,8 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
 
 // Keep early returns and `?` inside the command's audit boundary.
 async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayError> {
-    // Never delay an operator stop behind broker I/O or a backlog scan.
-    if !matches!(cli.command, Command::KillSwitch { .. }) {
+    // Neither diagnostics nor an operator stop should trigger order recovery.
+    if !matches!(cli.command, Command::KillSwitch { .. } | Command::Doctor) {
         runtime.recover_orders().await?;
     }
     match &cli.command {
@@ -778,6 +785,7 @@ async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayE
             issuer,
             token_env,
         } => commands::compat::run(endpoint, issuer, token_env, cli.json).await,
+        Command::Doctor => doctor::run(runtime, cli.json).await,
         Command::Health => commands::health::run(cli.json),
         Command::KillSwitch { command } => {
             commands::kill_switch::run(
@@ -1300,6 +1308,12 @@ fn command_audit_metadata(command: &Command) -> Option<CommandAuditMetadata<'_>>
                 KillSwitchCommand::Close { .. } => ORDERS_LIVE_CANCEL,
             },
             AuditEventType::ToolCompleted,
+            None,
+        )),
+        Command::Doctor => Some(meta(
+            "ibkr_doctor",
+            HEALTH_READ,
+            AuditEventType::BackendSessionChecked,
             None,
         )),
         Command::Health => Some(meta(
