@@ -231,6 +231,14 @@ pub(super) fn build_submit_body(
     order: &ValidatedOrder,
     idempotency_key: &IdempotencyKey,
 ) -> Result<Value, GatewayError> {
+    build_order_body(order, Some(idempotency_key))
+}
+
+/// One ticket format for submission and preview. Only submissions carry a cOID.
+pub(super) fn build_order_body(
+    order: &ValidatedOrder,
+    idempotency_key: Option<&IdempotencyKey>,
+) -> Result<Value, GatewayError> {
     let order_type = match order.order_type {
         PreviewOrderType::Limit => "LMT",
         PreviewOrderType::Market => {
@@ -264,10 +272,9 @@ pub(super) fn build_submit_body(
         "acctId".to_string(),
         Value::String(order.account_id.as_str().to_string()),
     );
-    order_object.insert(
-        "cOID".to_string(),
-        Value::String(idempotency_key.as_str().to_string()),
-    );
+    if let Some(key) = idempotency_key {
+        order_object.insert("cOID".to_string(), Value::String(key.as_str().to_string()));
+    }
     order_object.insert("conid".to_string(), Value::Number(conid.into()));
     order_object.insert(
         "orderType".to_string(),

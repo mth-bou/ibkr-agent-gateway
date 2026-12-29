@@ -1,0 +1,83 @@
+//! Non-executable estimates for previously validated, account-bound previews.
+use crate::internal::{
+    audit::SqliteAuditWriter,
+    backend::IbkrBackend,
+    domain::{AccountId, BrokerBackendKind, ErrorCode, GatewayError, OrderPreviewId},
+    orders::create_order_preview,
+};
+use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) async fn impact(
+    backend: &dyn IbkrBackend,
+    audit: &SqliteAuditWriter,
+    account: &AccountId,
+    preview_id: &str,
+) -> Result<Value, GatewayError> {
+    let id = OrderPreviewId::parse(preview_id)?;
+    let unavailable = || {
+        GatewayError::new(
+            ErrorCode::OrderValidationFailed,
+            "An unexpired preview for the selected account is required",
+            false,
+            Some("Create a fresh preview with ibkr_order_preview".into()),
+        )
+    };
+    let record = audit
+        .load_order_preview(&id)
+        .await?
+        .ok_or_else(unavailable)?;
+    let order = &record.validated_order;
+    let preview = &record.preview;
+    if &order.account_id != account
+        || order.preview_id != id
+        || order.expires_at <= OffsetDateTime::now_utc()
+        || create_order_preview(order, preview.audit_event_id.clone(), None, None)? != *preview
+    {
+        return Err(unavailable());
+    }
+    let mut result = json!({
+        "preview_id":id,
+        "broker_submitted":false,
+        "local_estimated_cost":preview.estimated_cost,
+        "broker_estimate":null,
+        "source":backend.kind(),
+        "simulation":backend.kind() == BrokerBackendKind::Fake,
+    });
+    if backend.kind() == BrokerBackendKind::Fake {
+        // Embedded data cannot estimate broker commissions or margin.
+        return Ok(result);
+    }
+    let client = backend.portal_client().ok_or_else(|| {
+        GatewayError::new(
+            ErrorCode::BrokerCapabilityUnavailable,
+            "Order impact requires a direct Client Portal connection",
+            false,
+            None,
+        )
+    })?;
+    // Use the ordinary quote path to preserve configured market data policy.
+    let snapshot = backend.market_snapshot(&order.contract_id).await?;
+    if snapshot.contract_id != order.contract_id
+        || snapshot.currency != preview.estimated_cost.currency
+    {
+        return Err(unavailable());
+    }
+    result["broker_estimate"] = client.order_impact(order).await?;
+    let now = OffsetDateTime::now_utc();
+    if now >= order.expires_at {
+        return Err(unavailable());
+    }
+    result["received_at"] = json!(now.format(&Rfc3339).map_err(|_| unavailable())?);
+    result["quote_at"] = json!(
+        snapshot
+            .source_timestamp
+            .format(&Rfc3339)
+            .map_err(|_| unavailable())?
+    );
+    result["market_data_status"] = json!(snapshot.data_status);
+    Ok(result)
+}
