@@ -6,7 +6,7 @@ pub mod output;
 pub mod runtime;
 
 use crate::cli::runtime::CliRuntime;
-use crate::internal::audit::{AuditDecision, AuditEventType, AuditResultStatus};
+use crate::internal::audit::{AuditEventType, AuditResultStatus};
 use crate::internal::auth::{
     ACCOUNTS_READ, AUDIT_READ, HEALTH_READ, MARKETDATA_READ, ORDERS_LIVE_CANCEL,
     ORDERS_LIVE_MODIFY, ORDERS_LIVE_SUBMIT, ORDERS_PAPER_CANCEL, ORDERS_PAPER_SUBMIT,
@@ -1464,12 +1464,18 @@ async fn record_command_audit(
     metadata: &CommandAuditMetadata<'_>,
     result: &Result<(), GatewayError>,
 ) -> Result<crate::internal::domain::AuditEventId, GatewayError> {
+    let error_code = result.as_ref().err().map(|error| error.code);
+    let status = error_code.map_or(
+        AuditResultStatus::Completed,
+        AuditResultStatus::for_tool_error,
+    );
     let mut event = audit::build_cli_audit_event(
         metadata.tool_name,
         metadata.scope,
         metadata.event_type,
-        AuditResultStatus::Completed,
+        status,
     );
+    event.error_code = error_code;
     if let Some(account) = metadata.account
         && let Some(account_id) = crate::internal::domain::AccountId::new(account)
     {
@@ -1479,91 +1485,9 @@ async fn record_command_audit(
                 .compute_account_id_hash(account_id.as_str())?,
         );
     }
-    if let Err(error) = result {
-        event.error_code = Some(error.code);
-        event.result_status = audit_result_status_for_error(error);
-        event.decision = audit_decision_for_error(error);
-        event.event_type = audit_event_type_for_error(metadata.event_type, error);
-    }
     let audit_event_id = event.event_id.clone();
     runtime.audit_writer.append(&event).await?;
     Ok(audit_event_id)
-}
-
-const fn audit_result_status_for_error(error: &GatewayError) -> AuditResultStatus {
-    match error.code {
-        ErrorCode::AuthMissingScope | ErrorCode::AuditReadForbidden => {
-            AuditResultStatus::DeniedScope
-        }
-        ErrorCode::ReadonlyWriteForbidden
-        | ErrorCode::ReadonlyOrderPreviewForbidden
-        | ErrorCode::ReadonlyOrderSubmitForbidden
-        | ErrorCode::ReadonlyOrderCancelForbidden
-        | ErrorCode::OrderPreviewDisabled
-        | ErrorCode::OrderPolicyRefused
-        | ErrorCode::PaperTradingDisabled
-        | ErrorCode::PaperApprovalRequired
-        | ErrorCode::ApprovalPreviewMismatch
-        | ErrorCode::ApprovalConsumed
-        | ErrorCode::PaperIdempotencyConflict
-        | ErrorCode::LiveTradingDisabled
-        | ErrorCode::LiveGateMissing
-        | ErrorCode::LiveLimitRefused
-        | ErrorCode::LiveKillSwitchClosed
-        | ErrorCode::LiveMigrationRequired => AuditResultStatus::Refused,
-        _ => AuditResultStatus::Failed,
-    }
-}
-
-const fn audit_decision_for_error(error: &GatewayError) -> AuditDecision {
-    match error.code {
-        ErrorCode::AuthMissingScope | ErrorCode::AuditReadForbidden => AuditDecision::Deny,
-        ErrorCode::ReadonlyWriteForbidden
-        | ErrorCode::ReadonlyOrderPreviewForbidden
-        | ErrorCode::ReadonlyOrderSubmitForbidden
-        | ErrorCode::ReadonlyOrderCancelForbidden
-        | ErrorCode::OrderPreviewDisabled
-        | ErrorCode::OrderPolicyRefused
-        | ErrorCode::PaperTradingDisabled
-        | ErrorCode::PaperApprovalRequired
-        | ErrorCode::ApprovalPreviewMismatch
-        | ErrorCode::ApprovalConsumed
-        | ErrorCode::PaperIdempotencyConflict
-        | ErrorCode::LiveTradingDisabled
-        | ErrorCode::LiveGateMissing
-        | ErrorCode::LiveLimitRefused
-        | ErrorCode::LiveKillSwitchClosed
-        | ErrorCode::LiveMigrationRequired => AuditDecision::Refuse,
-        _ => AuditDecision::Allow,
-    }
-}
-
-const fn audit_event_type_for_error(
-    fallback: AuditEventType,
-    error: &GatewayError,
-) -> AuditEventType {
-    match error.code {
-        ErrorCode::AuthMissingScope | ErrorCode::AuditReadForbidden => {
-            AuditEventType::ToolDeniedScope
-        }
-        ErrorCode::ReadonlyWriteForbidden
-        | ErrorCode::ReadonlyOrderPreviewForbidden
-        | ErrorCode::ReadonlyOrderSubmitForbidden
-        | ErrorCode::ReadonlyOrderCancelForbidden
-        | ErrorCode::OrderPreviewDisabled
-        | ErrorCode::OrderPolicyRefused
-        | ErrorCode::PaperTradingDisabled
-        | ErrorCode::PaperApprovalRequired
-        | ErrorCode::ApprovalPreviewMismatch
-        | ErrorCode::ApprovalConsumed
-        | ErrorCode::PaperIdempotencyConflict
-        | ErrorCode::LiveTradingDisabled
-        | ErrorCode::LiveGateMissing
-        | ErrorCode::LiveLimitRefused
-        | ErrorCode::LiveKillSwitchClosed
-        | ErrorCode::LiveMigrationRequired => AuditEventType::ToolRefused,
-        _ => fallback,
-    }
 }
 
 /// Maps a gateway error to CLI process exit code.

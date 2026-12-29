@@ -344,6 +344,13 @@ async fn early_cli_errors_are_audited_once_and_correlated_with_the_response()
     let audit: serde_json::Value = serde_json::from_slice(&tail.stdout)?;
     let events = audit["events"].as_array().ok_or("missing events")?;
     assert_eq!(events.len(), errors.len());
+    for (record, expected_type) in
+        events
+            .iter()
+            .zip(["tool_denied_scope", "tool_failed", "tool_refused"])
+    {
+        assert_eq!(record["event"]["event_type"], expected_type);
+    }
     for (record, error) in events.iter().zip(errors.iter().rev()) {
         assert_eq!(record["event"]["event_id"], error["audit_event_id"]);
         assert_eq!(record["event"]["error_code"], error["code"]);

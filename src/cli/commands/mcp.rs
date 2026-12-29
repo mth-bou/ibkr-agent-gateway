@@ -1674,7 +1674,7 @@ async fn record_mcp_tool_audit(
 ) -> Result<(), GatewayError> {
     let status = match result {
         Some(Ok(_)) => AuditResultStatus::Completed,
-        Some(Err(error)) => mcp_audit_status_for_error(error),
+        Some(Err(error)) => AuditResultStatus::for_tool_error(error.code),
         None => AuditResultStatus::Called,
     };
     let safe_tool_name = crate::internal::audit::redaction::scrub_text(tool_name);
@@ -1697,29 +1697,6 @@ async fn record_mcp_tool_audit(
         }
     }
     audit_writer.append(&event).await
-}
-
-const fn mcp_audit_status_for_error(error: &GatewayError) -> AuditResultStatus {
-    match error.code {
-        ErrorCode::AuthMissingScope | ErrorCode::AuditReadForbidden => {
-            AuditResultStatus::DeniedScope
-        }
-        ErrorCode::ReadonlyWriteForbidden
-        | ErrorCode::ReadonlyOrderPreviewForbidden
-        | ErrorCode::ReadonlyOrderSubmitForbidden
-        | ErrorCode::ReadonlyOrderCancelForbidden
-        | ErrorCode::OrderPreviewDisabled
-        | ErrorCode::OrderPolicyRefused
-        | ErrorCode::PaperTradingDisabled
-        | ErrorCode::PaperApprovalRequired
-        | ErrorCode::PaperIdempotencyConflict
-        | ErrorCode::LiveTradingDisabled
-        | ErrorCode::LiveGateMissing
-        | ErrorCode::LiveLimitRefused
-        | ErrorCode::LiveKillSwitchClosed
-        | ErrorCode::LiveMigrationRequired => AuditResultStatus::Refused,
-        _ => AuditResultStatus::Failed,
-    }
 }
 
 fn unavailable_mcp_tool(name: &str) -> GatewayError {
@@ -2017,6 +1994,41 @@ mod tests {
             .set_live_kill_switch(&crate::cli::commands::orders_live::kill_switch(false))
             .await?;
         assert_eq!(call_tool(&runtime, &request).await?["state"], "closed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_approval_refusals_are_not_classified_as_execution_failures()
+    -> Result<(), GatewayError> {
+        use crate::internal::audit::{AuditDecision, AuditEventType};
+        let writer = test_writer().await?;
+        let context = crate::internal::mcp::audit::McpAuditContext {
+            user_id: LocalUserId::from_static("mcp-test"),
+            request_id: RequestId::new(),
+            session_id: SessionId::new(),
+            account_id_hash: None,
+            input_hash: "test".into(),
+        };
+        for code in [
+            ErrorCode::ApprovalPreviewMismatch,
+            ErrorCode::ApprovalConsumed,
+        ] {
+            let result = Err(GatewayError::new(code, "Refused", false, None));
+            record_mcp_tool_audit(
+                &writer,
+                &context,
+                "ibkr_paper_order_submit",
+                ORDERS_PAPER_SUBMIT,
+                Some(&result),
+            )
+            .await?;
+            let tail = writer.tail_verified(AuditTailRequest::new(1)).await?;
+            let event = &tail.events[0].event;
+            assert_eq!(event.error_code, Some(code));
+            assert_eq!(event.event_type, AuditEventType::ToolRefused);
+            assert_eq!(event.decision, AuditDecision::Refuse);
+            assert_eq!(event.result_status, AuditResultStatus::Refused);
+        }
         Ok(())
     }
 
