@@ -10,6 +10,37 @@ use std::sync::Arc;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn malformed_optional_fields_never_produce_a_partial_order_modification() -> TestResult {
+    let unchanged = parse_modify_fields(&json!({"quantity":"2","trailing_amount":"0.10"}))?;
+    assert_eq!(
+        unchanged
+            .trailing_amount
+            .ok_or("missing trail")?
+            .currency
+            .as_str(),
+        "USD"
+    );
+    for (field, invalid) in [
+        ("quantity", json!(1)),
+        ("currency", Value::Null),
+        ("time_in_force", json!(true)),
+        ("limit_price", json!(100)),
+        ("stop_price", json!({})),
+        ("trailing_amount", json!(0.10)),
+        ("trailing_percent", json!([1])),
+    ] {
+        let mut args = json!({"quantity":"2","time_in_force":"gtc"});
+        args[field] = invalid;
+        assert_eq!(
+            parse_modify_fields(&args).err().map(|error| error.code),
+            Some(ErrorCode::OrderValidationFailed),
+            "{field} was ignored"
+        );
+    }
+    Ok(())
+}
+
 async fn fixture(
     account: &'static str,
 ) -> Result<(SqliteAuditWriter, PaperTradingConfig, ScopeSet, Value), GatewayError> {

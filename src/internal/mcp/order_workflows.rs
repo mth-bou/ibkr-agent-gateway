@@ -122,11 +122,7 @@ pub async fn handle_order_preview(
     let quantity = parse_decimal(arg_string(args, "quantity")?, "quantity")?;
     let order_type = parse_order_type(arg_string(args, "order_type")?)?;
     let time_in_force = arg_string(args, "time_in_force")?.parse()?;
-    let currency = parse_currency(
-        args.get("currency")
-            .and_then(Value::as_str)
-            .unwrap_or("USD"),
-    )?;
+    let currency = order_currency(args)?;
     let limit_price = parse_optional_money(args, "limit_price", "limit price", &currency)?;
     let stop_price = parse_optional_money(args, "stop_price", "stop price", &currency)?;
     let trailing_amount =
@@ -552,13 +548,33 @@ struct PaperModifyMcpFingerprint<'a> {
     changes: &'a OrderModifyFields,
 }
 
+pub(super) fn order_currency(args: &Value) -> Result<CurrencyCode, GatewayError> {
+    parse_currency(optional_order_field(args, "currency")?.unwrap_or("USD"))
+}
+
+// Only absence permits a default. Dropping a malformed change could apply a
+// different modification from the one requested by the caller.
+fn optional_order_field<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, GatewayError> {
+    args.get(key)
+        .map(|value| {
+            value.as_str().ok_or_else(|| {
+                GatewayError::new(
+                    ErrorCode::OrderValidationFailed,
+                    format!("Expected a string for order field {key}"),
+                    false,
+                    None,
+                )
+            })
+        })
+        .transpose()
+}
+
 fn parse_optional_decimal(
     args: &Value,
     key: &str,
     label: &str,
 ) -> Result<Option<Decimal>, GatewayError> {
-    args.get(key)
-        .and_then(Value::as_str)
+    optional_order_field(args, key)?
         .map(|value| parse_decimal(value, label))
         .transpose()
 }
@@ -578,15 +594,9 @@ fn parse_optional_money(
 }
 
 pub(crate) fn parse_modify_fields(args: &Value) -> Result<OrderModifyFields, GatewayError> {
-    let currency = parse_currency(
-        args.get("currency")
-            .and_then(Value::as_str)
-            .unwrap_or("USD"),
-    )?;
+    let currency = order_currency(args)?;
     let quantity = parse_optional_decimal(args, "quantity", "quantity")?.map(Quantity::new);
-    let time_in_force = args
-        .get("time_in_force")
-        .and_then(Value::as_str)
+    let time_in_force = optional_order_field(args, "time_in_force")?
         .map(TimeInForce::from_str)
         .transpose()?;
     let fields = OrderModifyFields {

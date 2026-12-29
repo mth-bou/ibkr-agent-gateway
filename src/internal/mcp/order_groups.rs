@@ -1,5 +1,6 @@
 //! MCP handlers for bracket order groups.
 
+use super::order_workflows::order_currency;
 use super::tool_io::{arg_string, output_error};
 use super::tools::order_groups::{
     BRACKET_ORDER_PREVIEW_TOOL, LIVE_BRACKET_ORDER_SUBMIT_TOOL, PAPER_BRACKET_ORDER_SUBMIT_TOOL,
@@ -23,7 +24,7 @@ use crate::internal::{
         IdempotencyKey, IdempotencyStore, KillSwitch, LiveGroupSubmitRequest, LiveOrderGroupWriter,
         LocalCandidatePaperGroupWriter, PaperGroupSubmitRequest, PaperToLiveMigrationChecklist,
         build_validated_order, create_bracket_order_preview, handle_pending_order_error,
-        inputs::{parse_account_id, parse_currency, parse_decimal, parse_side},
+        inputs::{parse_account_id, parse_decimal, parse_side},
         preview::{AccountPreview, preview_warnings},
         receipt::{receipt_payload, replay_payload},
         stable_request_hash, submit_live_group_order, submit_paper_group_order,
@@ -311,11 +312,7 @@ async fn build_group_from_args(
         OrderSide::Sell => OrderSide::Buy,
     };
     let quantity = parse_decimal(arg_string(args, "quantity")?, "quantity")?;
-    let currency = parse_currency(
-        args.get("currency")
-            .and_then(Value::as_str)
-            .unwrap_or("USD"),
-    )?;
+    let currency = order_currency(args)?;
     let entry = parse_money(args, "entry_limit_price", &currency)?;
     let target = parse_money(args, "take_profit_limit_price", &currency)?;
     let stop = parse_money(args, "stop_loss_stop_price", &currency)?;
