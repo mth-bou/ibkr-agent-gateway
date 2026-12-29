@@ -1,36 +1,23 @@
 # Paper-to-Live Checklist
 
-Live trading remains disabled until the operator acknowledges this checklist in
-configuration and the live request supplies every runtime gate.
+## Before enabling live trading
 
-For the implemented gates and the independent broker/deployment qualification
-still required, see [production readiness](production-readiness.md#live-qualification).
-A fake writer receipt or checked historical feature task is not paper-trading
-qualification.
+- Complete an [authenticated paper cycle](broker-qualification.md#paper-cycle)
+  with the intended account family. Check one-use approvals, replay after
+  restart, uncertain outcomes and cancellation.
+- Verify the live account, operator access, market data and order permissions.
+  Review allowed instruments, limits, quote age and session budgets.
+- Check audit storage, [retention](audit-retention.md), backups and recovery.
+  Identify who can stop the gateway and manage open orders directly at IBKR.
+- Review the [incident procedure](live-runbook.md#emergency-disable). Rehearse
+  the switch in an isolated setup with live configuration enabled and the
+  writer set to `refusing`. Open, close, then confirm the closed state from
+  a second process. Keep the production switch closed.
 
-Before setting `live_trading.enabled: true` and
-`safety.live_trading_enabled: true`:
+## Controlled activation
 
-- run the full paper submit/cancel flow with the same account family
-- verify approval records are one-use, unexpired, and account-matched
-- configure a live account allowlist with only intended live accounts
-- configure a live risk policy id and hard limits for notional, quantity,
-  symbol, asset class, frequency, and session exposure
-- test the kill switch close/open path
-- verify audit storage is writable and live retention is configured
-- review the live incident runbook
-
-Live submit requires all of:
-
-- explicit live config and independent safety flag
-- allowlisted live account
-- live submit scope
-- unexpired validated order preview with resolved symbol and asset class
-- matching approval record
-- idempotency key
-- passing live risk policy
-- open kill switch
-- audit availability
-- acknowledged paper-to-live checklist
-
-If any item is missing, the gateway refuses before broker execution.
+After review, [enable the live configuration](live-runbook.md#enablement)
+with the switch still closed. Opening the switch requires enabled live settings.
+Check the [deployment evidence](production-readiness.md#live-qualification)
+before authorizing a broker writer. Treat opening the production switch as a
+separate operator decision. A simulated receipt qualifies only the simulation.

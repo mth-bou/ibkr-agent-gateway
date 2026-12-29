@@ -1,144 +1,127 @@
 # Live Trading Runbook
 
-Live trading is an operator-controlled mode. It is not enabled by default and
-must be reversible at runtime through the kill switch.
+For an unexpected order or operational fault, go directly to
+[Emergency disable](#emergency-disable).
 
 ## Enablement
 
-`ibkr-agent init --backend client-portal --profile live` generates a disabled
-template. Its MCP client entry explicitly uses `--live-broker refusing`.
-Keep it until the enablement checks and broker qualification are complete.
-Selecting `--live-broker client-portal` is a separate operator action.
-The `local-candidate` writer returns simulated receipts, including cancellations.
+Prepare a separate Client Portal profile. Add `--base-url` or `--ca-file`
+to `init` if required. The generated profile starts disabled and its MCP
+entry selects `--live-broker refusing`.
 
-1. Complete `docs/paper-to-live.md`.
-2. Configure `live_trading.enabled: true`.
-3. Add only intended live accounts to `live_trading.allowed_accounts`.
-4. Configure a complete `live_trading.limit_policy` and set
-   `live_trading.risk_policy_id` to exactly its `policy_id`. The CLI does not
-   invent a policy from an id. Supply explicit allowed symbols/asset classes,
-   positive quantity/frequency/session bounds, quote age and price collar.
-   Keep order/session notional caps in the same currency as traded instruments.
-   See the commented schema in `config/local.example.yaml`.
-5. Set `live_trading.paper_to_live_checklist_acknowledged: true`.
-6. Set `safety.live_trading_enabled: true`.
-7. Confirm audit retention keeps immutable live write events for at least 2555
-   days and requires export before purge.
+```bash
+LIVE_CONFIG="$HOME/.ibkr-live/gateway.json"
+ibkr-agent init --directory "$HOME/.ibkr-live" --non-interactive \
+  --backend client-portal --profile live
+ibkr-agent --config "$LIVE_CONFIG" doctor
+ibkr-agent --config "$LIVE_CONFIG" accounts list --json
+ibkr-agent --config "$LIVE_CONFIG" kill-switch status --json
+```
+
+1. Confirm the selected account in IBKR. Add only intended account IDs to
+   `live_trading.allowed_accounts`. Preserve the profile's SQLite database
+   and audit key for all operations.
+2. Configure an enabled `live_trading.limit_policy`. Set `risk_policy_id` under
+   `live_trading` to its exact `policy_id`. Review the schema in
+   `config/local.example.yaml`. Set allowed symbols and asset classes, quantity,
+   frequency, session limits, quote age and price collar. Match order and
+   session notional currencies to the instruments.
+3. Complete the [pre-activation checklist](paper-to-live.md#before-enabling-live-trading).
+   Keep the switch closed. Set `live_trading.paper_to_live_checklist_acknowledged`,
+   `live_trading.enabled` and `safety.live_trading_enabled` to `true` together.
+   Restart services to reload configuration and verify the switch again.
+4. Follow [controlled activation](paper-to-live.md#controlled-activation).
+   Selecting `--live-broker client-portal` permits broker calls once all checks
+   pass. The CLI default `local-candidate` simulates writes, including cancels,
+   while still using the configured account, market data and durable state.
 
 ## Session budgets
 
-The default session covers retained receipts across restarts. An operator can
-set `live_trading.limit_policy.session_limit.reset_daily_utc: true` to count
+The default session covers retained receipts across restarts. Set
+`live_trading.limit_policy.session_limit.reset_daily_utc` to `true` to count
 reservations from midnight UTC. The rolling frequency window continues across
-midnight. A cancellation consumes no submission budget. A modification counts
-as another order. Unknown or incompatible historical exposure blocks bounded
-trading for the affected session.
+midnight. A modification counts as another order. Cancellation consumes no
+submission budget. Unknown historical exposure blocks bounded trading.
 
 ## Approval scope
 
-Local `approvals create` defaults to paper. A live decision requires the enabled,
-allowlisted account and exactly one explicit option. Use `--live-submit` for a new
-order or `--live-bracket` for a leg of a persisted group, both with
-`ibkr:orders:live:submit`. Use `--live-modify <broker-order-id>` with
-`ibkr:orders:live:modify` for an exact replacement preview. The CLI records
-the shared `local-user` identity. Restrict CLI and database access accordingly. MCP-created and legacy approvals are paper only.
-No broker warning is confirmed automatically. Reconcile uncertain outcomes
-before any new submission.
-
-## Durable Kill Switch
-
-Use the same config/database and audit HMAC key as the running server:
+Use the same enabled profile for the preview and decision. The following
+Bash example prepares a day limit order without submitting it.
 
 ```bash
-ibkr-agent --config <live-config.yaml> kill-switch status --json
-ibkr-agent --config <live-config.yaml> kill-switch close --reason "operator incident" --json
-ibkr-agent --config <live-config.yaml> kill-switch open --reason "review complete" --json
+read -r -p "Verified live account ID " LIVE_ACCOUNT
+read -r -p "Stock symbol " SYMBOL
+read -r -p "Limit price in USD " LIMIT_PRICE
+ibkr-agent --config "$LIVE_CONFIG" orders preview --enable-preview \
+  --account "$LIVE_ACCOUNT" --symbol "$SYMBOL" --side buy \
+  --quantity 1 --currency USD --limit-price "$LIMIT_PRICE" --json
 ```
 
-Status requires `ibkr:health:read`, opening requires
-`ibkr:orders:live:submit`, and closing requires `ibkr:orders:live:cancel`.
-Opening also requires live configuration to be enabled. Each live CLI/MCP call
-reads the shared SQLite state, so a close is observed by subsequent calls
-without restarting the server. A new database defaults closed. MCP startup
-preserves the gate. The deprecated `--open-live-kill-switch` flag is refused
-outside describe-only mode. Control commands skip order recovery and broker
-polling. Preserve the database across restarts. A close cannot recall a write
-already in flight.
+Verify the account, instrument and terms in the original request. Check
+`account_mode: live`, estimated cost, warnings and expiry in the response.
+Only an authorized operator should approve the returned ID. Create a fresh
+preview if the original request cannot be verified.
 
-The former order-command `--open-kill-switch` flag is deprecated and refused
-with `CONFIG_INVALID`. Open the durable gate through `kill-switch open`
-explicitly after review; passing a submit/cancel flag cannot override a prior
-operator close.
+```bash
+read -r -p "Reviewed live preview ID " LIVE_PREVIEW_ID
+ibkr-agent --config "$LIVE_CONFIG" approvals create --live-submit \
+  --account "$LIVE_ACCOUNT" --preview-id "$LIVE_PREVIEW_ID" --json
+```
 
-## Emergency Disable
+Use the returned `approval_id` as `LIVE_APPROVAL_ID` for one
+[new submission](tools.md#live-gated-candidates).
+A replacement requires `--live-modify` with the exact broker order ID and
+`ibkr:orders:live:modify`. Each simulated bracket leg requires `--live-bracket`.
+New orders and bracket legs require `ibkr:orders:live:submit`.
+MCP-created approvals and CLI approvals without a live option are paper only.
+Restrict local CLI and database access because the CLI records `local-user`.
 
-Close the live kill switch immediately when an unexpected order, policy gap,
-broker session issue, audit failure, or operator uncertainty appears. A closed
-kill switch refuses live submit, cancel, modify, and bracket submit before
-broker execution. This blocks future gateway writes; it does not recall an
-in-flight request or cancel broker orders already accepted. Check open orders
-and resolve urgent broker actions directly through the IBKR operator interface
-when gateway writes are blocked.
+## Durable kill switch
 
-After emergency disable:
+New databases start closed. Every live write reads the shared switch. Changes
+persist across restarts. Use the same configuration as the running server.
 
-- keep audit storage intact
-- record the operator, timestamp, reason, request ids, account id hash, and
-  affected broker order ids
-- stop provider or MCP clients that initiated the flow
-- review the last successful preview, approval, submit, cancel, modify, bracket,
-  and audit events
-- reopen live trading only after limits, scopes, approvals, and audit have been
-  verified again
+| Operation | Scope | Requirement |
+|---|---|---|
+| `kill-switch status` | `ibkr:health:read` | Read current state |
+| `kill-switch close` | `ibkr:orders:live:cancel` | Operator reason |
+| `kill-switch open` | `ibkr:orders:live:submit` | Enabled live configuration and operator reason |
 
-## Broker Outcomes
+Only after explicit authorization, run
+`ibkr-agent --config "$LIVE_CONFIG" kill-switch open --reason "$REASON"`
+with a recorded reason. Verify the resulting state. Startup and order flags
+cannot override a previous close.
 
-Live submit/modify preserve terminal `Filled`, `Cancelled` and `Refused`
-broker outcomes instead of presenting every receipt as submitted/open. Rejected,
-refused or inactive receipts do not consume a positive execution-notional
-budget. Inspect the persisted lifecycle status and broker order id; a returned
-MCP/CLI result is not by itself evidence of an accepted working order.
+## Emergency disable
 
-## Live Modify
+Set `LIVE_CONFIG` to the affected service's configuration.
 
-`ibkr_live_order_modify` is a bounded adjustment path for existing broker
-orders. It avoids cancel-and-resubmit races, but it is still a live write: the
-handler requires the live modify scope, enabled live config, allowlisted
-account, open kill switch, audit availability, and acknowledged paper-to-live
-checklist. The MCP payload carries only `account_id`, `broker_order_id`,
-`approval_id`, `preview_id`, `idempotency_key`, and bounded changes. The
-approval must reference the replacement preview loaded by the server; modify
-requests without that approval path fail before the writer boundary. Empty
-modify requests are also rejected before pending idempotency state is written.
+```bash
+ibkr-agent --config "${LIVE_CONFIG:?Set LIVE_CONFIG}" kill-switch close --reason "Operator incident"
+ibkr-agent --config "$LIVE_CONFIG" kill-switch status --json
+```
 
-## Live Bracket
+Closing blocks subsequent gateway writes **including cancellations**.
+Requests already in flight and orders accepted by IBKR can still execute.
+Inspect and manage urgent orders directly at IBKR. Stop affected clients,
+preserve storage and complete an [incident review](incident-review.md).
+Reopen only after verifying limits, permissions, approvals and audit state.
 
-`ibkr_live_bracket_order_submit` is an MCP-only grouped write for parent,
-take-profit, and stop-loss legs. It requires approved server-persisted previews
-for all three legs and rejects approvals mixed from different bracket preview
-groups. It evaluates live limits per leg, inserts durable pending idempotency
-state before the writer boundary, and reserves all three approvals exclusively.
-Successful completion records the result and consumes approvals atomically.
-The bundled Client Portal writer does not implement broker-native linked
-brackets, so real bracket submission is refused before any independent leg is
-sent. Local-candidate group writers remain useful for simulated workflow tests.
-A stop-loss leg without a limit price also refuses a configured notional cap;
-do not remove a real policy cap simply to make that workflow pass.
+## Broker outcomes
 
-## Incident Review Template
+Check the persisted status and broker order ID against IBKR. A successful
+call can report a filled, cancelled or refused order. The gateway never
+confirms broker warnings automatically. Reconcile ambiguous outcomes before
+a new submission.
 
-- Incident timestamp:
-- Operator:
-- Account id hash:
-- Tool name:
-- Request id:
-- Approval id:
-- Idempotency key:
-- Broker order id:
-- Kill switch state before incident:
-- Kill switch state after incident:
-- Live limit policy id:
-- Refusal or execution status:
-- Audit event ids:
-- Root cause:
-- Follow-up changes:
+## Live modify
+
+`ibkr_live_order_modify` requires a replacement preview and approval covering
+the resulting ticket, a fresh idempotency key and compatible changes. The
+[stored ticket requirements](paper-orders.md#client-portal-modification)
+also apply to Client Portal live modifications.
+
+## Live bracket
+
+The bundled Client Portal writer cannot submit linked brackets.
+See [bracket orders](bracket-orders.md) for simulation limits.
