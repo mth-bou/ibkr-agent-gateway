@@ -10,10 +10,9 @@ use std::path::PathBuf;
 
 pub(super) const CONFIG_FILE: &str = "gateway.json";
 
-pub(super) fn default_directory() -> Result<PathBuf, GatewayError> {
+pub(super) fn home_directory() -> Result<PathBuf, GatewayError> {
     std::env::home_dir()
         .filter(|home| home.is_absolute())
-        .map(|home| home.join(".ibkr-agent"))
         .ok_or_else(|| {
             GatewayError::new(
                 ErrorCode::ConfigInvalid,
@@ -22,6 +21,10 @@ pub(super) fn default_directory() -> Result<PathBuf, GatewayError> {
                 Some("Specify an explicit directory or configuration file".into()),
             )
         })
+}
+
+pub(super) fn default_directory() -> Result<PathBuf, GatewayError> {
+    Ok(home_directory()?.join(".ibkr-agent"))
 }
 
 pub(super) fn installed_config() -> Result<Option<PathBuf>, GatewayError> {

@@ -9,7 +9,9 @@ its original key across restarts. See [key storage](package-operations.md#profil
 Use an operator configuration pointing to the intended database and key.
 All three CLI commands require `ibkr:audit:read` in `auth.enabled_scopes`.
 The [local presets](scopes.md#local-profiles) omit this permission. Without
-`--config`, the CLI defaults to the temporary demo database.
+`--config`, the CLI uses `~/.ibkr-agent-demo/audit.sqlite3` and a built-in
+demo key. The key is public and provides no tamper protection against
+other users. Use a configured profile with a private key for operator records.
 
 ```bash
 config=/private/operator.yaml

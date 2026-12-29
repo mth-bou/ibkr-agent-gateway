@@ -294,8 +294,11 @@ async fn audit_read_export_and_verification_use_runtime_key_and_reject_external_
         ErrorCode::ConfigInvalid
     );
     let child_db = db.clone();
+    let home = root.clone();
     let verified = tokio::task::spawn_blocking(move || {
         std::process::Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
             .args([
                 "audit",
                 "verify",

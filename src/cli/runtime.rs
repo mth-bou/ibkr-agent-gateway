@@ -1,5 +1,7 @@
 //! CLI runtime construction from defaults or a config file.
 
+mod demo;
+
 use super::{OrderBrokerChoice, profile::StdioMode};
 use crate::internal::audit::{AuditHmacKey, SqliteAuditWriter};
 use crate::internal::auth::{LOCAL_SCOPES, ScopeSet};
@@ -23,11 +25,9 @@ use crate::internal::risk::LiveLimitPolicy;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
 
 const DEFAULT_DEV_AUDIT_KEY: &[u8] = b"ibkr-agent-gateway-local-dev-audit-key-0001";
-static NEXT_TEST_AUDIT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Runtime dependencies shared by all CLI commands.
 pub struct CliRuntime {
@@ -205,7 +205,6 @@ struct CliRuntimeConfig {
 
 impl CliRuntimeConfig {
     fn dev_default() -> Result<Self, GatewayError> {
-        let audit_path = default_dev_audit_path();
         Ok(Self {
             backend: BrokerBackendKind::Fake,
             stdio_mode: StdioMode::Standard,
@@ -214,7 +213,7 @@ impl CliRuntimeConfig {
             client_portal_base_url: None,
             local_ca_file: None,
             verify_tls: true,
-            audit_database_url: sqlite_url_from_path(&audit_path)?,
+            audit_database_url: demo::audit_database_url()?,
             audit_hmac_secret: DEFAULT_DEV_AUDIT_KEY.to_vec(),
             scopes: ScopeSet::local_with_live(LOCAL_SCOPES.iter().copied())?,
             live_reconciler_interval_seconds: default_live_reconciler_interval_seconds(),
@@ -341,23 +340,6 @@ impl CliRuntimeConfig {
 
 const fn default_live_reconciler_interval_seconds() -> u64 {
     5
-}
-
-fn default_dev_audit_path() -> PathBuf {
-    let filename = if running_under_cargo_test() {
-        let id = NEXT_TEST_AUDIT_ID.fetch_add(1, Ordering::Relaxed);
-        format!("ibkr-agent-gateway-cli-{}-{id}.sqlite3", std::process::id())
-    } else {
-        "ibkr-agent-gateway-cli.sqlite3".to_string()
-    };
-    std::env::temp_dir().join(filename)
-}
-
-fn running_under_cargo_test() -> bool {
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf))
-        .is_some_and(|parent| parent.ends_with("deps"))
 }
 
 #[derive(Debug, Deserialize)]

@@ -4,33 +4,18 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const BINARY: &str = env!("CARGO_BIN_EXE_ibkr-agent");
 
-struct Home(PathBuf);
+#[path = "common/cli_home.rs"]
+mod cli_home;
+use cli_home::Home;
 
 impl Home {
-    fn new() -> TestResult<Self> {
-        let root = std::env::temp_dir().join(format!("ibkr setup {}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root)?;
-        Ok(Self(root))
-    }
-
     fn directory(&self) -> PathBuf {
         self.0.join(".ibkr-agent")
-    }
-
-    fn command(&self, executable: &str) -> Command {
-        let mut cmd = Command::new(executable);
-        cmd.current_dir(&self.0)
-            .env_remove("IBKR_CPAPI_LOCAL_CA_FILE");
-        for key in ["HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP"] {
-            cmd.env(key, &self.0);
-        }
-        cmd
     }
 
     fn run(&self, args: &[&str], success: bool) -> TestResult<Value> {
@@ -73,14 +58,107 @@ impl Home {
     }
 }
 
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn read_json(path: &Path) -> TestResult<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+#[test]
+fn demo_state_is_private_per_home_and_never_opens_the_legacy_shared_database() -> TestResult {
+    let alice = Home::new()?;
+    let bob = Home::new()?;
+    let legacy = alice.0.join("ibkr-agent-gateway-cli.sqlite3");
+    fs::write(&legacy, b"untrusted legacy data")?;
+    alice.run(&["health"], true)?;
+    let events = alice.run(&["audit", "tail"], true)?;
+    assert_eq!(events["events"][0]["event"]["tool_name"], "ibkr_health");
+    let mut command = bob.command(BINARY);
+    for key in ["TMPDIR", "TMP", "TEMP"] {
+        command.env(key, &alice.0);
+    }
+    let output = command.args(["audit", "tail", "--json"]).output()?;
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout)?["events"],
+        json!([])
+    );
+    assert_eq!(fs::read(&legacy)?, b"untrusted legacy data");
+    for home in [&alice, &bob] {
+        let directory = home.0.join(".ibkr-agent-demo");
+        let database = directory.join("audit.sqlite3");
+        assert!(database.is_file());
+        assert!(!home.directory().exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&directory)?.permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(fs::metadata(&database)?.permissions().mode() & 0o777, 0o600);
+        }
+    }
+    alice.run(&["init", "--non-interactive"], true)?;
+    alice.run(&["doctor"], true)?;
+    assert!(alice.directory().join("audit.sqlite3").is_file());
+    Ok(())
+}
+
+#[test]
+fn unsafe_demo_directory_cannot_redirect_explicit_config_or_block_init() -> TestResult {
+    let home = Home::new()?;
+    let directory = home.0.join(".ibkr-agent-demo");
+    fs::write(&directory, b"not a directory")?;
+    home.run(&["health"], false)?;
+    home.run(&["init", "--non-interactive"], true)?;
+    home.run(&["--config", ".ibkr-agent/gateway.json", "health"], true)?;
+    assert_eq!(fs::read(&directory)?, b"not a directory");
+    let output = home
+        .command(BINARY)
+        .env("HOME", &directory)
+        .env("USERPROFILE", &directory)
+        .args(["health", "--json"])
+        .output()?;
+    assert_eq!(output.status.code(), Some(7));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn demo_refuses_links_and_group_access_before_opening_sqlite() -> TestResult {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let home = Home::new()?;
+    let directory = home.0.join(".ibkr-agent-demo");
+    let database = directory.join("audit.sqlite3");
+    let target = home.0.join("target");
+    fs::create_dir(&target)?;
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o700))?;
+    symlink(&target, &directory)?;
+    home.run(&["health"], false)?;
+    assert_eq!(fs::read_dir(&target)?.count(), 0);
+    fs::remove_file(&directory)?;
+    fs::create_dir(&directory)?;
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o750))?;
+    home.run(&["health"], false)?;
+    assert!(!database.exists());
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir(&database)?;
+    home.run(&["health"], false)?;
+    fs::remove_dir(&database)?;
+    let other = target.join("other.sqlite3");
+    fs::write(&other, b"")?;
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o600))?;
+    symlink(&other, &database)?;
+    home.run(&["health"], false)?;
+    fs::remove_file(&database)?;
+    fs::hard_link(&other, &database)?;
+    home.run(&["health"], false)?;
+    assert!(fs::read(&other)?.is_empty());
+    fs::remove_file(&database)?;
+    fs::write(&database, b"")?;
+    fs::set_permissions(&database, fs::Permissions::from_mode(0o640))?;
+    home.run(&["health"], false)?;
+    assert!(fs::read(database)?.is_empty());
+    Ok(())
 }
 
 #[test]

@@ -1,5 +1,8 @@
 #![cfg(feature = "unstable-internal-test-support")]
 
+#[path = "common/cli_home.rs"]
+mod cli_home;
+
 use ibkr_agent_gateway::testing::{
     audit::{AuditHmacKey, SqliteAuditWriter},
     auth::{ORDERS_PREVIEW, ScopeSet},
@@ -191,8 +194,9 @@ async fn mcp_preview_refuses_market_and_missing_stop_fields()
 #[test]
 fn cli_preview_supports_percentage_trails_and_validates_the_order_shape()
 -> Result<(), Box<dyn std::error::Error>> {
+    let home = cli_home::Home::new()?;
     let command = |options: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+        home.command(env!("CARGO_BIN_EXE_ibkr-agent"))
             .args([
                 "orders",
                 "preview",

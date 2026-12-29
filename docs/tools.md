@@ -6,7 +6,8 @@ the [tool registry](mcp-local.md#tool-registry).
 
 ## Select a profile
 
-The read examples without `--config` use embedded data and temporary SQLite state.
+The read examples without `--config` use embedded data and the
+per-user demo database at `~/.ibkr-agent-demo/audit.sqlite3`.
 For an [installed profile](getting-started-local.md), pass
 `--config` on every broker command. Only `doctor` searches for the default
 profile automatically.

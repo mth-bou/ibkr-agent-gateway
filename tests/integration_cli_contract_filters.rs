@@ -1,17 +1,16 @@
 use serde_json::{Value, json};
 use std::process::{Command, Output};
 
+#[path = "common/cli_home.rs"]
+mod cli_home;
+
 #[test]
 fn cli_demo_works_outside_the_repository_and_respects_explicit_fixture_roots()
 -> Result<(), Box<dyn std::error::Error>> {
-    let root = std::env::temp_dir().join(format!("ibkr-demo-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&root)?;
+    let home = cli_home::Home::new()?;
+    let root = &home.0;
     let resolve = |flags: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
-            .current_dir(&root)
-            .env("TMPDIR", &root)
-            .env("TEMP", &root)
-            .env("TMP", &root)
+        home.command(env!("CARGO_BIN_EXE_ibkr-agent"))
             .env(
                 "TEST_DEMO_KEY",
                 "synthetic-offline-demo-audit-key-at-least-32-bytes",
@@ -68,7 +67,6 @@ fn cli_demo_works_outside_the_repository_and_respects_explicit_fixture_roots()
             code
         );
     }
-    std::fs::remove_dir_all(root)?;
     Ok(())
 }
 

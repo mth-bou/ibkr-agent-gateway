@@ -61,7 +61,9 @@ An incomplete profile fails validation. These checks cover the gateway only.
 Confirm that the client can discover and call `ibkr_accounts_list` to test
 the connection from the client.
 
-Other broker commands default to the demo with temporary SQLite state.
+Other broker commands default to the demo. Without a configuration file,
+its state persists in `~/.ibkr-agent-demo/audit.sqlite3`, separate from
+the profile created by `init`. Previous shared temporary databases are ignored.
 Pass `--config` explicitly. Generated entries include absolute program
 and configuration paths. Update the entry if either moves.
 

@@ -1,8 +1,12 @@
 use serde_json::Value;
-use std::process::{Command, Output};
+use std::process::Output;
+
+#[path = "common/cli_home.rs"]
+mod cli_home;
 
 fn sidecar(args: &[&str], json: bool) -> std::io::Result<Output> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ibkr-agent"));
+    let home = cli_home::Home::new()?;
+    let mut command = home.command(env!("CARGO_BIN_EXE_ibkr-agent"));
     if json {
         command.arg("--json");
     }
