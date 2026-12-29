@@ -99,22 +99,16 @@ impl LiveOrderGroupWriter for LocalCandidateLiveGroupWriter {
         _group: &ValidatedOrderGroup,
         idempotency_key: &IdempotencyKey,
     ) -> Result<GroupSubmitReceipt, GatewayError> {
-        Ok(GroupSubmitReceipt {
-            broker_order_ids: vec![
-                BrokerOrderId::new(format!("live-bracket-{}-parent", idempotency_key.as_str()))
-                    .ok_or_else(local_candidate_error)?,
-                BrokerOrderId::new(format!(
-                    "live-bracket-{}-take-profit",
+        let broker_order_ids = ["parent", "take-profit", "stop-loss"]
+            .into_iter()
+            .map(|leg| {
+                super::live_writer::local_candidate_id(format!(
+                    "live-bracket-{}-{leg}",
                     idempotency_key.as_str()
                 ))
-                .ok_or_else(local_candidate_error)?,
-                BrokerOrderId::new(format!(
-                    "live-bracket-{}-stop-loss",
-                    idempotency_key.as_str()
-                ))
-                .ok_or_else(local_candidate_error)?,
-            ],
-        })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(GroupSubmitReceipt { broker_order_ids })
     }
 }
 
@@ -148,13 +142,4 @@ impl LiveOrderGroupWriter for SequentialLiveOrderGroupWriter<'_> {
     ) -> Result<GroupSubmitReceipt, GatewayError> {
         self.writer.submit_live_group(group, idempotency_key).await
     }
-}
-
-fn local_candidate_error() -> GatewayError {
-    GatewayError::new(
-        ErrorCode::OrderValidationFailed,
-        "Local candidate group writer could not synthesize broker ids",
-        false,
-        Some("Use a non-empty idempotency key".to_string()),
-    )
 }

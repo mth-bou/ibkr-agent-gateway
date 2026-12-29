@@ -155,9 +155,7 @@ impl LiveOrderWriter for LocalCandidateLiveWriter {
         idempotency_key: &IdempotencyKey,
     ) -> Result<LiveSubmitReceipt, GatewayError> {
         let raw = format!("local-candidate-{}", idempotency_key.as_str());
-        let Some(broker_order_id) = BrokerOrderId::new(raw) else {
-            return Err(local_candidate_error());
-        };
+        let broker_order_id = local_candidate_id(raw)?;
         Ok(LiveSubmitReceipt {
             broker_order_id,
             broker_status: Some("LocalCandidate".to_string()),
@@ -236,13 +234,15 @@ fn refusing_error(operation: &str) -> GatewayError {
     )
 }
 
-fn local_candidate_error() -> GatewayError {
-    GatewayError::new(
-        ErrorCode::OrderValidationFailed,
-        "Local candidate live writer could not synthesize a broker order id",
-        false,
-        Some("Use a non-empty idempotency key".to_string()),
-    )
+pub(super) fn local_candidate_id(raw: String) -> Result<BrokerOrderId, GatewayError> {
+    BrokerOrderId::new(raw).ok_or_else(|| {
+        GatewayError::new(
+            ErrorCode::OrderValidationFailed,
+            "Local candidate writer could not synthesize a broker order id",
+            false,
+            Some("Use a non-empty idempotency key".to_string()),
+        )
+    })
 }
 
 #[cfg(test)]
