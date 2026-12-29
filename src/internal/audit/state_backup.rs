@@ -53,7 +53,7 @@ impl SqliteAuditWriter {
         let databases = query("PRAGMA database_list")
             .fetch_all(&self.pool)
             .await
-            .map_err(|_| backup_error())?;
+            .map_err(storage_failure)?;
         let file_backed = databases.iter().any(|row| {
             row.try_get::<String, _>("name").ok().as_deref() == Some("main")
                 && row
@@ -74,23 +74,23 @@ impl SqliteAuditWriter {
             .bind(snapshot.to_str().ok_or_else(backup_error)?)
             .execute(&self.pool)
             .await
-            .map_err(|_| backup_error())?;
+            .map_err(storage_failure)?;
         let audit_events = inspect_snapshot(&snapshot, self.audit_hmac_key.clone(), false).await?;
         let key = self.audit_hmac_key.clone();
         let destination = destination.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let envelope = stage.path.join("backup.ibkr");
             let mut output =
-                crate::internal::private_fs::create_file(&envelope).map_err(|_| backup_error())?;
-            let mut input = File::open(snapshot).map_err(|_| backup_error())?;
+                crate::internal::private_fs::create_file(&envelope).map_err(storage_failure)?;
+            let mut input = File::open(snapshot).map_err(storage_failure)?;
             let mut mac = authenticator(&key)?;
             mac.update(MAGIC);
-            output.write_all(MAGIC).map_err(|_| backup_error())?;
+            output.write_all(MAGIC).map_err(storage_failure)?;
             let (bytes, sha256) = transfer(&mut input, &mut output, &mut mac)?;
             output
                 .write_all(&mac.finalize().into_bytes())
-                .map_err(|_| backup_error())?;
-            output.sync_all().map_err(|_| backup_error())?;
+                .map_err(storage_failure)?;
+            output.sync_all().map_err(storage_failure)?;
             drop(output);
             publish(&envelope, &destination)?;
             Ok(StateBackupReport {
@@ -101,7 +101,7 @@ impl SqliteAuditWriter {
             })
         })
         .await
-        .map_err(|_| backup_error())?
+        .map_err(storage_failure)?
     }
 
     /// Reports whether this database was restored and requires reconciliation.
@@ -110,7 +110,7 @@ impl SqliteAuditWriter {
             query("SELECT 1 FROM gateway_controls WHERE control_name = 'restoration_quarantine'")
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(|_| backup_error())?;
+                .map_err(storage_failure)?;
         Ok(row.is_some())
     }
 
@@ -148,11 +148,11 @@ pub async fn restore_state(
     let source = source.to_path_buf();
     let verify_key = key.clone();
     let (stage, bytes, sha256) = tokio::task::spawn_blocking(move || {
-        let mut input = File::open(source).map_err(|_| backup_error())?;
-        if !input.metadata().map_err(|_| backup_error())?.is_file() {
+        let mut input = File::open(source).map_err(storage_failure)?;
+        if !input.metadata().map_err(storage_failure)?.is_file() {
             return Err(backup_error());
         }
-        let length = input.metadata().map_err(|_| backup_error())?.len();
+        let length = input.metadata().map_err(storage_failure)?.len();
         let payload_length = length
             .checked_sub(MAGIC.len() as u64 + TAG_BYTES)
             .filter(|value| *value > 0)
@@ -160,13 +160,13 @@ pub async fn restore_state(
         let mut magic = vec![0_u8; MAGIC.len()];
         input
             .read_exact(&mut magic)
-            .map_err(|_| authentication_error())?;
+            .map_err(authentication_failure)?;
         if magic != MAGIC {
             return Err(authentication_error());
         }
         let mut output =
             crate::internal::private_fs::create_file(&stage.path.join("snapshot.sqlite"))
-                .map_err(|_| backup_error())?;
+                .map_err(storage_failure)?;
         let mut mac = authenticator(&verify_key)?;
         mac.update(MAGIC);
         let (bytes, sha256) = transfer(
@@ -175,19 +175,17 @@ pub async fn restore_state(
             &mut mac,
         )?;
         let mut tag = [0_u8; TAG_BYTES as usize];
-        input
-            .read_exact(&mut tag)
-            .map_err(|_| authentication_error())?;
-        mac.verify_slice(&tag).map_err(|_| authentication_error())?;
+        input.read_exact(&mut tag).map_err(authentication_failure)?;
+        mac.verify_slice(&tag).map_err(authentication_failure)?;
         if bytes != payload_length {
             return Err(authentication_error());
         }
-        output.sync_all().map_err(|_| backup_error())?;
+        output.sync_all().map_err(storage_failure)?;
         drop(output);
         Ok((stage, bytes, sha256))
     })
     .await
-    .map_err(|_| backup_error())??;
+    .map_err(storage_failure)??;
     let snapshot = stage.path.join("snapshot.sqlite");
     let audit_events = inspect_snapshot(&snapshot, key, true).await?;
     let destination = destination.to_path_buf();
@@ -196,7 +194,7 @@ pub async fn restore_state(
             .write(true)
             .open(&snapshot)
             .and_then(|file| file.sync_all())
-            .map_err(|_| backup_error())?;
+            .map_err(storage_failure)?;
         // A stale journal can replace pages of an otherwise verified database.
         // Never remove files that may belong to another SQLite connection.
         for suffix in ["-wal", "-shm", "-journal"] {
@@ -220,7 +218,7 @@ pub async fn restore_state(
         })
     })
     .await
-    .map_err(|_| backup_error())?
+    .map_err(storage_failure)?
 }
 
 async fn snapshot_writer(
@@ -240,7 +238,7 @@ async fn snapshot_writer(
         .max_connections(1)
         .connect_with(options)
         .await
-        .map_err(|_| backup_error())?;
+        .map_err(storage_failure)?;
     Ok(SqliteAuditWriter::snapshot_reader(pool, key))
 }
 
@@ -251,18 +249,18 @@ async fn inspect_snapshot(
 ) -> Result<usize, GatewayError> {
     let reader = snapshot_writer(path, key, !quarantine).await?;
     let result = async {
-        let integrity = query("PRAGMA integrity_check").fetch_all(&reader.pool).await.map_err(|_| backup_error())?;
-        if integrity.len() != 1 || integrity[0].try_get::<String,_>(0).map_err(|_| backup_error())? != "ok" {
+        let integrity = query("PRAGMA integrity_check").fetch_all(&reader.pool).await.map_err(storage_failure)?;
+        if integrity.len() != 1 || integrity[0].try_get::<String,_>(0).map_err(storage_failure)? != "ok" {
             return Err(authentication_error());
         }
         let report = reader.verify_chain().await?;
         if !report.chain_valid { return Err(authentication_error()); }
         if quarantine {
-            let mut tx = reader.pool.begin().await.map_err(|_| backup_error())?;
+            let mut tx = reader.pool.begin().await.map_err(storage_failure)?;
             query("INSERT INTO gateway_controls (control_name, payload_json) VALUES ('restoration_quarantine', 'true') ON CONFLICT(control_name) DO UPDATE SET payload_json = 'true'")
-                .execute(&mut *tx).await.map_err(|_| backup_error())?;
-            query("DELETE FROM gateway_controls WHERE control_name = 'live_kill_switch'").execute(&mut *tx).await.map_err(|_| backup_error())?;
-            tx.commit().await.map_err(|_| backup_error())?;
+                .execute(&mut *tx).await.map_err(storage_failure)?;
+            query("DELETE FROM gateway_controls WHERE control_name = 'live_kill_switch'").execute(&mut *tx).await.map_err(storage_failure)?;
+            tx.commit().await.map_err(storage_failure)?;
         }
         Ok(report.events_scanned)
     }.await;
@@ -271,7 +269,7 @@ async fn inspect_snapshot(
 }
 
 fn authenticator(key: &AuditHmacKey) -> Result<Hmac<Sha256>, GatewayError> {
-    Hmac::<Sha256>::new_from_slice(key.as_bytes()).map_err(|_| authentication_error())
+    Hmac::<Sha256>::new_from_slice(key.as_bytes()).map_err(authentication_failure)
 }
 
 fn transfer(
@@ -283,13 +281,13 @@ fn transfer(
     let mut digest = Sha256::new();
     let mut bytes = 0_u64;
     loop {
-        let count = input.read(&mut buffer).map_err(|_| backup_error())?;
+        let count = input.read(&mut buffer).map_err(storage_failure)?;
         if count == 0 {
             break;
         }
         output
             .write_all(&buffer[..count])
-            .map_err(|_| backup_error())?;
+            .map_err(storage_failure)?;
         mac.update(&buffer[..count]);
         digest.update(&buffer[..count]);
         bytes += count as u64;
@@ -302,7 +300,7 @@ fn transfer(
 
 fn publish(source: &Path, destination: &Path) -> Result<(), GatewayError> {
     // Same-filesystem hard-link publication is atomic and never replaces an entry.
-    std::fs::hard_link(source, destination).map_err(|_| backup_error())?;
+    std::fs::hard_link(source, destination).map_err(storage_failure)?;
     #[cfg(unix)]
     File::open(
         destination
@@ -311,7 +309,7 @@ fn publish(source: &Path, destination: &Path) -> Result<(), GatewayError> {
             .unwrap_or(Path::new(".")),
     )
     .and_then(|directory| directory.sync_all())
-    .map_err(|_| backup_error())?;
+    .map_err(storage_failure)?;
     Ok(())
 }
 
@@ -328,7 +326,7 @@ impl Stage {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let path = parent.join(format!(".ibkr-state-{}", uuid::Uuid::new_v4()));
-        crate::internal::private_fs::create_dir(&path).map_err(|_| backup_error())?;
+        crate::internal::private_fs::create_dir(&path).map_err(storage_failure)?;
         Ok(Self { path })
     }
 }
@@ -336,6 +334,16 @@ impl Drop for Stage {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+// Do not attach raw I/O, task or SQLite errors to public reports. They can
+// include the database filename, local user names or contents of a row.
+fn storage_failure<E>(_: E) -> GatewayError {
+    backup_error()
+}
+
+fn authentication_failure<E>(_: E) -> GatewayError {
+    authentication_error()
 }
 
 fn backup_error() -> GatewayError {

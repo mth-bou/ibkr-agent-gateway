@@ -140,6 +140,7 @@ async fn incomplete_envelopes_and_ephemeral_databases_are_refused() -> TestResul
     for (index, data) in [
         b"".as_slice(),
         b"unrecognized state backup",
+        b"IBKR_STATE_V9\nthis payload is long enough to exercise the envelope version check",
         b"IBKR_STATE_V1\nshort",
     ]
     .iter()
