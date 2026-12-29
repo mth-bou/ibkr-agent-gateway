@@ -13,25 +13,7 @@ use tokio::time::timeout;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) async fn run(runtime: &CliRuntime, json: bool) -> Result<(), GatewayError> {
-    let chain = timeout(CHECK_TIMEOUT, runtime.audit_writer.verify_chain())
-        .await
-        .map_err(|_| {
-            GatewayError::new(
-                ErrorCode::AuditWriteFailed,
-                "Audit verification timed out",
-                true,
-                Some("Check local storage and run audit verify".into()),
-            )
-        })??;
-    if !chain.chain_valid {
-        return Err(GatewayError::new(
-            ErrorCode::AuditChainInvalid,
-            "Audit chain verification failed",
-            false,
-            Some("Verify the configured audit key and investigate the audit database".into()),
-        ));
-    }
-
+    verify_storage(runtime, CHECK_TIMEOUT).await?;
     let backend = runtime.backend_kind;
     let session = probe(backend, runtime.backend.session_status()).await?;
     if let Some(code) = session.error_code {
@@ -110,6 +92,28 @@ pub(super) async fn run(runtime: &CliRuntime, json: bool) -> Result<(), GatewayE
     )
 }
 
+async fn verify_storage(runtime: &CliRuntime, deadline: Duration) -> Result<(), GatewayError> {
+    let chain = timeout(deadline, runtime.audit_writer.verify_chain())
+        .await
+        .map_err(|_| {
+            GatewayError::new(
+                ErrorCode::AuditWriteFailed,
+                "Audit verification timed out",
+                true,
+                Some("Check local storage and run audit verify".into()),
+            )
+        })??;
+    if !chain.chain_valid {
+        return Err(GatewayError::new(
+            ErrorCode::AuditChainInvalid,
+            "Audit chain verification failed",
+            false,
+            Some("Verify the configured audit key and investigate the audit database".into()),
+        ));
+    }
+    Ok(())
+}
+
 async fn probe<T>(
     backend: BrokerBackendKind,
     request: impl Future<Output = Result<T, GatewayError>>,
@@ -157,13 +161,16 @@ mod tests {
         let runtime = CliRuntime::load(None).await?;
         let lease = runtime.audit_writer.test_pool().acquire().await?;
         tokio::time::pause();
-        let error = run(&runtime, true)
+        // A shorter deadline distinguishes the diagnostic timeout from
+        // the connection pool's own 30-second admission timeout.
+        let error = verify_storage(&runtime, Duration::from_secs(1))
             .await
             .err()
             .ok_or("verification succeeded without storage")?;
         tokio::time::resume();
         drop(lease);
         assert_eq!(error.code, ErrorCode::AuditWriteFailed);
+        assert!(error.message.contains("timed out") && error.retryable);
         assert!(runtime.audit_writer.verify_chain().await?.chain_valid);
         Ok(())
     }
