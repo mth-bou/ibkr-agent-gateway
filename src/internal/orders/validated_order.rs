@@ -24,6 +24,37 @@ pub fn build_validated_order(
             Some("Resolve the exact requested contract before previewing".to_string()),
         ));
     }
+    if let OrderContractInput::Query {
+        symbol,
+        asset_class,
+        exchange,
+        ..
+    } = &intent.contract
+    {
+        // SMART is a route, not a required primary listing. A unique search
+        // result alone must never silently change the instrument being approved.
+        let symbol = symbol.trim();
+        let same_listing = exchange.as_deref().is_none_or(|requested| {
+            requested.eq_ignore_ascii_case("SMART")
+                || contract
+                    .exchange
+                    .as_deref()
+                    .is_some_and(|resolved| resolved.eq_ignore_ascii_case(requested))
+        });
+        if symbol.is_empty()
+            || !(symbol.eq_ignore_ascii_case(&contract.symbol)
+                || symbol == contract.contract_id.as_str())
+            || *asset_class != contract.asset_class
+            || !same_listing
+        {
+            return Err(GatewayError::new(
+                ErrorCode::OrderValidationFailed,
+                "Resolved instrument does not match the requested symbol, asset class or listing",
+                false,
+                Some("Look up the instrument first and use its exact symbol or contract ID".into()),
+            ));
+        }
+    }
     if let OrderContractInput::Query { currency, .. } = &intent.contract
         && currency != &contract.currency
     {

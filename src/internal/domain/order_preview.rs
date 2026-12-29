@@ -76,7 +76,7 @@ pub enum OrderContractInput {
     },
     /// Resolve from explicit instrument context.
     Query {
-        /// Symbol or query.
+        /// Exact symbol or matching broker contract ID. Use contract search for free text.
         symbol: String,
         /// Asset class.
         asset_class: AssetClass,

@@ -296,3 +296,26 @@ fn unsupported_preview_controls_are_explicitly_reported() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn preview_must_bind_the_requested_symbol_class_and_explicit_listing() -> TestResult {
+    let order = intent()?;
+    let mut resolved = contract();
+    resolved.symbol = "MSFT".into();
+    assert!(build_validated_order(&order, &resolved, vec![], 60).is_err());
+    resolved.symbol = "aapl".into();
+    build_validated_order(&order, &resolved, vec![], 60)?;
+    resolved.asset_class = AssetClass::Etf;
+    assert!(build_validated_order(&order, &resolved, vec![], 60).is_err());
+    resolved.asset_class = AssetClass::Stock;
+    let mut routed = order;
+    if let OrderContractInput::Query { exchange, .. } = &mut routed.contract {
+        *exchange = Some("NASDAQ".into());
+    }
+    assert!(build_validated_order(&routed, &resolved, vec![], 60).is_err());
+    resolved.exchange = Some("NYSE".into());
+    assert!(build_validated_order(&routed, &resolved, vec![], 60).is_err());
+    resolved.exchange = Some("NASDAQ".into());
+    build_validated_order(&routed, &resolved, vec![], 60)?;
+    Ok(())
+}
