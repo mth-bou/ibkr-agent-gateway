@@ -224,28 +224,34 @@ async fn handle_peer_request(
     if !valid_jsonrpc_request(&body) {
         return http_json_response(400, jsonrpc_error(Value::Null, -32600, "Invalid Request"));
     }
-    if let Err(response) =
-        crate::internal::mcp::http_auth::require_bearer_token(runtime.config, &request.headers)
-    {
-        if let Err(audit_error) = record_http_auth_audit(
-            &Err(response.clone()),
-            &request.headers,
-            &body,
-            runtime.audit_writer,
-        )
-        .await
-        {
-            return audit_error;
+    let token = match crate::internal::mcp::http_auth::require_bearer_token(
+        runtime.config,
+        &request.headers,
+    ) {
+        Ok(token) => token,
+        Err(response) => {
+            if let Err(audit_error) = record_http_auth_audit(
+                &Err(response.clone()),
+                &request.headers,
+                &body,
+                runtime.audit_writer,
+            )
+            .await
+            {
+                return audit_error;
+            }
+            return http_transport_response(response);
         }
-        return http_transport_response(response);
-    }
+    };
+    let kid = crate::internal::oauth::validator::refresh_key_id(token);
     let jwks = match jwks_cache
         .lock()
         .await
-        .get_or_fetch(
+        .get_or_fetch_for_key(
             &runtime.jwks_client,
             &runtime.jwks_url,
             time::OffsetDateTime::now_utc(),
+            kid.as_deref(),
         )
         .await
     {

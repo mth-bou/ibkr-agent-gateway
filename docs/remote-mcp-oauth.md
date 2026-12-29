@@ -70,6 +70,11 @@ authentication. Discovery intersects token permissions with allowed scopes
 and backend capabilities. `tools/call` enforces the requested operation's
 scopes. Inspect the [MCP result](mcp-local.md#result-contract) even on HTTP 200.
 
+The gateway caches signing keys for ten minutes. An unknown JWT `kid` can
+trigger an earlier refresh from the configured JWKS URL. These attempts are
+limited to one every 30 seconds per endpoint, including failed attempts.
+Tokens still require a matching key and a valid signature.
+
 | Status | Check |
 |---|---|
 | `401` | Inspect the Bearer challenge and token validity. A missing Bearer credential gets a challenge before any JWKS request. |

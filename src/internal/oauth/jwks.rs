@@ -9,6 +9,7 @@ use url::Url;
 const DEFAULT_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
 const DEFAULT_CACHE_TTL: Duration = Duration::minutes(10);
+const MIN_KEY_REFRESH_INTERVAL: Duration = Duration::seconds(30);
 
 /// One JSON Web Key.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -137,6 +138,13 @@ async fn read_bounded_jwks_body(
 struct CachedJwks {
     jwks: Jwks,
     fetched_at: OffsetDateTime,
+    last_attempt: OffsetDateTime,
+}
+
+impl CachedJwks {
+    fn fresh(&self, now: OffsetDateTime, ttl: Duration) -> bool {
+        now - self.fetched_at <= ttl
+    }
 }
 
 /// In-memory JWKS cache keyed by endpoint URL.
@@ -163,6 +171,7 @@ impl JwksCache {
             CachedJwks {
                 jwks,
                 fetched_at: now,
+                last_attempt: now,
             },
         );
     }
@@ -171,11 +180,7 @@ impl JwksCache {
     #[must_use]
     pub fn get_cached(&self, url: &Url, now: OffsetDateTime) -> Option<&Jwks> {
         let cached = self.entries.get(url.as_str())?;
-        if now - cached.fetched_at <= self.ttl {
-            Some(&cached.jwks)
-        } else {
-            None
-        }
+        cached.fresh(now, self.ttl).then_some(&cached.jwks)
     }
 
     /// Returns a cached JWKS document or fetches and stores a fresh one.
@@ -185,11 +190,43 @@ impl JwksCache {
         url: &Url,
         now: OffsetDateTime,
     ) -> Result<Jwks, GatewayError> {
-        if let Some(jwks) = self.get_cached(url, now) {
-            return Ok(jwks.clone());
-        }
+        self.get_or_fetch_for_key(client, url, now, None).await
+    }
 
-        let jwks = client.fetch(url).await?;
+    pub(crate) async fn get_or_fetch_for_key(
+        &mut self,
+        client: &JwksHttpClient,
+        url: &Url,
+        now: OffsetDateTime,
+        kid: Option<&str>,
+    ) -> Result<Jwks, GatewayError> {
+        self.cached_or_refresh(url, now, kid, client.fetch(url))
+            .await
+    }
+
+    async fn cached_or_refresh(
+        &mut self,
+        url: &Url,
+        now: OffsetDateTime,
+        kid: Option<&str>,
+        fetch: impl Future<Output = Result<Jwks, GatewayError>>,
+    ) -> Result<Jwks, GatewayError> {
+        if let Some(cached) = self.entries.get_mut(url.as_str())
+            && cached.fresh(now, self.ttl)
+        {
+            // A token's unverified kid can request a refresh only for this
+            // configured endpoint. Never cache or rate-limit by attacker input.
+            if now - cached.last_attempt < MIN_KEY_REFRESH_INTERVAL
+                || kid.is_none()
+                || cached.jwks.select_key(kid).is_some()
+            {
+                return Ok(cached.jwks.clone());
+            }
+            // Failed or cancelled refreshes consume the same budget without
+            // extending the lifetime of the last successful response.
+            cached.last_attempt = now;
+        }
+        let jwks = fetch.await?;
         self.insert(url, jwks.clone(), now);
         Ok(jwks)
     }
@@ -374,6 +411,79 @@ mod discovery_boundaries {
         server.await??;
         Ok(())
     }
+    #[tokio::test]
+    async fn concurrent_unknown_key_ids_share_one_refresh_per_endpoint() -> TestResult {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let url = Url::parse("https://issuer.example/jwks")?;
+        let now = OffsetDateTime::now_utc();
+        let mut cache = JwksCache::default();
+        cache.insert(&url, keys(), now);
+        let cache = tokio::sync::Mutex::new(cache);
+        let mut rotated = keys();
+        rotated.keys[0].kid = Some("rotated".into());
+        let requests = AtomicUsize::new(0);
+        let lookup = async |kid: Option<&str>, when| {
+            cache
+                .lock()
+                .await
+                .cached_or_refresh(&url, when, kid, async {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    Ok(rotated.clone())
+                })
+                .await
+        };
+        let ready = now + MIN_KEY_REFRESH_INTERVAL;
+        assert_eq!(lookup(Some("rotated"), now).await?, keys());
+        assert_eq!(lookup(None, ready).await?, keys());
+        assert_eq!(lookup(Some("fixture-key"), ready).await?, keys());
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        let (first, second, unrelated) = tokio::try_join!(
+            lookup(Some("rotated"), ready),
+            lookup(Some("rotated"), ready),
+            lookup(Some("unrelated"), ready),
+        )?;
+        assert_eq!(first, rotated);
+        assert_eq!(second, rotated);
+        assert!(unrelated.select_key(Some("unrelated")).is_none());
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_key_refresh_is_rate_limited_without_extending_expiration() -> TestResult {
+        let url = Url::parse("https://issuer.example/jwks")?;
+        let mut cache = JwksCache::default();
+        let now = OffsetDateTime::now_utc();
+        cache.insert(&url, keys(), now);
+        let failure = || async { Err(jwks_error("test discovery failure")) };
+        let attempt = now + DEFAULT_CACHE_TTL - Duration::SECOND;
+        assert!(
+            cache
+                .cached_or_refresh(&url, attempt, Some("new"), failure())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            cache
+                .cached_or_refresh(&url, attempt, Some("another"), failure())
+                .await?,
+            keys()
+        );
+        assert!(
+            cache
+                .cached_or_refresh(
+                    &url,
+                    attempt + Duration::seconds(2),
+                    Some("fixture-key"),
+                    failure()
+                )
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn cache_expiry_key_selection_and_failed_refresh_do_not_invent_keys() -> TestResult {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

@@ -237,6 +237,38 @@ fn response_body(response: &HttpResponse) -> Result<Value, serde_json::Error> {
 }
 
 #[tokio::test]
+async fn an_unknown_signing_key_requests_one_early_refresh_before_refusing_access()
+-> Result<(), Box<dyn std::error::Error>> {
+    let harness = Harness::new().await?;
+    let mut runtime = harness.http()?;
+    let mut cache = cached_keys(&harness)?.into_inner();
+    let now = OffsetDateTime::now_utc();
+    let mut old_keys = cache
+        .get_cached(&runtime.jwks_url, now)
+        .ok_or("keys")?
+        .clone();
+    old_keys.keys[0].kid = Some("old-key".to_owned());
+    // HTTPS validation makes the refresh fail locally without contacting an issuer.
+    runtime.jwks_url = url::Url::parse("http://issuer.invalid/jwks")?;
+    cache.insert(&runtime.jwks_url, old_keys, now - time::Duration::MINUTE);
+    let cache = tokio::sync::Mutex::new(cache);
+    for expected in [503, 401] {
+        let response = handle_http_request(
+            &runtime,
+            &cache,
+            http_request(
+                "/mcp",
+                signed_headers(json!({}))?,
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            )?,
+        )
+        .await;
+        assert_eq!(response.status, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn unauthenticated_initialize_challenges_without_contacting_unavailable_jwks()
 -> Result<(), Box<dyn std::error::Error>> {
     let harness = Harness::new().await?;

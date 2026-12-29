@@ -257,6 +257,22 @@ pub fn validate_bearer_jwt(
     )
 }
 
+// An untrusted key hint may only influence when to re-read the configured JWKS.
+// The verifier still checks the full original token, including its signature.
+pub(crate) fn refresh_key_id(token: &str) -> Option<String> {
+    let (header, _, _, signature) = decode_parts(token).ok()?;
+    if signature.is_empty() {
+        return None;
+    }
+    match header.alg.as_str() {
+        "RS256" => {}
+        #[cfg(feature = "unstable-internal-test-support")]
+        "HS256" => {}
+        _ => return None,
+    }
+    header.kid.filter(|kid| !kid.trim().is_empty())
+}
+
 fn decode_parts(token: &str) -> Result<(JwtHeader, OAuthTokenClaims, &str, Vec<u8>), GatewayError> {
     let Some((header_part, rest)) = token.split_once('.') else {
         return Err(invalid_token(
@@ -507,6 +523,31 @@ mod verifier_boundaries {
             URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
         ))
     }
+    #[test]
+    fn only_a_supported_well_formed_jwt_can_hint_at_key_rotation() -> TestResult {
+        let jwt = token(json!({"alg":"RS256","kid":"rotated"}), claims())?;
+        assert_eq!(refresh_key_id(&jwt).as_deref(), Some("rotated"));
+        assert!(refresh_key_id("invalid.jwt.parts").is_none());
+        for header in [
+            json!({"alg":"RS256"}),
+            json!({"alg":"RS256","kid":" "}),
+            json!({"alg":"none","kid":"rotated"}),
+            json!({"alg":"RS256","kid":"rotated","crit":["other"]}),
+        ] {
+            assert!(refresh_key_id(&token(header, claims())?).is_none());
+        }
+        let old_keys = Jwks { keys: vec![key()] };
+        let jwt = token(json!({"alg":"HS256","kid":"rotated"}), claims())?;
+        let now = OffsetDateTime::now_utc();
+        assert!(validate_bearer_jwt(&jwt, &config(), &old_keys, None, now).is_err());
+        let mut new_keys = old_keys;
+        new_keys.keys[0].kid = refresh_key_id(&jwt);
+        validate_bearer_jwt(&jwt, &config(), &new_keys, None, now)?;
+        new_keys.keys[0].k = Some(URL_SAFE_NO_PAD.encode(b"different-key"));
+        assert!(validate_bearer_jwt(&jwt, &config(), &new_keys, None, now).is_err());
+        Ok(())
+    }
+
     #[test]
     fn expiry_is_exclusive_with_and_without_clock_skew() -> TestResult {
         let expires = 1_800_000_000;
