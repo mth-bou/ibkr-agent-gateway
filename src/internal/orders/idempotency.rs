@@ -246,6 +246,31 @@ impl IdempotencyStore {
         }
     }
 
+    /// Only explicit pre-dispatch refusals can release a reservation. Unknown
+    /// failures, interrupted futures and ambiguous replies keep ownership.
+    pub(super) fn writer_result<T>(
+        store: Option<&mut Self>,
+        key: &IdempotencyKey,
+        result: Result<T, GatewayError>,
+    ) -> Result<T, GatewayError> {
+        if let (Some(store), Err(error)) = (store, &result)
+            && matches!(
+                error.code,
+                ErrorCode::BrokerRequestNotSent
+                    | ErrorCode::LiveTradingDisabled
+                    | ErrorCode::PaperTradingDisabled
+                    | ErrorCode::OrderValidationFailed
+            )
+            && matches!(
+                store.records.get(key.as_str()).map(|entry| &entry.state),
+                Some(EntryState::Pending)
+            )
+        {
+            store.records.remove(key.as_str());
+        }
+        result
+    }
+
     /// Saves a successful receipt for subsequent calls with the same key.
     pub(crate) fn complete<T: Serialize>(
         &mut self,
@@ -508,6 +533,31 @@ mod receipt_tests {
                 .as_deref(),
             Some("receipt")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_explicit_pre_dispatch_refusals_release_pending_keys() -> Result<(), GatewayError> {
+        let key = IdempotencyKey::new("order")?;
+        for (code, released) in [
+            (ErrorCode::BrokerRequestNotSent, true),
+            (ErrorCode::OrderValidationFailed, true),
+            (ErrorCode::PaperTradingDisabled, true),
+            (ErrorCode::LiveTradingDisabled, true),
+            (ErrorCode::BrokerBackendUnavailable, false),
+            (ErrorCode::BrokerCapabilityUnavailable, false),
+            (ErrorCode::BrokerResponseInvalid, false),
+            (ErrorCode::BrokerSessionRequired, false),
+            (ErrorCode::AuditWriteFailed, false),
+        ] {
+            let mut store = IdempotencyStore::default();
+            store.begin_or_replay::<String>(key.clone(), "request".into())?;
+            let error = GatewayError::new(code, "writer failed", true, None);
+            let result =
+                IdempotencyStore::writer_result::<String>(Some(&mut store), &key, Err(error));
+            assert_eq!(result.err().map(|error| error.code), Some(code));
+            assert_eq!(store.is_empty(), released);
+        }
         Ok(())
     }
 }

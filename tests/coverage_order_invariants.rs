@@ -275,3 +275,39 @@ async fn one_local_approval_cannot_authorize_multiple_idempotency_keys() -> Test
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn refused_dispatch_releases_local_approval_and_budget_slot() -> TestResult {
+    use ibkr_agent_gateway::testing::orders::RefusingLiveWriter;
+    let registry = live::live_policy_registry()?;
+    let request = live::live_submit_request()?;
+    let mut store = IdempotencyStore::bounded(1, time::Duration::ZERO);
+    let rejected =
+        submit_live_order(request.clone(), &RefusingLiveWriter, &registry, &mut store).await;
+    assert_eq!(
+        rejected.err().map(|error| error.code),
+        Some(ErrorCode::LiveTradingDisabled)
+    );
+    assert!(store.is_empty());
+    let first = submit_live_order(
+        request.clone(),
+        &LocalCandidateLiveWriter,
+        &registry,
+        &mut store,
+    )
+    .await?;
+    assert_eq!(
+        submit_live_order(request, &RefusingLiveWriter, &registry, &mut store).await?,
+        first
+    );
+    let mut fresh = live::live_submit_request()?;
+    fresh.idempotency_key = ibkr_agent_gateway::testing::orders::IdempotencyKey::new("fresh")?;
+    let over_capacity =
+        submit_live_order(fresh, &LocalCandidateLiveWriter, &registry, &mut store).await;
+    assert_eq!(
+        over_capacity.err().map(|error| error.code),
+        Some(ErrorCode::PaperIdempotencyConflict)
+    );
+    assert_eq!(store.len(), 1);
+    Ok(())
+}

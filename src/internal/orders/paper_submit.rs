@@ -76,9 +76,9 @@ pub async fn submit_paper_order(
         return Ok(result);
     }
 
-    let receipt = writer
-        .submit_paper(&request.order, &idempotency_key)
-        .await?;
+    let response = writer.submit_paper(&request.order, &idempotency_key).await;
+    let receipt =
+        IdempotencyStore::writer_result(Some(idempotency_store), &idempotency_key, response)?;
     let status =
         PaperOrderLifecycleStatus::from_submit_receipt_status(receipt.broker_status.as_deref());
     let mut consumed_approval = request.approval.clone();

@@ -65,14 +65,16 @@ pub async fn modify_paper_order(
     {
         return Ok(result);
     }
-    let receipt = writer
+    let response = writer
         .modify_paper(
             &request.account_id,
             &request.broker_order_id,
             &request.changes,
             &idempotency_key,
         )
-        .await?;
+        .await;
+    let receipt =
+        IdempotencyStore::writer_result(Some(idempotency_store), &idempotency_key, response)?;
 
     if receipt.broker_order_id != request.broker_order_id {
         return Err(GatewayError::new(

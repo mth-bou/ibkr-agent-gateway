@@ -70,9 +70,14 @@ pub async fn submit_live_group_order(
     {
         return Ok(result);
     }
-    let receipt = writer
+    let response = writer
         .submit_live_group(&request.group, &request.idempotency_key)
-        .await?;
+        .await;
+    let receipt = IdempotencyStore::writer_result(
+        Some(idempotency_store),
+        &request.idempotency_key,
+        response,
+    )?;
     let result = receipt.into_lifecycle(request.group)?;
     idempotency_store.complete(&request.idempotency_key, &result)?;
     Ok(result)

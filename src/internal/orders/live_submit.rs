@@ -134,7 +134,12 @@ async fn submit_live_order_inner(
         return Ok(result);
     }
 
-    let receipt = writer.submit_live(&request.order, &idempotency_key).await?;
+    let response = writer.submit_live(&request.order, &idempotency_key).await;
+    let receipt = IdempotencyStore::writer_result(
+        idempotency_store.as_deref_mut(),
+        &idempotency_key,
+        response,
+    )?;
 
     let mut consumed_approval = request.approval.clone();
     consumed_approval.status = ApprovalStatus::Consumed;

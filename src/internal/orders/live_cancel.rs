@@ -86,13 +86,18 @@ async fn cancel_live_order_inner(
         return Ok(result);
     }
 
-    let receipt = writer
+    let response = writer
         .cancel_live(
             &request.account_id,
             &request.broker_order_id,
             &idempotency_key,
         )
-        .await?;
+        .await;
+    let receipt = IdempotencyStore::writer_result(
+        idempotency_store.as_deref_mut(),
+        &idempotency_key,
+        response,
+    )?;
     super::live_writer::verify_target(&request.broker_order_id, &receipt.broker_order_id)?;
     let status = LiveOrderLifecycleStatus::from_cancel_receipt_status(
         receipt.broker_status.as_deref(),
