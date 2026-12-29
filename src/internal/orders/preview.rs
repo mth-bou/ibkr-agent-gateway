@@ -178,3 +178,68 @@ fn invalid_preview_values() -> GatewayError {
         Some("Reduce or correct order quantity and price".to_string()),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::internal::{
+        audit::AuditHmacKey,
+        backend::{FakeBackend, FakeFixtureStore},
+        domain::{
+            AccountId, ContractId, CurrencyCode, LocalUserId, OrderIntentId, OrderSide, Quantity,
+            TimeInForce,
+        },
+    };
+    use std::sync::Arc;
+    use time::OffsetDateTime;
+
+    #[tokio::test]
+    async fn preview_requires_the_exact_requested_contract_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi"));
+        let audit =
+            SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                .await?;
+        let mut intent = OrderIntent {
+            intent_id: OrderIntentId::new(),
+            account_id: AccountId::from_static("DU1234567"),
+            account_mode: AccountMode::Paper,
+            contract: OrderContractInput::ContractId {
+                contract_id: ContractId::from_static("999999"),
+            },
+            side: OrderSide::Buy,
+            quantity: Quantity::new(Decimal::ONE),
+            order_type: PreviewOrderType::Limit,
+            limit_price: Some(Money {
+                amount: Decimal::ONE,
+                currency: CurrencyCode::new("USD").ok_or("USD")?,
+            }),
+            stop_price: None,
+            trailing_amount: None,
+            trailing_percent: None,
+            time_in_force: TimeInForce::Day,
+            rationale: None,
+            created_by: LocalUserId::from_static("operator"),
+            created_at: OffsetDateTime::now_utc(),
+        };
+        // A unique search result on its own does not prove that the ID matches.
+        assert_eq!(
+            preview_single(&backend, &audit, &intent)
+                .await
+                .err()
+                .map(|error| error.code),
+            Some(ErrorCode::OrderValidationFailed)
+        );
+        let contract_id = ContractId::from_static("265598");
+        intent.contract = OrderContractInput::ContractId {
+            contract_id: contract_id.clone(),
+        };
+        let matching = preview_single(&backend, &audit, &intent).await?;
+        let stored = audit
+            .load_order_preview(&matching.preview.preview_id)
+            .await?
+            .ok_or("missing preview")?;
+        assert_eq!(stored.validated_order.contract_id, contract_id);
+        Ok(())
+    }
+}

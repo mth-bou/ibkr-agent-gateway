@@ -1,7 +1,8 @@
 //! Validated order construction.
 
 use crate::internal::domain::{
-    ContractCandidate, GatewayError, OrderIntent, ValidatedOrder, ValidatedOrderId,
+    ContractCandidate, ErrorCode, GatewayError, OrderContractInput, OrderIntent, ValidatedOrder,
+    ValidatedOrderId,
 };
 use time::{Duration, OffsetDateTime};
 
@@ -13,11 +14,21 @@ pub fn build_validated_order(
     ttl_seconds: u64,
 ) -> Result<ValidatedOrder, GatewayError> {
     crate::internal::risk::validate::validate_financial_values(intent)?;
-    if let crate::internal::domain::OrderContractInput::Query { currency, .. } = &intent.contract
+    if let OrderContractInput::ContractId { contract_id } = &intent.contract
+        && contract_id != &contract.contract_id
+    {
+        return Err(GatewayError::new(
+            ErrorCode::OrderValidationFailed,
+            "Requested contract id differs from resolved contract id",
+            false,
+            Some("Resolve the exact requested contract before previewing".to_string()),
+        ));
+    }
+    if let OrderContractInput::Query { currency, .. } = &intent.contract
         && currency != &contract.currency
     {
         return Err(GatewayError::new(
-            crate::internal::domain::ErrorCode::OrderValidationFailed,
+            ErrorCode::OrderValidationFailed,
             "Requested contract currency differs from resolved contract currency",
             false,
             Some("Resolve a contract in the requested trading currency".to_string()),
@@ -33,7 +44,7 @@ pub fn build_validated_order(
     {
         if price.currency != contract.currency {
             return Err(GatewayError::new(
-                crate::internal::domain::ErrorCode::OrderValidationFailed,
+                ErrorCode::OrderValidationFailed,
                 "Order price currency differs from resolved contract currency",
                 false,
                 Some("Use the contract trading currency".to_string()),
@@ -42,7 +53,7 @@ pub fn build_validated_order(
     }
     let ttl = i64::try_from(ttl_seconds).map_err(|_| {
         GatewayError::new(
-            crate::internal::domain::ErrorCode::ConfigInvalid,
+            ErrorCode::ConfigInvalid,
             "Preview TTL is too large",
             false,
             Some("Use a smaller preview expiration".to_string()),
@@ -53,7 +64,7 @@ pub fn build_validated_order(
         .checked_add(Duration::seconds(ttl))
         .ok_or_else(|| {
             GatewayError::new(
-                crate::internal::domain::ErrorCode::ConfigInvalid,
+                ErrorCode::ConfigInvalid,
                 "Preview expiration is out of range",
                 false,
                 None,
