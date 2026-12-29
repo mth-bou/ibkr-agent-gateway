@@ -1150,14 +1150,7 @@ async fn handle_stdio_request(runtime: &StdioToolRuntime<'_>, request: &Value) -
             json!({
                 "tools": registry::visible_tool_schemas(runtime.scopes, runtime.enable_paper_simulation)
                     .into_iter()
-                    .map(|tool| {
-                        json!({
-                            "name": tool.name,
-                            "inputSchema": tool.input_schema,
-                            "outputSchema": tool.output_schema,
-                            "annotations": { "scope": tool.scope }
-                        })
-                    })
+                    .map(crate::internal::mcp::ToolSchema::discovery_entry)
                     .collect::<Vec<_>>()
             }),
         )),
@@ -3852,6 +3845,60 @@ mod runtime_regression_tests {
             response_body(&response)?["message"],
             "Remote MCP cannot fetch JWKS"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_describes_effects_for_every_tool_including_the_demo()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let harness = Harness::new().await?;
+        let mut runtime = harness.tools();
+        runtime.enable_paper_simulation = true;
+        let response = handle_stdio_request(
+            &runtime,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .await
+        .ok_or("missing tools")?;
+        let tools = response["result"]["tools"].as_array().ok_or("tools")?;
+        for tool in tools {
+            let description = tool["description"].as_str().ok_or("missing description")?;
+            assert!(!description.is_empty() && !description.starts_with("Unclassified"));
+            let annotations = &tool["annotations"];
+            assert!(annotations["scope"].is_string());
+            for hint in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(annotations[hint].is_boolean(), "{} {hint}", tool["name"]);
+            }
+        }
+        for (name, read_only, destructive, open_world) in [
+            ("ibkr_health", true, false, false),
+            ("ibkr_accounts_list", true, false, true),
+            ("ibkr_session_renew", false, false, true),
+            ("ibkr_order_preview", false, false, true),
+            ("ibkr_approvals_create", false, false, false),
+            (PAPER_ORDER_SIMULATE_TOOL, true, false, false),
+            ("ibkr_paper_order_submit", false, true, true),
+            ("ibkr_paper_bracket_order_submit", false, true, false),
+            ("ibkr_live_order_cancel", false, true, true),
+            ("ibkr_live_order_modify", false, true, true),
+            ("ibkr_live_order_submit", false, true, true),
+            ("ibkr_live_bracket_order_submit", false, true, true),
+        ] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .ok_or("missing tool")?;
+            let hints = &tool["annotations"];
+            assert_eq!(hints["readOnlyHint"], read_only, "{name}");
+            assert_eq!(hints["destructiveHint"], destructive, "{name}");
+            assert_eq!(hints["idempotentHint"], read_only, "{name}");
+            assert_eq!(hints["openWorldHint"], open_world, "{name}");
+        }
         Ok(())
     }
 
