@@ -10,7 +10,7 @@ use crate::internal::domain::{
     ErrorCode, GatewayError, OrderGroupLifecycle, OrderGroupStatus, ValidatedOrderGroup,
 };
 use crate::internal::risk::{
-    LiveLimitContext, LiveLimitPolicy, RiskDecision, RiskRefusal, evaluate_live_limits,
+    LiveLimitContext, LiveLimitPolicy, RiskDecision, evaluate_live_limits,
 };
 
 /// Live group submit request.
@@ -133,19 +133,10 @@ fn evaluate_group_limits(
         (&group.stop_loss, &contexts[2]),
     ] {
         if let RiskDecision::Refuse { refusals } = evaluate_live_limits(order, policy, context) {
-            return Err(live_limit_error(&refusals));
+            return Err(super::live_gate::limit_error(refusals, "bracket leg"));
         }
     }
     Ok(())
-}
-
-fn live_limit_error(refusals: &[RiskRefusal]) -> GatewayError {
-    GatewayError::new(
-        ErrorCode::LiveLimitRefused,
-        format!("Live limit refused bracket leg: {}", refusals[0].code),
-        false,
-        refusals[0].user_action.clone(),
-    )
 }
 
 fn live_error(code: ErrorCode, message: &str, user_action: &str) -> GatewayError {

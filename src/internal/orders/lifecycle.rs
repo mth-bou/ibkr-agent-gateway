@@ -1,6 +1,8 @@
 //! Order lifecycle models.
 
-use crate::internal::domain::{AccountId, BrokerOrderId, Money, ReadOnlyOrderStatus};
+use crate::internal::domain::{
+    AccountId, BrokerOrderId, Money, ReadOnlyOrderStatus, ValidatedOrder,
+};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -105,6 +107,17 @@ pub enum LiveOrderLifecycleStatus {
 }
 
 impl LiveOrderLifecycleStatus {
+    pub(super) fn notional(self, order: &ValidatedOrder) -> Option<Money> {
+        if matches!(self, Self::Refused | Self::Cancelled) {
+            return None;
+        }
+        let price = order.limit_price.as_ref()?;
+        Some(Money {
+            amount: price.amount.checked_mul(order.quantity.value)?,
+            currency: price.currency.clone(),
+        })
+    }
+
     /// Returns true when the broker lifecycle can be removed from polling.
     #[must_use]
     pub const fn is_terminal(self) -> bool {

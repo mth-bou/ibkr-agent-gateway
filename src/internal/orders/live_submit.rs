@@ -10,8 +10,7 @@ use crate::internal::approval::{ApprovalRecord, ApprovalStatus};
 use crate::internal::config::LiveTradingConfig;
 use crate::internal::domain::{ErrorCode, GatewayError, ValidatedOrder};
 use crate::internal::risk::{
-    LiveLimitContext, LivePolicyRegistry, LiveTradingGate, RiskDecision, RiskRefusal,
-    evaluate_live_limits, missing_gate_refusals,
+    LiveLimitContext, LivePolicyRegistry, LiveTradingGate, evaluate_live_limits,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -86,7 +85,6 @@ async fn submit_live_order_inner(
         &live_limit_policy,
         &request.live_limit_context,
     );
-    let risk_policy_pass = matches!(&limit_decision, RiskDecision::Allow { .. });
 
     let now = OffsetDateTime::now_utc();
     let approval_record_result = super::approval_gate::validate_approved_preview(
@@ -98,7 +96,6 @@ async fn submit_live_order_inner(
         "A matching approved preview is required for live submit",
         "Approve the preview before live submit",
     );
-    let approval_record = approval_record_result.is_ok();
     let migration_acknowledged =
         validate_paper_to_live_migration(&request.migration_checklist).is_ok();
     let gate = LiveTradingGate {
@@ -109,45 +106,13 @@ async fn submit_live_order_inner(
             .contains(&request.order.account_id),
         live_scope_granted: request.live_scope_granted,
         preview_unexpired: request.order.expires_at > now,
-        approval_record,
-        // `LiveSubmitRequest` carries a parsed `IdempotencyKey`, so missing-key
-        // diagnostics are handled before this typed service is called.
-        idempotency_key: true,
-        risk_policy_pass,
         kill_switch_open: request.kill_switch.is_open(),
         audit_available: request.audit_available,
         paper_to_live_checklist: migration_acknowledged,
+        ..LiveTradingGate::all_closed()
     };
 
-    if !gate.is_open() {
-        let gate_without_risk_policy = LiveTradingGate {
-            risk_policy_pass: true,
-            ..gate
-        };
-        if !risk_policy_pass
-            && gate_without_risk_policy.is_open()
-            && let RiskDecision::Refuse { refusals } = limit_decision
-        {
-            return Err(live_limit_error(&refusals));
-        }
-
-        let gate_without_approval = LiveTradingGate {
-            approval_record: true,
-            ..gate
-        };
-        if !approval_record
-            && gate_without_approval.is_open()
-            && let Err(error) = approval_record_result
-        {
-            return Err(error);
-        }
-        return Err(gate_error(&gate));
-    }
-    approval_record_result?;
-
-    if let RiskDecision::Refuse { refusals } = limit_decision {
-        return Err(live_limit_error(&refusals));
-    }
+    super::live_gate::enforce(gate, limit_decision, approval_record_result, "order")?;
 
     let request_hash = stable_request_hash(
         "live.submit",
@@ -171,14 +136,7 @@ async fn submit_live_order_inner(
     consumed_approval.status = ApprovalStatus::Consumed;
     let status =
         LiveOrderLifecycleStatus::from_submit_receipt_status(receipt.broker_status.as_deref());
-    let notional = if matches!(
-        status,
-        LiveOrderLifecycleStatus::Refused | LiveOrderLifecycleStatus::Cancelled
-    ) {
-        None
-    } else {
-        live_order_notional(&request.order)
-    };
+    let notional = status.notional(&request.order);
 
     let result = LiveSubmitResult {
         lifecycle: LiveOrderLifecycleRecord {
@@ -198,57 +156,10 @@ async fn submit_live_order_inner(
     Ok(result)
 }
 
-fn live_order_notional(order: &ValidatedOrder) -> Option<crate::internal::domain::Money> {
-    order.limit_price.as_ref().and_then(|limit_price| {
-        limit_price
-            .amount
-            .checked_mul(order.quantity.value)
-            .map(|amount| crate::internal::domain::Money {
-                amount,
-                currency: limit_price.currency.clone(),
-            })
-    })
-}
-
-fn live_limit_error(refusals: &[RiskRefusal]) -> GatewayError {
-    GatewayError::new(
-        ErrorCode::LiveLimitRefused,
-        format!("Live limit refused order: {}", refusals[0].code),
-        false,
-        refusals[0].user_action.clone(),
-    )
-}
-
 #[derive(Serialize)]
 struct LiveSubmitFingerprint<'a> {
     order: &'a ValidatedOrder,
     approval: &'a ApprovalRecord,
     live_limit_policy: &'a crate::internal::risk::LiveLimitPolicy,
     live_limit_context: &'a LiveLimitContext,
-}
-
-fn gate_error(gate: &LiveTradingGate) -> GatewayError {
-    let refusals = missing_gate_refusals(gate);
-    let Some(first) = refusals.first() else {
-        return GatewayError::new(
-            ErrorCode::LiveGateMissing,
-            "Live gate refused order",
-            false,
-            Some("Review live trading gates".to_string()),
-        );
-    };
-
-    let code = match first.code.as_str() {
-        "LIVE_FEATURE_DISABLED" => ErrorCode::LiveTradingDisabled,
-        "LIVE_KILL_SWITCH_CLOSED" => ErrorCode::LiveKillSwitchClosed,
-        "LIVE_MIGRATION_CHECKLIST_MISSING" => ErrorCode::LiveMigrationRequired,
-        _ => ErrorCode::LiveGateMissing,
-    };
-
-    GatewayError::new(
-        code,
-        format!("Live gate refused order: {}", first.code),
-        false,
-        first.user_action.clone(),
-    )
 }
