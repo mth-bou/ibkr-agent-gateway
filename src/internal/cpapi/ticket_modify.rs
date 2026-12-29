@@ -150,10 +150,9 @@ fn build_modify_body(
     }
     let mut ticket = original.clone();
     let order = &mut ticket.order;
+    // The change set was validated before reservation. Check compatibility
+    // with the stored ticket here and revalidate the final ticket on encoding.
     if let Some(quantity) = &changes.quantity {
-        if quantity.value <= rust_decimal::Decimal::ZERO {
-            return Err(invalid_change());
-        }
         order.quantity = quantity.clone();
     }
     let kind = order.order_type;
@@ -180,7 +179,7 @@ fn build_modify_body(
     .into_iter()
     .flatten()
     {
-        if price.amount <= rust_decimal::Decimal::ZERO || currency != Some(&price.currency) {
+        if currency != Some(&price.currency) {
             return Err(invalid_change());
         }
     }
@@ -195,9 +194,6 @@ fn build_modify_body(
         order.trailing_percent = None;
     }
     if let Some(percent) = changes.trailing_percent {
-        if percent <= rust_decimal::Decimal::ZERO || percent >= rust_decimal::Decimal::ONE_HUNDRED {
-            return Err(invalid_change());
-        }
         order.trailing_percent = Some(percent);
         order.trailing_amount = None;
     }

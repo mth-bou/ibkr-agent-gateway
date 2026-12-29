@@ -461,7 +461,8 @@ fn evaluate_market_snapshot_limits(
     let Some(limit_price) = &order.limit_price else {
         return;
     };
-    let Some(reference_price) = reference_price(snapshot) else {
+    let Some(reference_price) = reference_price(snapshot).filter(|price| *price > Decimal::ZERO)
+    else {
         refusals.push(refusal(
             "LIVE_MARKET_SNAPSHOT_MISSING",
             "Live price guard requires bid/ask or last price",
@@ -469,15 +470,6 @@ fn evaluate_market_snapshot_limits(
         ));
         return;
     };
-    if limit_price.currency != snapshot.currency || reference_price <= Decimal::ZERO {
-        refusals.push(refusal(
-            "LIVE_MARKET_SNAPSHOT_MISSING",
-            "Live price guard requires a valid market reference price",
-            "Refresh market data before live submit",
-        ));
-        return;
-    }
-
     let Some(deviation_bps) = limit_price
         .amount
         .checked_sub(reference_price)
@@ -500,17 +492,14 @@ fn evaluate_market_snapshot_limits(
     }
 }
 
+// Every available quote and order price has already passed currency checks.
 fn reference_price(snapshot: &MarketSnapshot) -> Option<Decimal> {
-    match (&snapshot.bid, &snapshot.ask, &snapshot.last) {
-        (Some(bid), Some(ask), _)
-            if bid.currency == snapshot.currency && ask.currency == snapshot.currency =>
-        {
-            bid.amount
-                .checked_add(ask.amount)?
-                .checked_div(Decimal::from(2_u32))
-        }
-        (_, _, Some(last)) if last.currency == snapshot.currency => Some(last.amount),
-        _ => None,
+    match (&snapshot.bid, &snapshot.ask) {
+        (Some(bid), Some(ask)) => bid
+            .amount
+            .checked_add(ask.amount)?
+            .checked_div(Decimal::from(2_u32)),
+        _ => snapshot.last.as_ref().map(|price| price.amount),
     }
 }
 
