@@ -175,7 +175,10 @@ fn bearer_token(headers: &BTreeMap<String, String>) -> Option<&str> {
     (!token.is_empty() && !token.bytes().any(|byte| byte.is_ascii_whitespace())).then_some(token)
 }
 
-fn auth_error_response(config: &RemoteMcpConfig, error: GatewayError) -> HttpMcpResponse {
+pub(super) fn auth_error_response(
+    config: &RemoteMcpConfig,
+    error: GatewayError,
+) -> HttpMcpResponse {
     let status = match error.code {
         ErrorCode::AuthMissingScope => 403,
         ErrorCode::AuthTokenMissing

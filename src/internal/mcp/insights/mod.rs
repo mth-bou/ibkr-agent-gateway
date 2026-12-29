@@ -160,6 +160,19 @@ pub(crate) fn find(name: &str) -> Option<&'static Insight> {
     TOOLS.iter().find(|t| t.name == name)
 }
 
+pub(super) fn enforce_extra_scopes(
+    name: &str,
+    args: &Value,
+    scopes: &ScopeSet,
+) -> Result<(), GatewayError> {
+    if name == "ibkr_order_impact"
+        || (name == "ibkr_portfolio_performance" && args.get("benchmark_contract_id").is_some())
+    {
+        enforce_scope(scopes, MARKETDATA_READ)?;
+    }
+    Ok(())
+}
+
 fn contract_schema() -> Value {
     json!({"type":"string","pattern":"^[1-9][0-9]{0,17}$"})
 }
@@ -209,12 +222,7 @@ impl Insight {
         scopes: &ScopeSet,
         args: &Value,
     ) -> Result<Value, GatewayError> {
-        if self.name == "ibkr_order_impact"
-            || (self.name == "ibkr_portfolio_performance"
-                && args.get("benchmark_contract_id").is_some())
-        {
-            enforce_scope(scopes, MARKETDATA_READ)?;
-        }
+        enforce_extra_scopes(self.name, args, scopes)?;
         if !self.supported(backend.kind()) {
             return Err(GatewayError::new(
                 ErrorCode::BrokerCapabilityUnavailable,

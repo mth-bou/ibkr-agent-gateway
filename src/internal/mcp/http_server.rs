@@ -2,7 +2,7 @@
 
 use super::{
     http_auth::{
-        RemoteMcpAuthVerifier, authorize_remote_request_with_verifier,
+        RemoteMcpAuthVerifier, auth_error_response, authorize_remote_request_with_verifier,
         with_resource_metadata_challenge,
     },
     oauth_metadata::{is_protected_resource_metadata_path, protected_resource_metadata},
@@ -298,13 +298,23 @@ fn authorize_tool(
             }),
         );
     }
-    if let Err(response) = authorize_remote_request_with_verifier(
+    let auth = match authorize_remote_request_with_verifier(
         config,
         &runtime.auth_verifier,
         &request.headers,
         &tool.scope,
     ) {
-        return response;
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    // Adapters may pass the tools/call envelope, params or the arguments alone.
+    let args = request
+        .body
+        .pointer("/params/arguments")
+        .or_else(|| request.body.get("arguments"))
+        .unwrap_or(&request.body);
+    if let Err(error) = super::insights::enforce_extra_scopes(&tool.name, args, &auth.scopes) {
+        return auth_error_response(config, error);
     }
 
     HttpMcpResponse::json(
