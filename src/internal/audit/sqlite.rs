@@ -1,5 +1,6 @@
 //! SQLite append-only audit persistence.
 
+mod recent;
 mod resolution;
 
 use super::account_hash::AuditHmacKey;

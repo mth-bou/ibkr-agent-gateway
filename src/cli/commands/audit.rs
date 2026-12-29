@@ -23,6 +23,20 @@ pub async fn tail(
     print_output(json, "audit tail loaded", &output)
 }
 
+/// Bounded monitoring for the configured database. The result labels the verification scope.
+pub(crate) async fn tail_recent(
+    writer: &SqliteAuditWriter,
+    limit: u32,
+    json: bool,
+) -> Result<(), GatewayError> {
+    let output = writer.tail_recent(AuditTailRequest::new(limit)).await?;
+    print_output(
+        json,
+        "Only recent audit records verified. Earlier history was skipped.",
+        &serde_json::json!({"verification":"recent_only","events":output.events}),
+    )
+}
+
 /// Exports recent audit events as JSONL.
 pub async fn export(
     runtime_writer: &SqliteAuditWriter,

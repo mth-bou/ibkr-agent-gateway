@@ -24,7 +24,14 @@ ibkr-agent --config "$config" audit export --limit 500 --json
 | `tail` | Verifies the configured chain and returns recent records, newest first. |
 | `export` | Exports recent records without verifying the chain. See [retention limits](audit-retention.md#backup). |
 
-These commands perform runtime order recovery and log their own audit event
+For frequent monitoring, `audit tail --recent-only --limit 50 --json` checks
+only the returned events against their preceding hashes. It reads at most
+one extra row, skips order recovery and reports `verification: recent_only`.
+Earlier history remains unchecked. Use the configured database for this
+option and run `audit verify` for integrity reviews. The default `tail` still
+checks the entire configured log, so its cost grows with retained history.
+
+The three default commands perform order recovery and log their own audit event
 in the configured database. To check a different SQLite file, add
 `--database-url sqlite:/path/to/audit.db`. External `verify` also requires
 `--hmac-secret-env IBKR_AUDIT_HMAC_SECRET` with that database's original key.

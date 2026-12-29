@@ -534,6 +534,9 @@ pub struct StateKey {
 pub enum AuditCommand {
     /// Tail recent audit events.
     Tail {
+        /// Check only the returned records and their links, skipping earlier history.
+        #[arg(long, conflicts_with = "database_url")]
+        recent_only: bool,
         /// Maximum number of events.
         #[arg(long, default_value_t = 100)]
         limit: u32,
@@ -811,6 +814,12 @@ async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayE
             | Command::Doctor
             | Command::Mcp { .. }
             | Command::Sidecar { .. }
+            | Command::Audit {
+                command: AuditCommand::Tail {
+                    recent_only: true,
+                    ..
+                }
+            }
     ) {
         runtime::recover_orders(&runtime.audit_writer, runtime.backend.as_ref()).await?;
     }
@@ -1174,8 +1183,15 @@ async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayE
                 AuditCommand::Tail {
                     limit,
                     database_url,
+                    recent_only,
                 },
-        } => commands::audit::tail(&runtime.audit_writer, database_url, *limit, cli.json).await,
+        } => {
+            if *recent_only {
+                commands::audit::tail_recent(&runtime.audit_writer, *limit, cli.json).await
+            } else {
+                commands::audit::tail(&runtime.audit_writer, database_url, *limit, cli.json).await
+            }
+        }
         Command::Audit {
             command:
                 AuditCommand::Export {
@@ -1641,6 +1657,7 @@ mod tests {
     fn audit_commands_require_audit_read_scope() {
         let command = Command::Audit {
             command: AuditCommand::Tail {
+                recent_only: false,
                 limit: 10,
                 database_url: String::new(),
             },
