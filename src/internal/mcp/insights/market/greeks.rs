@@ -2,7 +2,8 @@
 use super::{PARALLEL_READS, Result, contracts, decimal, incomplete, invalid};
 use crate::internal::{
     backend::{IbkrBackend, apply_market_data_policy},
-    domain::{CurrencyCode, MarketDataPolicy, MarketDataStatus, OptionGreeks},
+    cpapi::ClientPortalClient,
+    domain::{ContractId, CurrencyCode, MarketDataPolicy, MarketDataStatus, OptionGreeks},
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
 use rust_decimal::Decimal;
@@ -30,6 +31,30 @@ struct Position {
     quantity: Decimal,
     multiplier: Decimal,
     units: Decimal,
+}
+
+// Delta and gamma are sensitivities to one underlying. Equal currencies alone
+// cannot make changes in the prices of different underlyings interchangeable.
+fn common_underlying(quotes: &[OptionGreeks]) -> Result<&ContractId> {
+    let underlying = quotes
+        .first()
+        .and_then(|quote| quote.underlying_contract_id.as_ref())
+        .ok_or_else(incomplete)?;
+    for quote in quotes {
+        let id = quote
+            .underlying_contract_id
+            .as_ref()
+            .ok_or_else(incomplete)?;
+        if id == &quote.contract_id || !ClientPortalClient::valid_conid(id.as_str()) {
+            return Err(incomplete());
+        }
+        if id != underlying {
+            return Err(invalid(
+                "Group options by underlying contract before aggregating sensitivities",
+            ));
+        }
+    }
+    Ok(underlying)
 }
 
 impl Position {
@@ -95,6 +120,7 @@ pub(super) async fn execute(backend: &dyn IbkrBackend, args: &Value) -> Result<V
             .try_collect::<Vec<_>>()
             .await?
     };
+    let underlying = common_underlying(&quotes)?.clone();
     let policy = backend.market_policy().copied().unwrap_or_default();
     let now = OffsetDateTime::now_utc();
     let mut totals = [Decimal::ZERO; 4];
@@ -126,11 +152,38 @@ pub(super) async fn execute(backend: &dyn IbkrBackend, args: &Value) -> Result<V
         }));
     }
     Ok(json!({
-        "positions":positions, "currency":currency, "totals":sensitivities(totals),
+        "positions":positions, "underlying_contract_id":underlying, "currency":currency, "totals":sensitivities(totals),
         "metadata_source":if portal.is_some() {"broker_checked"} else {"caller"},
     }))
 }
 
 fn sensitivities([delta, gamma, theta, vega]: [Decimal; 4]) -> Value {
     json!({"delta":delta,"gamma":gamma,"theta":theta,"vega":vega})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitivities_require_a_known_common_underlying()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let call: OptionGreeks = serde_json::from_str(include_str!(
+            "../../../../../tests/fixtures/cpapi/option_greeks.json"
+        ))?;
+        let mut put: OptionGreeks = serde_json::from_str(include_str!(
+            "../../../../../tests/fixtures/cpapi/option_greeks_put.json"
+        ))?;
+        for id in [
+            None,
+            Some("0"),
+            Some("unknown"),
+            Some("700002"),
+            Some("8314"),
+        ] {
+            put.underlying_contract_id = id.map(ContractId::from_static);
+            assert!(common_underlying(&[call.clone(), put.clone()]).is_err());
+        }
+        Ok(())
+    }
 }

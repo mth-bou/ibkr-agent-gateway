@@ -402,6 +402,7 @@ pub(crate) fn map_option_greeks(
     }
     Ok(OptionGreeks {
         contract_id: ContractId::new(contract_id).ok_or_else(invalid_wire_response)?,
+        underlying_contract_id: None,
         delta,
         gamma,
         theta,

@@ -135,6 +135,7 @@ async fn greeks_weight_signed_positions_without_converting_currency() -> TestRes
     let result = execute(&*demo, GREEKS, &basket()).await?;
     assert_eq!(result["currency"], "USD");
     assert_eq!(result["metadata_source"], "caller");
+    assert_eq!(result["underlying_contract_id"], "265598");
     for (key, expected) in [("delta", -154), ("gamma", -3), ("theta", 10), ("vega", -12)] {
         assert_eq!(
             decimal(&result["totals"][key], "decimal")?,
@@ -233,7 +234,7 @@ async fn portal(
         (
             "/trsrv/secdef",
             json!({"secdef":[
-                {"conid":700001,"assetClass":"OPT","currency":"USD","multiplier":"100"}
+                {"conid":700001,"assetClass":"OPT","currency":"USD","multiplier":"100","undConid":265598}
             ]}),
         ),
         ("/iserver/marketdata/snapshot", json!([row])),
@@ -311,6 +312,7 @@ async fn portal_greeks_validate_metadata_and_require_all_sensitivities() -> Test
     let backend = portal(&server, MarketDataPolicy::default(), row.clone()).await?;
     let complete = execute(&*backend, GREEKS, &args).await?;
     assert_eq!(complete["metadata_source"], "broker_checked");
+    assert_eq!(complete["underlying_contract_id"], "265598");
     for (key, value) in [("currency", "EUR"), ("multiplier", "1")] {
         let mut wrong = args.clone();
         wrong["positions"][0][key] = json!(value);

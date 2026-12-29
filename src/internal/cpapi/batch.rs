@@ -69,8 +69,11 @@ impl ClientPortalClient {
                     None,
                 ));
             }
+            let mut quote = map_option_greeks(rows, id)?;
+            quote.underlying_contract_id =
+                wire_id(&definition["undConid"]).and_then(ContractId::new);
             Ok((
-                map_option_greeks(rows, id)?,
+                quote,
                 self.contract_currency_from(definition)?,
                 wire_decimal(&definition["multiplier"])?,
             ))
@@ -194,8 +197,8 @@ mod tests {
             .and(path("/trsrv/secdef"))
             .and(query_param("conids", "1,2"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"secdef":[
-                {"conid":2,"currency":"EUR","assetClass":"OPT","multiplier":50},
-                {"conid":1,"currency":"USD","assetClass":"OPT","multiplier":"100"}
+                {"conid":2,"currency":"EUR","assetClass":"OPT","multiplier":50,"undConid":8314},
+                {"conid":1,"currency":"USD","assetClass":"OPT","multiplier":"100","undConid":"265598"}
             ]})))
             .expect(1)
             .mount(server)
@@ -268,6 +271,14 @@ mod tests {
         let ids = [ContractId::from_static("1"), ContractId::from_static("2")];
         let options = client(&server)?.grouped_option_greeks(&ids).await?;
         assert_eq!(options[0].0.contract_id, ids[0]);
+        assert_eq!(
+            options[0].0.underlying_contract_id,
+            Some(ContractId::from_static("265598"))
+        );
+        assert_eq!(
+            options[1].0.underlying_contract_id,
+            Some(ContractId::from_static("8314"))
+        );
         assert_eq!(options[1].1.as_str(), "EUR");
         assert_eq!(options[1].2, Decimal::from(50));
         Ok(())
