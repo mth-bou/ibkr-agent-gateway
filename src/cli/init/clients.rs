@@ -38,11 +38,12 @@ pub(super) fn write_clients(
         "--transport",
         "stdio",
     ];
-    if profile == Profile::Paper {
-        match backend {
-            Backend::Fake => args.push("--enable-paper-simulation"),
-            Backend::ClientPortal => args.extend(["--paper-broker", "client-portal"]),
-        }
+    match (profile, backend) {
+        (Profile::Paper, Backend::Fake) => args.push("--enable-paper-simulation"),
+        (Profile::Paper, Backend::ClientPortal) => args.extend(["--paper-broker", "client-portal"]),
+        // Enabling live configuration alone must never produce simulated broker receipts.
+        (Profile::Live, _) => args.extend(["--live-broker", "refusing"]),
+        (Profile::ReadOnly | Profile::Research, _) => {}
     }
     let entry = json!({"command":super::utf8(&executable)?, "args":args});
     let mut files = Vec::new();

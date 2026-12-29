@@ -222,12 +222,15 @@ fn local_profiles_select_scopes_and_writers_without_enabling_live_trading() -> T
                 fs::canonicalize(home.0.join("local.pem"))?
             );
         }
+        let entry = read_json(&directory.join("generic.json"))?;
         if profile == "live" {
             assert_eq!(cfg["safety"]["live_trading_enabled"], false);
             assert_eq!(cfg["live_trading"]["enabled"], false);
             assert_eq!(cfg["live_trading"]["allowed_accounts"], json!([]));
+            let args = entry["args"].as_array().ok_or("missing client arguments")?;
+            assert!(args.ends_with(&[json!("--live-broker"), json!("refusing")]));
+            assert!(!args.contains(&json!("client-portal")));
         }
-        let entry = read_json(&directory.join("generic.json"))?;
         let tools = home.describe(&entry, &directory)?;
         assert!(tools.iter().any(|tool| tool == "ibkr_order_preview"));
         assert!(tools.iter().all(|tool| !tool.contains("_live_")));
