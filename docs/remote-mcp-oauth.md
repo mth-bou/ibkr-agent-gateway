@@ -1,142 +1,86 @@
 # Remote MCP OAuth/OIDC
 
-Remote MCP is disabled by default. Enabling it requires both the remote MCP
-configuration block and the explicit safety flag, so an incomplete deployment
-fails closed instead of exposing unauthenticated broker tools.
+Remote HTTP is optional and disabled by default. Local clients can use
+[stdio](getting-started-local.md) without a hosted identity service. For
+HTTP, provision the authorization server, registered client and HTTPS proxy
+separately. Keep MCP bearer tokens out of broker requests and logs.
 
 ## Generate an endpoint profile
 
-Prepare the configuration offline, using the public URLs of the intended
-service and trusted authorization server. The following example uses sample
-broker data and a new directory.
+This offline example uses sample broker data. Substitute the public endpoint
+and trusted issuer URLs. The issuer must match exactly, including any
+trailing slash.
 
 ```bash
 ibkr-agent init --non-interactive --directory "$HOME/.ibkr-remote" --client remote \
   --remote-url https://gateway.example.com/mcp --issuer https://auth.example.com/ \
   --jwks-url https://auth.example.com/.well-known/jwks.json
-ibkr-agent --config "$HOME/.ibkr-remote/gateway.json" doctor
-ibkr-agent --config "$HOME/.ibkr-remote/gateway.json" mcp serve --transport http --enable-remote-mcp --describe --json
+config="$HOME/.ibkr-remote/gateway.json"
+ibkr-agent --config "$config" doctor
+ibkr-agent --config "$config" mcp serve --transport http --enable-remote-mcp --describe --json
 ```
 
-The generated profile allows `read-only` or `research` permissions. The MCP
-resource is also the accepted audience. Check the exact issuer, including any
-trailing slash. The files `remote.json` and `cursor-remote-oauth.json` contain
-the public endpoint and requested scopes. The Cursor template references
-`IBKR_MCP_OAUTH_CLIENT_ID`. Provision the issuer, registered client and HTTPS
-proxy separately. Initialization and inspection open no listener.
-Omitting `--describe` starts the service on `127.0.0.1:8080` by default.
+`init` accepts `read-only` or `research` for remote use and sets the resource
+as the accepted audience. The client files `remote.json` and
+`cursor-remote-oauth.json` list the endpoint and requested scopes. The
+Cursor template references `IBKR_MCP_OAUTH_CLIENT_ID`. Inspection starts no
+listener. To serve behind the proxy, use the same configuration.
+
+```bash
+ibkr-agent --config "$config" mcp serve --transport http --enable-remote-mcp --bind 127.0.0.1:8080
+```
 
 ## Manual configuration
 
-The CLI YAML or JSON config uses `safety.remote_mcp_enabled`. The public Rust
-`GatewayConfiguration` struct exposes the equivalent SDK-facing field as
-`safety.remote_public_mcp_enabled`.
+For CLI YAML or JSON, enable both `safety.remote_mcp_enabled` and
+`remote_mcp.enabled`. The SDK safety field is `remote_public_mcp_enabled`.
+The CLI's `--bind` value (default `127.0.0.1:8080`) overrides the file.
 
-Minimum configuration fields:
+| Fields under `remote_mcp` | Configuration |
+|---|---|
+| `resource` | Public HTTPS URL ending in `/mcp`, without credentials, query or fragment |
+| `issuer`, `jwks_url` | Trusted HTTPS issuer and signing key endpoint |
+| `audiences`, `allowed_scopes` | Accepted audiences and maximum remote permissions |
+| `token_id_hmac_secret_file` or `token_id_hmac_secret_env` | One [key source](package-operations.md#profile-key-files) independent of the audit key |
+| `clock_skew_seconds` | Default 60, maximum 300 |
+| `rate_limit_max_requests`, `rate_limit_window_seconds` | Default 120 requests per 60 seconds |
+| `max_connections` | Default 64 concurrent connections |
 
-- `remote_mcp.enabled: true`
-- `remote_mcp.resource`: exact canonical public HTTPS MCP URL, without credentials, query or fragment
-- `remote_mcp.issuer`: expected OIDC issuer
-- `remote_mcp.jwks_url`: JWKS endpoint used for token signature checks
-- `remote_mcp.audiences`: accepted token audiences/resources
-- `remote_mcp.allowed_scopes`: gateway scopes that may be granted remotely
-- `remote_mcp.token_id_hmac_secret_env` or `remote_mcp.token_id_hmac_secret_file`
-  supplies a separate secret for token ID correlation (at least 32 random bytes)
-- `remote_mcp.rate_limit_max_requests`: requests per TCP peer and per verified
-  principal per window. Forwarding and session headers do not select quotas.
-  Clients behind the same proxy share its peer budget. The in-memory table
-  accepts up to 4096 keys per process and refuses new keys at capacity.
-- `remote_mcp.rate_limit_window_seconds`: rate-limit window duration
-- `remote_mcp.max_connections`: concurrent HTTP connections accepted by the
-  transport before returning `503`
-- `safety.remote_mcp_enabled: true`
+## Proxy and discovery
 
-The CLI HTTP transport is functional when `--describe` is omitted:
+Forward `POST /mcp` and both public metadata routes for a resource at `/mcp`.
 
-```bash
-ibkr-agent --config config/remote.example.yaml mcp serve --transport http --enable-remote-mcp --bind 0.0.0.0:8080
-```
+- `GET /.well-known/oauth-protected-resource/mcp` serves the canonical metadata.
+- `GET /.well-known/oauth-protected-resource` is a compatibility alias.
 
-It binds the configured address and serves canonical protected-resource metadata
-at `/.well-known/oauth-protected-resource/mcp` for a resource ending in `/mcp`.
-The root `/.well-known/oauth-protected-resource` remains a compatibility alias.
-Expose both public GET paths through the HTTPS proxy. It accepts JSON-RPC MCP requests at
-`POST /mcp`. The implementation intentionally uses a small bounded HTTP/1.1
-server: it validates `Content-Length`, caps headers and bodies, returns one
-response per connection, caps concurrent connections, applies configured rate
-limits, and routes authorized requests through the same tool handlers as stdio.
+The [resource challenge](https://www.rfc-editor.org/rfc/rfc9728.html#section-3.1)
+derives its metadata URL solely from the configured resource.
+`authorization_servers` lists the issuer. The verifier keeps `jwks_url`
+private. The HTTP/1.1 listener expects one request per connection. Send
+`Content-Length` for the JSON body. Limits are 16 KiB for headers, 1 MiB
+for the body and 10 seconds each for reading and writing.
 
-A `401` publishes an absolute `WWW-Authenticate: Bearer resource_metadata="..."`
-URL derived only from the trusted `remote_mcp.resource`, never request `Host`
-or forwarding headers. The metadata lists `authorization_servers: [issuer]`,
-not the URL of the issuer's discovery document. `metadata_url` is optional;
-`jwks_url` remains internal verifier configuration and is not published as a
-resource signing-key URL. Missing or malformed Bearer credentials receive a
-challenge before fetching JWKS, including when the issuer is unavailable.
-Authorization denials still require a durable audit record; audit failure
-returns `503` rather than proceeding. These discovery rules follow
-[RFC 9728](https://www.rfc-editor.org/rfc/rfc9728.html#section-3.1).
+## Authorization and diagnostics
 
-Broker authentication remains separate from MCP client authorization; MCP
-bearer tokens must never be forwarded to IBKR.
+Production builds verify RS256 JWTs against RSA keys, checking issuer,
+audience, time claims and permissions. Symmetric test keys require
+`unstable-internal-test-support`. Leave that feature disabled in deployments.
+`initialize` and `tools/list` require
+authentication. Discovery intersects token permissions with allowed scopes
+and backend capabilities. `tools/call` enforces the requested operation's
+scopes. Inspect the [MCP result](mcp-local.md#result-contract) even on HTTP 200.
 
-Example configuration shape:
+| Status | Check |
+|---|---|
+| `401` | Inspect the Bearer challenge and token validity. A missing Bearer credential gets a challenge before any JWKS request. |
+| `403` | Check the request origin and the token's tool scope. |
+| `429` | Check the TCP peer quota before authorization and the verified user quota after authorization. Clients behind a proxy share its peer budget. |
+| `503` | Check connection capacity, JWKS availability and durable authorization audit writes. |
 
-```yaml
-remote_mcp:
-  enabled: true
-  bind_address: 0.0.0.0:8080
-  resource: https://gateway.example.com/mcp
-  issuer: https://auth.example.com/
-  jwks_url: https://auth.example.com/.well-known/jwks.json
-  metadata_url: https://auth.example.com/.well-known/openid-configuration
-  audiences:
-    - https://gateway.example.com/mcp
-  allowed_scopes:
-    - ibkr:health:read
-    - ibkr:accounts:read
-    - ibkr:portfolio:read
-    - ibkr:positions:read
-    - ibkr:marketdata:read
-    - ibkr:orders:read
-    - ibkr:audit:read
-  clock_skew_seconds: 60
-  rate_limit_max_requests: 120
-  rate_limit_window_seconds: 60
-  max_connections: 64
-  token_id_hmac_secret_env: IBKR_REMOTE_TOKEN_HMAC_SECRET
-
-safety:
-  remote_mcp_enabled: true
-```
-
-The authorization scheme is case-insensitive; one or more ASCII spaces may
-separate `Bearer` from the token. Token contents remain case-sensitive and
-still require signature, issuer, audience, expiry and scope verification.
-See [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#section-11.1) and
-[RFC 6750](https://www.rfc-editor.org/rfc/rfc6750.html#section-2.1).
-
-Request behavior:
-
-- missing, malformed, expired, wrong issuer, wrong audience, or bad signature:
-  `401` with `WWW-Authenticate` and protected-resource metadata
-- valid token with missing tool scope: `403`
-- repeated authorization attempts from the same forwarded IP or MCP session:
-  `429`
-- concurrent connections beyond `remote_mcp.max_connections`: `503`
-- valid token with the required scope: the request is authorized and the token
-  is not included in downstream broker calls or audit payloads
-- valid UUID `x-request-id` and `mcp-session-id` headers are preserved for
-  request/session correlation; missing or malformed values are replaced with
-  gateway-generated ids
-- `initialize` and `tools/list` validate the bearer token without a single
-  required tool scope; visible tools are filtered to the token scopes allowed
-  by `remote_mcp.allowed_scopes`
-- `tools/call` requires the called tool scope before any backend access or
-  writer call; authorization and scope denials themselves are audited
-
-Production builds validate RS256 JWTs against RSA JWKS keys. HS256 and JWKS
-`oct` key material are compiled only with the `unstable-internal-test-support`
-feature for deterministic local and CI coverage. Adding ES256 provider keys
-should stay inside the OAuth verifier without changing broker-core modules or
-tool schemas.
+Each process tracks up to 4,096 rate-limit keys and refuses new keys at
+capacity. Forwarded addresses and MCP session headers cannot select quotas.
+Valid UUID `x-request-id` and `mcp-session-id` headers provide correlation.
+The gateway replaces absent or malformed IDs. When clients send `Origin`,
+use the configured resource's origin or a loopback origin on the listener
+port. Validate the public endpoint with the
+[deployment diagnostic](provider-compatibility.md#deployment-diagnostic).
