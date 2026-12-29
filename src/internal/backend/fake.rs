@@ -48,9 +48,9 @@ impl FakeFixtureStore {
         serde_json::from_value((*value).clone()).map_err(|_| {
             GatewayError::new(
                 ErrorCode::BrokerResponseInvalid,
-                format!("Invalid fake backend fixture JSON shape: {relative_path}"),
+                "Invalid fake backend fixture JSON shape",
                 true,
-                Some("Fix the fake backend fixture JSON".to_string()),
+                Some("Check the fixture JSON structure under broker.fixture_root".into()),
             )
         })
     }
@@ -67,33 +67,30 @@ impl FakeFixtureStore {
         let raw = tokio::fs::read_to_string(&path).await.map_err(|err| {
             tracing::error!(
                 target: "backend.fake",
-                path = %path.display(),
-                error = %err,
                 error_kind = ?err.kind(),
                 "fake backend fixture is missing or unreadable"
             );
             GatewayError::new(
                 ErrorCode::BrokerBackendUnavailable,
-                format!("Missing fake backend fixture: {}", path.display()),
+                "Missing or unreadable fake backend fixture",
                 true,
-                Some("Create the requested fake backend fixture".to_string()),
+                Some("Check broker.fixture_root and the fixture file permissions".into()),
             )
         })?;
 
         let value = serde_json::from_str::<serde_json::Value>(&raw).map_err(|err| {
             tracing::error!(
                 target: "backend.fake",
-                path = %path.display(),
-                error = %err,
+                category = ?err.classify(),
                 line = err.line(),
                 column = err.column(),
                 "fake backend fixture JSON is invalid"
             );
             GatewayError::new(
                 ErrorCode::BrokerResponseInvalid,
-                format!("Invalid fake backend fixture JSON: {}", path.display()),
+                "Invalid fake backend fixture JSON",
                 true,
-                Some("Fix the fake backend fixture JSON".to_string()),
+                Some("Correct the fixture JSON syntax under broker.fixture_root".into()),
             )
         })?;
         let value = Arc::new(value);
@@ -160,7 +157,13 @@ impl FakeBackend {
         embedded: &'static str,
     ) -> BackendResult<T> {
         match &self.fixtures {
-            FixtureSource::Directory(store) => store.load_json(filename).await,
+            FixtureSource::Directory(store) => {
+                store.load_json(filename).await.map_err(|mut error| {
+                    // Only this compile-time filename is safe to show to clients.
+                    error.message = format!("{}: {filename}", error.message);
+                    error
+                })
+            }
             FixtureSource::Embedded => serde_json::from_str(embedded).map_err(|_| {
                 GatewayError::new(
                     ErrorCode::BrokerResponseInvalid,
