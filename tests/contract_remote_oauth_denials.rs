@@ -16,6 +16,34 @@ use std::collections::BTreeMap;
 use time::{Duration, OffsetDateTime};
 
 #[test]
+fn http_facades_resolve_routing_errors_before_authentication()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut config = remote_oauth::remote_config()?;
+    let runtime = HttpMcpRuntime::new(&config, &remote_oauth::jwks())?;
+    for (enabled, tool, status, code) in [
+        (false, None, 404, "remote_mcp_disabled"),
+        (true, None, 400, "missing_tool"),
+        (true, Some("unknown"), 404, "unknown_tool"),
+    ] {
+        config.enabled = enabled;
+        let request = HttpMcpRequest {
+            path: "/mcp".into(),
+            headers: BTreeMap::new(),
+            tool_name: tool.map(str::to_owned),
+            body: serde_json::json!({}),
+        };
+        let response = handle_http_mcp_request(&config, None, &request);
+        assert_eq!(response.status, status);
+        assert_eq!(response.body["error"], code);
+        assert_eq!(
+            response,
+            handle_http_mcp_request_with_runtime(&config, &runtime, &request)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn remote_mcp_missing_token_returns_401() -> Result<(), Box<dyn std::error::Error>> {
     let request = HttpMcpRequest {
         path: "/mcp".to_string(),
