@@ -1,12 +1,13 @@
 //! MCP serve command.
 
-use crate::cli::{commands::account::parse_account_id, output::print_output};
+use super::{account::parse_account_id, market::parse_contract_id};
+use crate::cli::output::print_output;
 use crate::internal::audit::{AuditResultStatus, AuditTailRequest, SqliteAuditWriter};
 use crate::internal::auth::ScopeSet;
 use crate::internal::backend::IbkrBackend;
 use crate::internal::config::{LiveTradingConfig, RemoteMcpConfig};
 use crate::internal::domain::{
-    ContractId, ErrorCode, GatewayError, HistoricalBarsRequest, LocalUserId, OrdersHistoryRequest,
+    ErrorCode, GatewayError, HistoricalBarsRequest, LocalUserId, OrdersHistoryRequest,
     ReadOnlyOrderStatus, RequestId, SessionId,
 };
 use crate::internal::orders::LiveOrderWriter;
@@ -1716,17 +1717,6 @@ fn arg_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, GatewayError> {
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| invalid_mcp_request(&format!("Missing MCP argument: {key}")))
-}
-
-fn parse_contract_id(contract_id: &str) -> Result<ContractId, GatewayError> {
-    ContractId::new(contract_id).ok_or_else(|| {
-        GatewayError::new(
-            ErrorCode::InputInvalidContract,
-            "Contract id is required",
-            false,
-            Some("Use a resolved contract id".to_string()),
-        )
-    })
 }
 
 fn parse_orders_history_request(args: &Value) -> Result<OrdersHistoryRequest, GatewayError> {

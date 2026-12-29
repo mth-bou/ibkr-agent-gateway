@@ -1,21 +1,12 @@
 //! Backend status and session commands.
 
-use crate::cli::audit::build_cli_audit_event;
 use crate::cli::output::print_output;
-use crate::internal::audit::{AuditEventType, AuditResultStatus};
-use crate::internal::auth::HEALTH_READ;
 use crate::internal::backend::IbkrBackend;
 use crate::internal::domain::{BrokerSessionVisibility, GatewayError};
 
 /// Runs `ibkr-agent backend status`.
 pub async fn status(backend: &dyn IbkrBackend, json: bool) -> Result<(), GatewayError> {
     let status = backend.session_status().await?;
-    let _event = build_cli_audit_event(
-        "ibkr_backend_status",
-        HEALTH_READ,
-        AuditEventType::BackendSessionChecked,
-        AuditResultStatus::Completed,
-    );
     if json {
         return print_output(true, "", &status);
     }
@@ -26,12 +17,6 @@ pub async fn status(backend: &dyn IbkrBackend, json: bool) -> Result<(), Gateway
 /// Runs `ibkr-agent session requirements`.
 pub async fn requirements(backend: &dyn IbkrBackend, json: bool) -> Result<(), GatewayError> {
     let status = backend.session_status().await?;
-    let _event = build_cli_audit_event(
-        "ibkr_session_requirements",
-        HEALTH_READ,
-        AuditEventType::BackendSessionChecked,
-        AuditResultStatus::Completed,
-    );
     if json {
         return print_output(true, "", &status);
     }

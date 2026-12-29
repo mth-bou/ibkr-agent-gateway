@@ -1,8 +1,6 @@
 //! Market data commands.
 
-use crate::cli::{audit::build_cli_audit_event, output::print_output};
-use crate::internal::audit::{AuditEventType, AuditResultStatus};
-use crate::internal::auth::MARKETDATA_READ;
+use crate::cli::output::print_output;
 use crate::internal::backend::IbkrBackend;
 use crate::internal::domain::{ContractId, ErrorCode, GatewayError, HistoricalBarsRequest};
 
@@ -14,12 +12,6 @@ pub async fn snapshot(
 ) -> Result<(), GatewayError> {
     let contract_id = parse_contract_id(contract_id)?;
     let value = backend.market_snapshot(&contract_id).await?;
-    let _event = build_cli_audit_event(
-        "ibkr_market_snapshot",
-        MARKETDATA_READ,
-        AuditEventType::ToolCompleted,
-        AuditResultStatus::Completed,
-    );
     print_output(json, "market snapshot returned", &value)
 }
 
@@ -39,16 +31,10 @@ pub async fn bars(
         outside_regular_trading_hours: false,
     };
     let value = backend.historical_bars(&request).await?;
-    let _event = build_cli_audit_event(
-        "ibkr_historical_bars",
-        MARKETDATA_READ,
-        AuditEventType::ToolCompleted,
-        AuditResultStatus::Completed,
-    );
     print_output(json, "historical bars returned", &value)
 }
 
-fn parse_contract_id(contract_id: &str) -> Result<ContractId, GatewayError> {
+pub(super) fn parse_contract_id(contract_id: &str) -> Result<ContractId, GatewayError> {
     ContractId::new(contract_id).ok_or_else(|| {
         GatewayError::new(
             ErrorCode::InputInvalidContract,
