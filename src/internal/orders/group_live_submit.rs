@@ -90,6 +90,8 @@ pub async fn submit_live_group_order(
         ));
     }
     validate_paper_to_live_migration(&request.migration_checklist)?;
+    let policy_id = super::live_gate::required_policy_id(&request.live_config)?;
+    super::live_gate::verify_policy_id(policy_id, &request.live_limit_policy)?;
     evaluate_group_limits(
         &request.group,
         &request.live_limit_policy,

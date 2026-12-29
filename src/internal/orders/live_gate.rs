@@ -11,6 +11,13 @@ pub(super) async fn load_policy(
     config: &LiveTradingConfig,
     registry: &dyn LivePolicyRegistry,
 ) -> Result<LiveLimitPolicy, GatewayError> {
+    let policy_id = required_policy_id(config)?;
+    let policy = registry.load_policy(policy_id).await?;
+    verify_policy_id(policy_id, &policy)?;
+    Ok(policy)
+}
+
+pub(super) fn required_policy_id(config: &LiveTradingConfig) -> Result<&str, GatewayError> {
     let Some(policy_id) = config
         .risk_policy_id
         .as_deref()
@@ -23,7 +30,13 @@ pub(super) async fn load_policy(
             Some("Configure live_trading.risk_policy_id".to_string()),
         ));
     };
-    let policy = registry.load_policy(policy_id).await?;
+    Ok(policy_id)
+}
+
+pub(super) fn verify_policy_id(
+    policy_id: &str,
+    policy: &LiveLimitPolicy,
+) -> Result<(), GatewayError> {
     if policy.policy_id != policy_id {
         return Err(GatewayError::new(
             ErrorCode::LivePolicyUnknown,
@@ -32,7 +45,7 @@ pub(super) async fn load_policy(
             Some("Verify the live policy registry".to_string()),
         ));
     }
-    Ok(policy)
+    Ok(())
 }
 
 /// Keep detailed approval and risk errors when they are the only refusal.

@@ -7,7 +7,6 @@ use ibkr_agent_gateway::testing::{
     approval::ApprovalService,
     audit::{AuditHmacKey, SqliteAuditWriter},
     auth::{ORDERS_LIVE_SUBMIT, ORDERS_PREVIEW, ScopeSet},
-    config::LiveTradingConfig,
     domain::{
         AccountId, BrokerOrderId, ErrorCode, GatewayError, LocalUserId, OrderPreviewId,
         ValidatedOrder,
@@ -29,9 +28,7 @@ use std::sync::{
 #[path = "common/live.rs"]
 mod live;
 
-#[tokio::test]
-async fn live_bracket_submit_refuses_closed_kill_switch() -> Result<(), Box<dyn std::error::Error>>
-{
+fn bracket_request() -> Result<LiveGroupSubmitRequest, GatewayError> {
     let account = AccountId::from_static("U1234567");
     let group = ValidatedOrderGroup {
         group_id: OrderGroupId::new(),
@@ -40,18 +37,12 @@ async fn live_bracket_submit_refuses_closed_kill_switch() -> Result<(), Box<dyn 
         take_profit: live::validated_order(account.clone())?,
         stop_loss: live::validated_order(account.clone())?,
     };
-    let request = LiveGroupSubmitRequest {
+    Ok(LiveGroupSubmitRequest {
         group,
-        idempotency_key: IdempotencyKey::new("live-bracket-closed")?,
-        live_config: LiveTradingConfig {
-            enabled: true,
-            allowed_accounts: vec![account],
-            risk_policy_id: Some("test".to_string()),
-            paper_to_live_checklist_acknowledged: true,
-            reconciler_interval_seconds: 5,
-        },
+        idempotency_key: IdempotencyKey::new("live-bracket")?,
+        live_config: live::live_config(account),
         live_scope_granted: true,
-        kill_switch: KillSwitch::closed(LocalUserId::from_static("operator"), "test"),
+        kill_switch: KillSwitch::open(LocalUserId::from_static("operator"), "test"),
         audit_available: true,
         live_limit_policy: live::live_limit_policy()?,
         live_limit_contexts: vec![
@@ -62,7 +53,29 @@ async fn live_bracket_submit_refuses_closed_kill_switch() -> Result<(), Box<dyn 
         migration_checklist: PaperToLiveMigrationChecklist::acknowledged(LocalUserId::from_static(
             "operator",
         )),
-    };
+    })
+}
+
+#[tokio::test]
+async fn live_bracket_refuses_mismatched_policy_before_reservation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut request = bracket_request()?;
+    request.live_limit_policy.policy_id = "another-policy".into();
+    let mut store = IdempotencyStore::default();
+    let error = submit_live_group_order(request, &LocalCandidateLiveGroupWriter, &mut store)
+        .await
+        .err()
+        .ok_or("accepted the wrong risk policy")?;
+    assert_eq!(error.code, ErrorCode::LivePolicyUnknown);
+    assert!(store.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_bracket_submit_refuses_closed_kill_switch() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut request = bracket_request()?;
+    request.kill_switch = KillSwitch::closed(LocalUserId::from_static("operator"), "test");
     let mut store = IdempotencyStore::default();
 
     let error = submit_live_group_order(request, &LocalCandidateLiveGroupWriter, &mut store)
@@ -194,37 +207,7 @@ async fn approve_leg(
 
 #[tokio::test]
 async fn live_bracket_submit_returns_three_broker_ids() -> Result<(), Box<dyn std::error::Error>> {
-    let account = AccountId::from_static("U1234567");
-    let group = ValidatedOrderGroup {
-        group_id: OrderGroupId::new(),
-        account_id: account.clone(),
-        parent: live::validated_order(account.clone())?,
-        take_profit: live::validated_order(account.clone())?,
-        stop_loss: live::validated_order(account.clone())?,
-    };
-    let request = LiveGroupSubmitRequest {
-        group,
-        idempotency_key: IdempotencyKey::new("live-bracket-ok")?,
-        live_config: LiveTradingConfig {
-            enabled: true,
-            allowed_accounts: vec![account],
-            risk_policy_id: Some("test".to_string()),
-            paper_to_live_checklist_acknowledged: true,
-            reconciler_interval_seconds: 5,
-        },
-        live_scope_granted: true,
-        kill_switch: KillSwitch::open(LocalUserId::from_static("operator"), "test"),
-        audit_available: true,
-        live_limit_policy: live::live_limit_policy()?,
-        live_limit_contexts: vec![
-            live::live_limit_context()?,
-            live::live_limit_context()?,
-            live::live_limit_context()?,
-        ],
-        migration_checklist: PaperToLiveMigrationChecklist::acknowledged(LocalUserId::from_static(
-            "operator",
-        )),
-    };
+    let request = bracket_request()?;
     let mut store = IdempotencyStore::default();
 
     let lifecycle =
