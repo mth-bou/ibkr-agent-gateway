@@ -47,12 +47,18 @@ impl Profile {
         Ok(())
     }
 
-    fn command(&self) -> Command {
+    fn human_command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ibkr-agent"));
         command
             .env("IBKR_TEST_KEY", &self.key)
-            .args(["--json", "--config"])
+            .arg("--config")
             .arg(self.dir.join("config.json"));
+        command
+    }
+
+    fn command(&self) -> Command {
+        let mut command = self.human_command();
+        command.arg("--json");
         command
     }
 
@@ -83,6 +89,45 @@ impl Drop for Profile {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_output_after_a_durable_command_is_not_a_retry_signal() -> TestResult {
+    let profile = Profile::new()?;
+    let lost = profile
+        .command()
+        .args(["kill-switch", "open", "--reason", "output test"])
+        .stdout(std::fs::File::options().write(true).open("/dev/full")?)
+        .output()?;
+    assert_eq!(lost.status.code(), Some(6), "{lost:?}");
+    let error: Value = serde_json::from_slice(&lost.stderr)?;
+    assert_eq!(error["code"], "OUTPUT_UNSAFE");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(
+        error["audit_event_id"],
+        json!(profile.tail()?.events[0].event.event_id)
+    );
+    assert_eq!(
+        profile.run(&["kill-switch", "status"], None)?["state"],
+        "open"
+    );
+
+    for args in [&["health"][..], &["audit", "export"]] {
+        let failed = profile
+            .human_command()
+            .args(args)
+            .stdout(std::fs::File::options().write(true).open("/dev/full")?)
+            .output()?;
+        assert_eq!(failed.status.code(), Some(6), "{failed:?}");
+    }
+    let failed = profile
+        .command()
+        .arg("init")
+        .stderr(std::fs::File::options().write(true).open("/dev/full")?)
+        .output()?;
+    assert_eq!(failed.status.code(), Some(7));
+    Ok(())
 }
 
 #[test]

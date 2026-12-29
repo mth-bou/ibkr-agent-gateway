@@ -1,27 +1,37 @@
 //! CLI output helpers.
 
 use crate::internal::audit::redaction::{scrub_json, scrub_text};
-use crate::internal::domain::GatewayError;
+use crate::internal::domain::{ErrorCode, GatewayError};
 use serde::Serialize;
+use std::io::{self, Write};
+
+fn output_error(message: &'static str) -> GatewayError {
+    GatewayError::new(
+        ErrorCode::OutputUnsafe,
+        message,
+        false,
+        Some("The command may have completed. Check its state before retrying.".into()),
+    )
+}
+
+pub(super) fn write_stdout(args: std::fmt::Arguments<'_>) -> Result<(), GatewayError> {
+    let mut output = io::stdout().lock();
+    output
+        .write_fmt(args)
+        .and_then(|()| output.flush())
+        .map_err(|_| output_error("Failed to write command output"))
+}
 
 /// Prints structured or human-readable output.
 pub fn print_output<T: Serialize>(json: bool, human: &str, value: &T) -> Result<(), GatewayError> {
     if json {
         let rendered = serde_json::to_value(value)
             .and_then(|value| serde_json::to_string_pretty(&scrub_json(value).0))
-            .map_err(|_| {
-                GatewayError::new(
-                    crate::internal::domain::ErrorCode::OutputUnsafe,
-                    "Failed to serialize command output",
-                    false,
-                    Some("Retry with human-readable output".to_string()),
-                )
-            })?;
-        println!("{rendered}");
+            .map_err(|_| output_error("Failed to serialize command output"))?;
+        write_stdout(format_args!("{rendered}\n"))
     } else {
-        println!("{}", scrub_text(human));
+        write_stdout(format_args!("{}\n", scrub_text(human)))
     }
-    Ok(())
 }
 
 /// Human and machine-readable receipts both report the original writer's provenance.
@@ -47,15 +57,17 @@ pub(crate) fn print_order_receipt(
 
 /// Prints an error.
 pub fn print_error(error: &GatewayError, json: bool) {
+    // A disconnected error stream must not replace the command's exit status.
+    let mut stderr = io::stderr().lock();
     if json {
         let rendered = serde_json::to_value(error)
             .and_then(|value| serde_json::to_string_pretty(&scrub_json(value).0))
             .unwrap_or_else(|_| "{\"code\":\"OUTPUT_UNSAFE\"}".to_string());
-        eprintln!("{rendered}");
+        let _ = writeln!(stderr, "{rendered}");
     } else {
-        eprintln!("{:?}: {}", error.code, scrub_text(&error.message));
+        let _ = writeln!(stderr, "{:?}: {}", error.code, scrub_text(&error.message));
         if let Some(user_action) = &error.user_action {
-            eprintln!("Action: {}", scrub_text(user_action));
+            let _ = writeln!(stderr, "Action: {}", scrub_text(user_action));
         }
     }
 }

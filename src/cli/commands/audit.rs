@@ -1,6 +1,6 @@
 //! Audit review commands.
 
-use crate::cli::output::print_output;
+use crate::cli::output::{print_output, write_stdout};
 use crate::internal::audit::{AuditHmacKey, AuditTailRequest, SqliteAuditWriter};
 use crate::internal::domain::{ErrorCode, GatewayError};
 use std::sync::Arc;
@@ -55,8 +55,7 @@ pub async fn export(
     if json {
         print_output(true, "audit export loaded", &output)
     } else {
-        print!("{}", output.payload_jsonl);
-        Ok(())
+        write_stdout(format_args!("{}", output.payload_jsonl))
     }
 }
 
