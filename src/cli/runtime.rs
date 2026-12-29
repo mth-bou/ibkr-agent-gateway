@@ -583,19 +583,19 @@ impl RemoteMcpConfigFile {
             self.token_id_hmac_secret_file,
         ) {
             (None, None, Some(path)) => Some(super::secret_file::read(&path)?),
-            (_, _, Some(_)) => {
+            (_, _, Some(_)) | (Some(_), Some(_), None) => {
                 return Err(GatewayError::new(
                     ErrorCode::ConfigInvalid,
-                    "A remote token HMAC file cannot be combined with another key source",
+                    "Remote token HMAC key sources cannot be combined",
                     false,
                     None,
                 ));
             }
-            (Some(env_name), _, None) if !env_name.trim().is_empty() => Some(secret_from_env(
+            (Some(env_name), None, None) if !env_name.trim().is_empty() => Some(secret_from_env(
                 env_name,
                 "remote_mcp.token_id_hmac_secret_env",
             )?),
-            (_, Some(secret), None) if !secret.trim().is_empty() => Some(secret),
+            (None, Some(secret), None) if !secret.trim().is_empty() => Some(secret),
             _ => None,
         };
 

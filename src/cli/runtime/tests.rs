@@ -104,14 +104,20 @@ fn blank_account_invalidates_the_entire_live_allowlist() -> Result<(), Box<dyn s
 }
 
 #[test]
-fn remote_token_file_conflicts_do_not_read_or_expose_other_key_sources()
+fn remote_token_conflicts_do_not_read_or_expose_other_key_sources()
 -> Result<(), Box<dyn std::error::Error>> {
-    for (env, direct) in [
-        (Some("PRIVATE_TOKEN_ENV"), None),
-        (None, Some("private token value")),
+    for (file, env, direct) in [
+        (Some("private-token-file"), Some("PRIVATE_TOKEN_ENV"), None),
+        (
+            Some("private-token-file"),
+            None,
+            Some("private token value"),
+        ),
+        (None, Some("PRIVATE_TOKEN_ENV"), Some("private token value")),
+        (None, Some(" "), Some("private token value")),
     ] {
         let config = RemoteMcpConfigFile {
-            token_id_hmac_secret_file: Some("private-token-file".into()),
+            token_id_hmac_secret_file: file.map(Into::into),
             token_id_hmac_secret_env: env.map(str::to_owned),
             token_id_hmac_secret: direct.map(str::to_owned),
             ..Default::default()
