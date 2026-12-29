@@ -486,3 +486,69 @@ async fn offline_resolution_requires_confirmation_and_retires_only_the_verified_
         .await?;
     Ok(())
 }
+
+#[cfg(feature = "unstable-internal-test-support")]
+#[tokio::test]
+async fn upgrade_keeps_cancel_idempotency_but_only_reserves_exposure_for_writes() -> TestResult {
+    use ibkr_agent_gateway::testing::{
+        audit::{
+            OrderIdempotencyOperation, OrderIdempotencyRecoveryContext, OrderIdempotencyWorkflow,
+        },
+        domain::{AccountId, BrokerOrderId, ErrorCode},
+    };
+    let temp = Temp::new()?;
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        temp.file("upgrade.sqlite").display()
+    );
+    let key = Arc::new(AuditHmacKey::ephemeral()?);
+    let account = AccountId::from_static("U1234567");
+    let writer = SqliteAuditWriter::connect(&url, key.clone()).await?;
+    let cancel = IdempotencyKey::new("legacy-cancel")?;
+    let context = OrderIdempotencyRecoveryContext {
+        workflow: OrderIdempotencyWorkflow::Live,
+        operation: OrderIdempotencyOperation::Cancel,
+        account_id: account.clone(),
+        broker_order_id: Some(BrokerOrderId::from_static("777")),
+    };
+    writer
+        .insert_order_pending_with_context(&cancel, "cancel", Some(&context))
+        .await?;
+    let pool = sqlx_sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    sqlx_core::query::query(
+        "INSERT INTO live_execution_reservations(account_id_hash,idempotency_key) VALUES (?1,?2)",
+    )
+    .bind(writer.compute_account_id_hash(account.as_str())?.as_str())
+    .bind(cancel.as_str())
+    .execute(&pool)
+    .await?;
+    pool.close().await;
+    drop(writer);
+    let writer = SqliteAuditWriter::connect(&url, key.clone()).await?;
+    assert!(
+        writer
+            .replay_order_idempotency(&cancel, "cancel")
+            .await
+            .is_err()
+    );
+    let submit = OrderIdempotencyRecoveryContext {
+        operation: OrderIdempotencyOperation::Submit,
+        broker_order_id: None,
+        ..context
+    };
+    writer
+        .insert_order_pending_with_context(&IdempotencyKey::new("first")?, "submit", Some(&submit))
+        .await?;
+    let reopened = SqliteAuditWriter::connect(&url, key).await?;
+    let next = reopened
+        .insert_order_pending_with_context(&IdempotencyKey::new("second")?, "submit", Some(&submit))
+        .await;
+    assert_eq!(
+        next.err().map(|error| error.code),
+        Some(ErrorCode::LiveLimitRefused)
+    );
+    Ok(())
+}
