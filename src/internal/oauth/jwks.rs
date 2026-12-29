@@ -1,6 +1,7 @@
 //! JWKS and authorization-server metadata discovery.
 
 use crate::internal::domain::{ErrorCode, GatewayError};
+use crate::internal::http_body::{BodyError, read_complete};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration as StdDuration};
 use time::{Duration, OffsetDateTime};
@@ -118,27 +119,16 @@ impl JwksHttpClient {
 }
 
 async fn read_bounded_jwks_body(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     max_body_bytes: usize,
 ) -> Result<Vec<u8>, GatewayError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > max_body_bytes as u64)
-    {
-        return Err(jwks_error("JWKS response body is too large"));
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    read_complete(response, max_body_bytes)
         .await
-        .map_err(|_| jwks_error("Unable to read JWKS response body"))?
-    {
-        if chunk.len() > max_body_bytes.saturating_sub(bytes.len()) {
-            return Err(jwks_error("JWKS response body is too large"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+        .map_err(|error| match error {
+            BodyError::Transport(_) => jwks_error("Unable to read JWKS response body"),
+            BodyError::Partial => jwks_error("Incomplete JWKS response"),
+            BodyError::TooLarge => jwks_error("JWKS response body is too large"),
+        })
 }
 
 #[derive(Clone, Debug)]
@@ -379,6 +369,11 @@ mod discovery_boundaries {
                 .await?,
             keys()
         );
+        let ranged = axum::http::Response::builder()
+            .status(200)
+            .header("content-range", "bytes 0-13/200")
+            .body(document.clone())?;
+        assert!(client.parse_response(ranged.into()).await.is_err());
         for status in [206, 301, 302, 307, 400, 503] {
             let result = client
                 .parse_response(response(status, document.clone())?)

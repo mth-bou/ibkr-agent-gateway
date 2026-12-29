@@ -1,6 +1,7 @@
 //! Bounded, read-only deployment diagnostics; never a provider attestation.
 use crate::cli::output::print_output;
 use crate::internal::domain::{ErrorCode, GatewayError};
+use crate::internal::http_body::{BodyError, read_complete};
 use reqwest::{
     Client, Response, StatusCode,
     header::{AUTHORIZATION, HeaderValue},
@@ -86,24 +87,14 @@ fn corrupted_signature(token: &HeaderValue) -> Result<HeaderValue, GatewayError>
     bearer(&invalid)
 }
 
-async fn body(mut response: Response) -> Result<Value, GatewayError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_BODY as u64)
-    {
-        return Err(failure("Probe response exceeded the size limit"));
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+async fn body(response: Response) -> Result<Value, GatewayError> {
+    let bytes = read_complete(response, MAX_BODY)
         .await
-        .map_err(|_| failure("Unable to read probe response"))?
-    {
-        if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
-            return Err(failure("Probe response exceeded the size limit"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+        .map_err(|error| match error {
+            BodyError::Transport(_) => failure("Unable to read probe response"),
+            BodyError::Partial => failure("Probe returned a partial response"),
+            BodyError::TooLarge => failure("Probe response exceeded the size limit"),
+        })?;
     serde_json::from_slice(&bytes).map_err(|_| failure("Probe response was not JSON"))
 }
 
@@ -626,6 +617,11 @@ mod tests {
             .await;
         let client = probe_client().https_only(false).build()?;
         assert!(body(client.get(server.uri()).send().await?).await.is_err());
+        let fragment = axum::http::Response::builder()
+            .status(200)
+            .header("content-range", "bytes 0-1/200")
+            .body(b"{}".to_vec())?;
+        assert!(body(fragment.into()).await.is_err());
         let oversized = format!(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
             MAX_BODY + 1,

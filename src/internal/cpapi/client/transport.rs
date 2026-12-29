@@ -1,5 +1,6 @@
 //! Shared HTTP transport and response bounds for broker reads and writes.
 use super::{ClientPortalClient, ErrorCode, GatewayError, Url, invalid_broker_response};
+use crate::internal::http_body::{BodyError, read_complete};
 
 impl ClientPortalClient {
     /// Posts a JSON body to a path and decodes the JSON response.
@@ -70,36 +71,19 @@ impl ClientPortalClient {
         request: reqwest::RequestBuilder,
         on_send_error: fn(reqwest::Error) -> GatewayError,
     ) -> Result<T, GatewayError> {
-        let mut response = request.send().await.map_err(on_send_error)?;
+        let response = request.send().await.map_err(on_send_error)?;
         if !response.status().is_success() {
             return Err(map_status_error(response.status()));
         }
 
-        // This client never requests byte ranges. A fragment may parse as a
-        // standalone JSON value but cannot establish a full snapshot or receipt.
-        if response.status() == reqwest::StatusCode::PARTIAL_CONTENT
-            || response
-                .headers()
-                .contains_key(reqwest::header::CONTENT_RANGE)
-        {
-            return Err(invalid_broker_response());
-        }
-
-        if response
-            .content_length()
-            .is_some_and(|length| length > self.max_body_bytes as u64)
-        {
-            return Err(map_body_too_large());
-        }
-
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(map_transport_error)? {
-            if body.len().saturating_add(chunk.len()) > self.max_body_bytes {
-                return Err(map_body_too_large());
-            }
-            body.extend_from_slice(&chunk);
-        }
-
+        let body =
+            read_complete(response, self.max_body_bytes)
+                .await
+                .map_err(|error| match error {
+                    BodyError::Transport(error) => map_transport_error(error),
+                    BodyError::Partial => invalid_broker_response(),
+                    BodyError::TooLarge => map_body_too_large(),
+                })?;
         serde_json::from_slice(&body).map_err(map_json_error)
     }
 

@@ -584,6 +584,8 @@ async fn relay_client_refuses_redirects_non_success_ok_and_oversized_or_malforme
         matchers::{method, path},
     };
     for (status, body) in [
+        (206, json!({"Ok":{}})),
+        (202, json!({"Ok":{}})),
         (302, json!({"Ok":{}})),
         (500, json!({"Ok":{}})),
         (200, json!({"Ok":"x".repeat(1024*1024+1)})),

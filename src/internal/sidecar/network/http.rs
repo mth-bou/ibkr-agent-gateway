@@ -1,5 +1,6 @@
 //! Pooled, redirect-free authenticated transport with bounded streaming bodies.
 use crate::internal::domain::{ErrorCode, GatewayError};
+use crate::internal::http_body::{BodyError, read_complete};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
@@ -47,7 +48,7 @@ impl WireClient {
             return Err(super::invalid());
         }
         let url = self.base.join(path).map_err(|_| super::invalid())?;
-        let mut response = self
+        let response = self
             .client
             .post(url)
             .header("content-type", "application/json")
@@ -73,22 +74,15 @@ impl WireClient {
         {
             return Err(super::unavailable());
         }
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_BODY as u64)
-        {
-            return Err(super::invalid());
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| super::unavailable())? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
-                return Err(super::invalid());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = read_complete(response, MAX_BODY)
+            .await
+            .map_err(|error| match error {
+                BodyError::Transport(_) => super::unavailable(),
+                BodyError::TooLarge | BodyError::Partial => super::invalid(),
+            })?;
         let result: Result<R, GatewayError> =
             serde_json::from_slice(&bytes).map_err(|_| super::invalid())?;
-        if !status.is_success() && result.is_ok() {
+        if status != reqwest::StatusCode::OK && result.is_ok() {
             return Err(super::unavailable());
         }
         result.map_err(super::redact_error)
