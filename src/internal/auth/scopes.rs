@@ -51,6 +51,8 @@ pub const FUNDAMENTALS_READ: &str = "ibkr:fundamentals:read";
 pub const CALENDAR_READ: &str = "ibkr:calendar:read";
 /// Currency-rate read scope.
 pub const CURRENCY_READ: &str = "ibkr:currency:read";
+/// Instrument transaction and dividend history for an explicit account.
+pub const TRANSACTIONS_READ: &str = "ibkr:transactions:read";
 /// Transfer-history read scope.
 pub const TRANSFERS_READ: &str = "ibkr:transfers:read";
 /// Approval creation scope.
@@ -74,6 +76,7 @@ pub const READ_SCOPES: &[&str] = &[
     FUNDAMENTALS_READ,
     CALENDAR_READ,
     CURRENCY_READ,
+    TRANSACTIONS_READ,
     TRANSFERS_READ,
 ];
 
@@ -116,6 +119,7 @@ pub const LOCAL_SCOPES: &[&str] = &[
     FUNDAMENTALS_READ,
     CALENDAR_READ,
     CURRENCY_READ,
+    TRANSACTIONS_READ,
     TRANSFERS_READ,
     APPROVALS_CREATE,
 ];

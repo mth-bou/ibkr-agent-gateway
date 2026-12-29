@@ -1,7 +1,7 @@
 //! Permission presets for local clients. Explicit scope lists remain supported.
 use crate::internal::auth::{
-    ACCOUNTS_READ, HEALTH_READ, LIVE_SCOPES, MARKETDATA_READ, ORDERS_READ, PAPER_SCOPES,
-    PORTFOLIO_READ, POSITIONS_READ, PREVIEW_SCOPES, ScopeSet,
+    ACCOUNTS_READ, HEALTH_READ, LIVE_SCOPES, MARKETDATA_READ, OPTIONS_READ, ORDERS_READ,
+    PAPER_SCOPES, PORTFOLIO_READ, POSITIONS_READ, PREVIEW_SCOPES, ScopeSet, TRANSACTIONS_READ,
 };
 use crate::internal::domain::{BrokerBackendKind, ErrorCode, GatewayError};
 use clap::ValueEnum;
@@ -44,7 +44,7 @@ pub enum Profile {
     /// Account discovery, positions, portfolio and session checks.
     #[default]
     ReadOnly,
-    /// Also allow market data, order history and non-executable previews.
+    /// Include market, option, order and transaction reads and non-executable previews.
     Research,
     /// Add paper-only workflows when enabled by the operator.
     Paper,
@@ -78,7 +78,12 @@ impl Profile {
     ) -> Result<ScopeSet, GatewayError> {
         let mut scopes = vec![HEALTH_READ, ACCOUNTS_READ, POSITIONS_READ, PORTFOLIO_READ];
         if self != Self::ReadOnly {
-            scopes.extend([MARKETDATA_READ, ORDERS_READ]);
+            scopes.extend([
+                MARKETDATA_READ,
+                ORDERS_READ,
+                OPTIONS_READ,
+                TRANSACTIONS_READ,
+            ]);
             scopes.extend_from_slice(PREVIEW_SCOPES);
         }
         match self {
@@ -103,6 +108,9 @@ mod tests {
                 assert!(scopes.contains(HEALTH_READ));
                 assert!(scopes.contains(POSITIONS_READ));
                 assert!(!scopes.contains(AUDIT_EXPORT));
+                for scope in [OPTIONS_READ, TRANSACTIONS_READ] {
+                    assert_eq!(scopes.contains(scope), *profile != Profile::ReadOnly);
+                }
                 assert_eq!(
                     scopes.contains(ORDERS_PREVIEW),
                     *profile != Profile::ReadOnly
