@@ -248,7 +248,15 @@ impl CliRuntimeConfig {
         let audit_hmac_secret =
             secret_from_env(&file_config.audit.hmac_secret_env, "audit.hmac_secret_env")?
                 .into_bytes();
-        let scopes = ScopeSet::local_with_live(file_config.auth.enabled_scopes)?;
+        let scopes = match file_config.auth {
+            AuthConfigFile::Explicit { enabled_scopes } => {
+                ScopeSet::local_with_live(enabled_scopes)?
+            }
+            AuthConfigFile::Preset { profile } => profile.scopes(
+                paper_trading_config.enabled,
+                file_config.live_trading.enabled,
+            )?,
+        };
         let safety_live_enabled = file_config.safety.live_trading_enabled;
         let remote_mcp_safety_enabled = file_config.safety.remote_mcp_enabled;
         let sidecar_safety_enabled = file_config.safety.sidecar_enabled;
@@ -353,9 +361,10 @@ struct BrokerConfigFile {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AuthConfigFile {
-    enabled_scopes: Vec<String>,
+#[serde(untagged, deny_unknown_fields)]
+enum AuthConfigFile {
+    Explicit { enabled_scopes: Vec<String> },
+    Preset { profile: super::profile::Profile },
 }
 
 #[derive(Debug, Deserialize)]
@@ -856,6 +865,17 @@ mod tests {
 
         assert_eq!(error.code, ErrorCode::AuditWriteFailed);
         Ok(())
+    }
+
+    #[test]
+    fn profiles_cannot_be_combined_with_scope_overrides() {
+        for input in [
+            serde_json::json!({"profile":"paper", "enabled_scopes":[]}),
+            serde_json::json!({"profile":"unrestricted"}),
+            serde_json::json!({}),
+        ] {
+            assert!(serde_json::from_value::<super::AuthConfigFile>(input).is_err());
+        }
     }
 
     #[test]

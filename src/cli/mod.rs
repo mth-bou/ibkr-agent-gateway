@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod commands;
 pub mod output;
+mod profile;
 pub mod runtime;
 
 use crate::cli::runtime::CliRuntime;
@@ -724,7 +725,11 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
     {
         return result;
     }
-    let runtime = CliRuntime::load(cli.config.as_deref()).await?;
+    let mut runtime = CliRuntime::load(cli.config.as_deref()).await?;
+    if cli.config.is_none() && matches!(cli.command, Command::Mcp { .. }) {
+        // Standalone CLI smoke commands keep their existing simulated workflows.
+        runtime.scopes = profile::Profile::ReadOnly.scopes(false, false)?;
+    }
     let audit_metadata = command_audit_metadata(&cli.command);
     let result = if let Some(metadata) = audit_metadata
         && !runtime.scopes.contains(metadata.scope)
