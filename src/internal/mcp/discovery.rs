@@ -36,6 +36,9 @@ impl ToolSchema {
 
 fn metadata(name: &str) -> (Effect, &'static str) {
     use Effect::*;
+    if let Some(report) = super::insights::find(name) {
+        return (BrokerRead, report.description);
+    }
     match name {
         "ibkr_health" => (
             LocalRead,

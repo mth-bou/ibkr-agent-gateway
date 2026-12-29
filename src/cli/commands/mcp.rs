@@ -1732,7 +1732,13 @@ async fn execute_tool(
             )
             .await
         }
-        _ => Err(unavailable_mcp_tool(name)),
+        _ => {
+            let report = crate::internal::mcp::insights::find(name)
+                .ok_or_else(|| unavailable_mcp_tool(name))?;
+            report
+                .execute(runtime.backend, runtime.audit_writer, runtime.scopes, args)
+                .await
+        }
     }
 }
 

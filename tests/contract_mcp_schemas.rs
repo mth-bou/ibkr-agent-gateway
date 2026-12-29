@@ -249,6 +249,21 @@ fn mcp_local_write_schemas_match_current_contract() {
 fn sample_argument(key: &str) -> serde_json::Value {
     use serde_json::json;
     match key {
+        "contract_id" | "benchmark_contract_id" => json!("265598"),
+        "period" => json!("1M"),
+        "include_series" => json!(true),
+        "days" => json!(30),
+        "alert_above_pct" => json!("10"),
+        "contract_ids" => json!(["265598", "8314"]),
+        "shock_pct" => json!("-10"),
+        "previous" => json!({"account_id":"example","positions":[]}),
+        "targets" => json!([{"contract_id":"265598","currency":"USD","target_pct":"100"}]),
+        "positions" => {
+            json!([{"contract_id":"700001","quantity":"1","multiplier":"100","currency":"USD"}])
+        }
+        "items" => json!([{"contract_id":"265598","above":"210"}]),
+        "duration" => json!("1m"),
+        "bar_size" => json!("1d"),
         "side" => json!("buy"),
         "quantity" => json!("1.5"),
         "order_type" => json!("limit"),
@@ -460,7 +475,12 @@ fn all_declared_properties_validate_their_wire_types() -> Result<(), Box<dyn std
                 "{}: invalid example for {key}",
                 tool.name
             );
-            for wrong in [json!(null), json!([]), json!({}), json!(true)] {
+            let wrong_scalar = if schema["type"] == "boolean" {
+                json!("true")
+            } else {
+                json!(true)
+            };
+            for wrong in [json!(null), json!([]), json!({}), wrong_scalar] {
                 assert!(
                     !validator.is_valid(&wrong),
                     "{}: accepts malformed {key}",

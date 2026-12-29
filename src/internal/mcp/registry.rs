@@ -185,6 +185,16 @@ pub(crate) fn transport_tool_schemas(
         .into_iter()
         .filter(|tool| scopes.contains(&tool.scope))
         .filter(|tool| capabilities.supports(&tool.name))
+        .filter(|tool| tool.name != "ibkr_order_impact" || scopes.contains(MARKETDATA_READ))
+        .map(|mut tool| {
+            if tool.name == "ibkr_portfolio_performance"
+                && !scopes.contains(MARKETDATA_READ)
+                && let Some(properties) = tool.input_schema["properties"].as_object_mut()
+            {
+                properties.remove("benchmark_contract_id");
+            }
+            tool
+        })
         .chain(paper_simulation_schema(scopes, capabilities.simulation))
         .collect()
 }
@@ -235,7 +245,7 @@ pub fn find_broker_tool_schema_with_live(name: &str, live_enabled: bool) -> Opti
 
 fn base_broker_tool_schemas() -> &'static [ToolSchema] {
     BASE_BROKER_TOOL_SCHEMAS.get_or_init(|| {
-        vec![
+        let mut tools = vec![
             tool("ibkr_health", HEALTH_READ, &[]),
             tool("ibkr_backend_status", HEALTH_READ, &[]),
             tool("ibkr_session_requirements", HEALTH_READ, &[]),
@@ -278,7 +288,9 @@ fn base_broker_tool_schemas() -> &'static [ToolSchema] {
             tool("ibkr_limits_status", RISK_READ, &["account_id"]),
             tool("ibkr_audit_tail", AUDIT_READ, &[]),
             tool("ibkr_audit_export", AUDIT_EXPORT, &[]),
-        ]
+        ];
+        tools.extend(super::insights::schemas());
+        tools
     })
 }
 

@@ -72,7 +72,7 @@ impl Capabilities {
             | "ibkr_market_session"
             | "ibkr_market_holidays"
             | "ibkr_transfer_history" => self.backend == Fake,
-            _ => true,
+            _ => super::insights::find(name).is_none_or(|t| t.supported(self.backend)),
         }
     }
 }
