@@ -81,9 +81,10 @@ pub fn apply_snapshot_policy(
     {
         snapshot.data_status = MarketDataStatus::Stale;
         apply_market_data_policy(policy, MarketDataStatus::Stale)?;
-        snapshot
-            .warnings
-            .push("Market data exceeds the configured maximum snapshot age".to_string());
+        const WARNING: &str = "Market data exceeds the configured maximum snapshot age";
+        if !snapshot.warnings.iter().any(|value| value == WARNING) {
+            snapshot.warnings.push(WARNING.into());
+        }
     }
     Ok(())
 }
@@ -92,6 +93,29 @@ pub fn apply_snapshot_policy(
 mod snapshot_tests {
     use super::*;
     use crate::internal::domain::MarketSnapshot;
+
+    #[test]
+    fn delayed_permissions_do_not_override_missing_or_stale_quotes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let policy = MarketDataPolicy {
+            allow_delayed: true,
+            ..Default::default()
+        };
+        apply_market_data_policy(&policy, MarketDataStatus::Delayed)?;
+        let err = apply_market_data_policy(&policy, MarketDataStatus::Unavailable);
+        assert!(
+            matches!(err,Err(error) if error.code == ErrorCode::MarketDataUnavailable && error.retryable)
+        );
+        let mut quote: MarketSnapshot = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/cpapi/market_snapshot_live.json"
+        ))?;
+        let now = quote.received_at;
+        quote.data_status = MarketDataStatus::Stale;
+        apply_snapshot_policy(&policy, &mut quote, now)?;
+        assert_eq!(quote.data_status, MarketDataStatus::Stale);
+        assert_eq!(quote.warnings.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn greeks_check_delay_and_clock_before_allowing_fresh_quotes()
@@ -176,6 +200,12 @@ mod snapshot_tests {
         assert_eq!(quote.data_status, MarketDataStatus::Stale);
         assert_eq!(quote.staleness_seconds, 901);
         assert!(!quote.warnings.is_empty());
+        let once = quote.clone();
+        apply_snapshot_policy(&MarketDataPolicy::default(), &mut quote, now)?;
+        assert_eq!(
+            quote, once,
+            "relay and local policy must not duplicate warnings"
+        );
         Ok(())
     }
 }
