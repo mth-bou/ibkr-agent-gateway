@@ -114,3 +114,6 @@ pub fn exit_code(error: &GatewayError) -> i32 {
         _ => 1,
     }
 }
+
+#[cfg(test)]
+mod operator_tests;

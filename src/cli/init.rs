@@ -393,6 +393,51 @@ mod tests {
     }
 
     #[test]
+    fn interactive_paper_profile_accepts_default_trust_but_requires_account_input()
+    -> Result<(), GatewayError> {
+        let mut options = InitOptions::default();
+        options.interactive(
+            &mut &b"client-portal\npaper\ncursor\n\nDU1234567\n"[..],
+            &mut io::sink(),
+        )?;
+        assert!(options.ca_file.is_none());
+        assert_eq!(options.paper_account.as_deref(), Some("DU1234567"));
+        for mut answers in [
+            &b"client-portal\npaper\ncursor\n"[..],
+            &b"client-portal\npaper\ncursor\n\n"[..],
+            &b"\xff\n"[..],
+        ] {
+            assert!(
+                InitOptions::default()
+                    .interactive(&mut answers, &mut io::sink())
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn setup_rejects_sqlite_url_delimiters_and_preserves_existing_private_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        for name in ["profile?mode=ro", "profile#fragment", "profile%3f"] {
+            let options = InitOptions {
+                directory: Some(dir.join(name)),
+                ..Default::default()
+            };
+            let error = run(options, true).err().ok_or("invalid path accepted")?;
+            assert!(error.message.contains("SQLite"));
+        }
+        std::fs::create_dir(&dir)?;
+        let key = dir.join("secret");
+        write_private(&key, b"original")?;
+        assert!(write_private(&key, b"replacement").is_err());
+        assert_eq!(std::fs::read(&key)?, b"original");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn cancellation_and_invalid_answers_abort_setup() {
         for mut answer in ["", "0\n", "unknown\n", "fake\nresearch\n"].map(str::as_bytes) {
             assert!(

@@ -447,7 +447,7 @@ mod tests {
             }
             let result = match id {
                 1 => {
-                    json!({"protocolVersion":if self.fault == "protocol" { "invalid" } else { PROTOCOL },"capabilities":{"tools":{}},"serverInfo":{"name":"ibkr-agent-gateway","version":"remote-test-version"}})
+                    json!({"protocolVersion":if self.fault == "protocol" { "invalid" } else { PROTOCOL },"capabilities":{"tools":{}},"serverInfo":{"name":if self.fault == "identity" {"other-service"} else {"ibkr-agent-gateway"},"version":if self.fault == "version" { "unsafe version" } else {"remote-test-version"}}})
                 }
                 2 if self.fault == "empty_tools" => json!({"tools":[]}),
                 2 if self.fault == "tools" => {
@@ -540,6 +540,8 @@ mod tests {
             "rpc_missing",
             "rpc_id",
             "protocol",
+            "identity",
+            "version",
             "notification",
             "empty_tools",
             "tools",
@@ -608,6 +610,9 @@ mod tests {
         }
         assert!(bearer(&"x".repeat(16_385)).is_err());
         assert!(bearer(SECRET)?.is_sensitive());
+        for malformed in ["no.jwt", "a..b", "a.b.", "a.b.c?", "a.b.c.d"] {
+            assert!(corrupted_signature(&bearer(malformed)?).is_err());
+        }
         Ok(())
     }
 
