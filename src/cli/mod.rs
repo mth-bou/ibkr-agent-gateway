@@ -594,25 +594,29 @@ pub enum SidecarCommand {
         #[arg(long)]
         settings: std::path::PathBuf,
     },
-    /// Sidecar identity commands.
+    /// Simulate sidecar identities locally.
+    #[command(hide = true)]
     Identity {
         /// Identity subcommand.
         #[command(subcommand)]
         command: SidecarIdentityCommand,
     },
-    /// Sidecar pairing commands.
+    /// Preview pairing records locally. Use sidecar revoke for active pairings.
+    #[command(hide = true)]
     Pairing {
         /// Pairing subcommand.
         #[command(subcommand)]
         command: SidecarPairingCommand,
     },
-    /// Sidecar relay session commands.
+    /// Simulate sidecar sessions locally.
+    #[command(hide = true)]
     Session {
         /// Session subcommand.
         #[command(subcommand)]
         command: SidecarSessionCommand,
     },
-    /// Sidecar relay request commands.
+    /// Validate simulated relay requests locally.
+    #[command(hide = true)]
     Relay {
         /// Relay subcommand.
         #[command(subcommand)]
@@ -623,7 +627,7 @@ pub enum SidecarCommand {
 /// Sidecar identity commands.
 #[derive(Debug, Subcommand)]
 pub enum SidecarIdentityCommand {
-    /// Create a sidecar identity.
+    /// Simulate a sidecar identity without registering it.
     Create {
         /// Display name.
         #[arg(long)]
@@ -637,7 +641,7 @@ pub enum SidecarIdentityCommand {
 /// Sidecar pairing commands.
 #[derive(Debug, Subcommand)]
 pub enum SidecarPairingCommand {
-    /// Create an explicit sidecar pairing record.
+    /// Simulate a pairing record without binding a relay.
     Create {
         /// Remote gateway instance id.
         #[arg(long)]
@@ -652,7 +656,7 @@ pub enum SidecarPairingCommand {
         #[arg(long, default_value_t = 300)]
         ttl_seconds: i64,
     },
-    /// Revoke a sidecar pairing record.
+    /// Unsupported. Use sidecar revoke --settings <RELAY_SETTINGS> on the relay host.
     Revoke {
         /// Pairing id.
         #[arg(long)]
@@ -663,7 +667,7 @@ pub enum SidecarPairingCommand {
 /// Sidecar relay session commands.
 #[derive(Debug, Subcommand)]
 pub enum SidecarSessionCommand {
-    /// Create a relay session record after explicit pairing.
+    /// Simulate session data without connecting to a relay.
     Create {
         /// Remote gateway instance id.
         #[arg(long)]
@@ -680,7 +684,7 @@ pub enum SidecarSessionCommand {
 /// Sidecar relay commands.
 #[derive(Debug, Subcommand)]
 pub enum SidecarRelayCommand {
-    /// Validate a relay request and return the sanitized forwarded request.
+    /// Simulate request validation without forwarding the request.
     Accept {
         /// Remote gateway instance id.
         #[arg(long)]
@@ -783,7 +787,10 @@ async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayE
     // MCP performs recovery only when starting a server, after checking transport flags.
     if !matches!(
         cli.command,
-        Command::KillSwitch { .. } | Command::Doctor | Command::Mcp { .. }
+        Command::KillSwitch { .. }
+            | Command::Doctor
+            | Command::Mcp { .. }
+            | Command::Sidecar { .. }
     ) {
         runtime::recover_orders(&runtime.audit_writer, runtime.backend.as_ref()).await?;
     }

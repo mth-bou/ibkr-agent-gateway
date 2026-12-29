@@ -136,7 +136,12 @@ ibkr-agent sidecar revoke --settings /private/relay-server.yaml
 
 Revocation invalidates in-flight results and survives restart. There is no
 unrevoke command. A replacement needs a new identity and rotated credentials.
-The legacy `sidecar pairing revoke` only prints a local record.
+
+Legacy `sidecar identity create`, `pairing create`, `session create` and
+`relay accept` commands simulate records locally. Their JSON output includes
+`"simulation": true`. They cannot bind a relay or forward requests. The legacy
+`sidecar pairing revoke` exits with an error and points to the durable command
+above.
 
 ## Local evidence and remaining qualification
 

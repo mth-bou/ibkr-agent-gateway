@@ -1,21 +1,43 @@
-//! Sidecar identity and pairing commands.
+//! Sidecar network roles and legacy local simulations.
 
 use crate::cli::output::print_output;
 use crate::internal::domain::{ErrorCode, GatewayError, LocalUserId};
 use crate::internal::sidecar::{SidecarId, SidecarIdentity, create_pairing, create_relay_session};
 use time::OffsetDateTime;
 
-/// Creates a sidecar identity record.
+fn print_simulation<T: serde::Serialize>(
+    json: bool,
+    operation: &str,
+    record: &T,
+) -> Result<(), GatewayError> {
+    #[derive(serde::Serialize)]
+    struct Simulation<'a, T> {
+        simulation: bool,
+        #[serde(flatten)]
+        record: &'a T,
+    }
+
+    print_output(
+        json,
+        &format!("Local simulation of {operation} (no relay contacted)"),
+        &Simulation {
+            simulation: true,
+            record,
+        },
+    )
+}
+
+/// Simulates a sidecar identity record.
 pub fn identity_create(
     display_name: Option<String>,
     public_key: &str,
     json: bool,
 ) -> Result<(), GatewayError> {
     let identity = SidecarIdentity::new(public_key.to_string(), display_name)?;
-    print_output(json, "sidecar identity created", &identity)
+    print_simulation(json, "sidecar identity creation", &identity)
 }
 
-/// Creates a pairing record.
+/// Simulates a pairing record.
 pub fn pairing_create(
     remote_instance_id: &str,
     sidecar_id: &str,
@@ -31,40 +53,22 @@ pub fn pairing_create(
             Some("Provide --user-id".to_string()),
         ));
     };
-    let Some(sidecar_id) = SidecarId::from_string(sidecar_id) else {
-        return Err(GatewayError::new(
-            ErrorCode::ConfigInvalid,
-            "Sidecar id is required for sidecar pairing",
-            false,
-            Some("Provide --sidecar-id".to_string()),
-        ));
-    };
-
+    let sidecar_id = parse_sidecar_id(sidecar_id)?;
     let pairing = create_pairing(remote_instance_id, sidecar_id, user_id, ttl_seconds);
-    print_output(json, "sidecar pairing created", &pairing)
+    print_simulation(json, "sidecar pairing", &pairing)
 }
 
-/// Revokes a pairing record by id.
-pub fn pairing_revoke(pairing_id: &str, json: bool) -> Result<(), GatewayError> {
-    if pairing_id.trim().is_empty() {
-        return Err(GatewayError::new(
-            ErrorCode::ConfigInvalid,
-            "Pairing id is required",
-            false,
-            Some("Provide --pairing-id".to_string()),
-        ));
-    }
-    print_output(
-        json,
-        "sidecar pairing revoked",
-        &serde_json::json!({
-            "pairing_id": pairing_id,
-            "status": "revoked"
-        }),
-    )
+/// A pairing id cannot identify the relay database to revoke.
+pub fn pairing_revoke(_pairing_id: &str, _json: bool) -> Result<(), GatewayError> {
+    Err(GatewayError::new(
+        ErrorCode::ConfigInvalid,
+        "No pairing was revoked. Local pairing records cannot change the active relay",
+        false,
+        Some("On the relay host run ibkr-agent sidecar revoke --settings <RELAY_SETTINGS>".into()),
+    ))
 }
 
-/// Creates a relay session record.
+/// Simulates a relay session record.
 pub fn session_create(
     remote_instance_id: &str,
     sidecar_id: &str,
@@ -73,7 +77,7 @@ pub fn session_create(
 ) -> Result<(), GatewayError> {
     let sidecar_id = parse_sidecar_id(sidecar_id)?;
     let session = create_relay_session(sidecar_id, remote_instance_id, ttl_seconds);
-    print_output(json, "sidecar relay session created", &session)
+    print_simulation(json, "sidecar session creation", &session)
 }
 
 /// Validates a relay request and returns the sanitized forwarded request.
@@ -103,7 +107,7 @@ pub fn relay_accept(
         &payload,
         OffsetDateTime::now_utc(),
     )?;
-    print_output(json, "sidecar relay request accepted", &accepted)
+    print_simulation(json, "sidecar request validation", &accepted)
 }
 
 fn parse_sidecar_id(sidecar_id: &str) -> Result<SidecarId, GatewayError> {
