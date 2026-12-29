@@ -151,7 +151,7 @@ async fn tools_call_validates_schema_before_preview_side_effects()
         ("unknown_flag", json!(true)),
         ("quantity", json!(1)),
         ("limit_price", json!(100)),
-        ("time_in_force", json!("gtc")),
+        ("time_in_force", json!("ioc")),
         ("quantity", json!("abc")),
     ] {
         let mut args = base.clone();
