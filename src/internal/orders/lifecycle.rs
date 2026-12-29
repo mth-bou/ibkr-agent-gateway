@@ -38,10 +38,7 @@ impl PaperOrderLifecycleStatus {
             Some("filled") => Self::Filled,
             Some("cancelled" | "canceled") => Self::Cancelled,
             Some("rejected" | "refused" | "inactive") => Self::Refused,
-            Some("submitted" | "presubmitted" | "open" | "localcandidate") | None => {
-                Self::Submitted
-            }
-            Some(_) => Self::Submitted,
+            Some(_) | None => Self::Submitted,
         }
     }
 
@@ -135,7 +132,7 @@ impl LiveOrderLifecycleStatus {
     pub fn from_submit_receipt_status(broker_status: Option<&str>) -> Self {
         match broker_status.map(normalize_broker_status).as_deref() {
             Some("filled") => Self::Filled,
-            Some("cancelled" | "canceled" | "apicancelled") => Self::Cancelled,
+            Some("cancelled" | "canceled") => Self::Cancelled,
             Some("rejected" | "refused" | "inactive") => Self::Refused,
             Some(_) | None => Self::Submitted,
         }
@@ -183,11 +180,15 @@ impl LiveOrderLifecycleStatus {
 }
 
 fn normalize_broker_status(status: &str) -> String {
-    status
+    let normalized: String = status
         .chars()
         .filter(|character| !matches!(character, '_' | '-' | ' '))
         .flat_map(char::to_lowercase)
-        .collect()
+        .collect();
+    match normalized.as_str() {
+        "apicancelled" => "cancelled".into(),
+        _ => normalized,
+    }
 }
 
 /// Live execution correlation without raw broker payloads.
@@ -219,4 +220,69 @@ pub struct LiveOrderLifecycleRecord {
     /// Last update timestamp.
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LiveOrderLifecycleStatus as Live, PaperOrderLifecycleStatus as Paper};
+
+    #[test]
+    fn unrecognized_receipts_depend_on_writer_acceptance() {
+        for status in [None, Some("unrecognized")] {
+            assert_eq!(Paper::from_submit_receipt_status(status), Paper::Submitted);
+            assert_eq!(Live::from_submit_receipt_status(status), Live::Submitted);
+            assert_eq!(Paper::from_modify_receipt_status(status, true), Paper::Open);
+            assert_eq!(Live::from_modify_receipt_status(status, true), Live::Open);
+            assert_eq!(
+                Paper::from_modify_receipt_status(status, false),
+                Paper::Refused
+            );
+            assert_eq!(
+                Live::from_modify_receipt_status(status, false),
+                Live::Refused
+            );
+            assert_eq!(
+                Paper::from_cancel_receipt_status(status, true),
+                Paper::PendingCancel
+            );
+            assert_eq!(
+                Live::from_cancel_receipt_status(status, true),
+                Live::PendingCancel
+            );
+            assert_eq!(
+                Paper::from_cancel_receipt_status(status, false),
+                Paper::Refused
+            );
+            assert_eq!(
+                Live::from_cancel_receipt_status(status, false),
+                Live::Refused
+            );
+        }
+    }
+
+    #[test]
+    fn api_cancelled_is_terminal_for_every_writer_operation() {
+        for status in [Some("ApiCancelled"), Some("API_Cancelled")] {
+            assert_eq!(Paper::from_submit_receipt_status(status), Paper::Cancelled);
+            assert_eq!(Live::from_submit_receipt_status(status), Live::Cancelled);
+            for accepted in [false, true] {
+                assert_eq!(
+                    Paper::from_cancel_receipt_status(status, accepted),
+                    Paper::Cancelled
+                );
+                assert_eq!(
+                    Paper::from_modify_receipt_status(status, accepted),
+                    Paper::Cancelled
+                );
+                assert_eq!(
+                    Live::from_cancel_receipt_status(status, accepted),
+                    Live::Cancelled
+                );
+                assert_eq!(
+                    Live::from_modify_receipt_status(status, accepted),
+                    Live::Cancelled
+                );
+            }
+        }
+    }
 }
