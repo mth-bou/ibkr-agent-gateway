@@ -113,6 +113,27 @@ fn daemon_requires_a_valid_loopback_client_portal_url() -> Result<(), Box<dyn st
     Ok(())
 }
 #[tokio::test]
+async fn unavailable_session_records_a_failed_read_with_the_original_request_id()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::internal::audit::{AuditResultStatus, AuditTailRequest};
+    let h = hub().await?;
+    assert!(h.dispatch(ReadRequest::ListAccounts {}).await.is_err());
+    let events = h
+        .audit
+        .tail_verified(AuditTailRequest::new(8))
+        .await?
+        .events;
+    assert_eq!(events.len(), 2);
+    let failed = &events[0].event;
+    let called = &events[1].event;
+    assert_eq!(failed.request_id, called.request_id);
+    assert_eq!(called.result_status, AuditResultStatus::Called);
+    assert_eq!(failed.result_status, AuditResultStatus::Failed);
+    assert_eq!(failed.error_code, Some(ErrorCode::SidecarUnavailable));
+    Ok(())
+}
+
+#[tokio::test]
 async fn relay_is_disconnected_until_bound_and_cannot_authenticate_with_same_role_key()
 -> Result<(), Box<dyn std::error::Error>> {
     let h = hub().await?;
@@ -237,7 +258,7 @@ async fn request_response_is_bound_once_redacted_and_audited()
     );
     assert_eq!(
         events[2].event.event_type,
-        super::AuditEventType::ToolCalled
+        crate::internal::audit::AuditEventType::ToolCalled
     );
     assert_eq!(events[2].event.request_id, events[0].event.request_id);
     Ok(())

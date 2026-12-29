@@ -1,9 +1,11 @@
 //! Bounded authenticated rendezvous service for one explicitly paired sidecar.
 use super::{config::RelaySettings, http::MAX_BODY, protocol::*, store::PairingStore};
 use crate::internal::{
-    audit::{AuditEventType, AuditHmacKey, AuditResultStatus, SqliteAuditWriter},
+    audit::{AuditHmacKey, AuditResultStatus, SqliteAuditWriter},
     domain::GatewayError,
-    sidecar::{build_forwarded_broker_request, build_sidecar_relay_audit_event},
+    sidecar::{
+        ForwardedBrokerRequest, build_forwarded_broker_request, build_sidecar_relay_audit_event,
+    },
 };
 use axum::{
     Json, Router,
@@ -232,16 +234,24 @@ impl RelayHub {
         let payload = serde_json::to_value(&request).map_err(|_| super::invalid())?;
         let forwarded =
             build_forwarded_broker_request("sidecar_read", "ibkr:sidecar:relay", &payload)?;
-        let mut event = build_sidecar_relay_audit_event(
+        let event = build_sidecar_relay_audit_event(
             &forwarded,
             &self.settings.remote_instance_id,
-            AuditResultStatus::Completed,
+            AuditResultStatus::Called,
             None,
         );
-        event.event_type = AuditEventType::ToolCalled;
         self.audit.append(&event).await?;
-        let (sender, receiver) = oneshot::channel();
         let id = forwarded.request_id.as_uuid().to_string();
+        let outcome = self.dispatch_bound(id, request).await;
+        self.record_outcome(&forwarded, outcome).await
+    }
+
+    async fn dispatch_bound(
+        &self,
+        id: String,
+        request: ReadRequest,
+    ) -> Result<Value, GatewayError> {
+        let (sender, receiver) = oneshot::channel();
         let binding = {
             let mut state = self.state.lock().await;
             let binding = SessionProof {
@@ -287,8 +297,16 @@ impl RelayHub {
             let mut state = self.state.lock().await;
             self.available(&mut state, Some(&binding))?;
         }
+        outcome
+    }
+
+    async fn record_outcome(
+        &self,
+        forwarded: &ForwardedBrokerRequest,
+        outcome: Result<Value, GatewayError>,
+    ) -> Result<Value, GatewayError> {
         let event = build_sidecar_relay_audit_event(
-            &forwarded,
+            forwarded,
             &self.settings.remote_instance_id,
             if outcome.is_ok() {
                 AuditResultStatus::Completed
@@ -406,13 +424,12 @@ async fn endpoint(State(hub): State<Arc<RelayHub>>, request: Request) -> Respons
     let heartbeat = path == "/v1/renew";
     let poll = path == "/v1/poll";
     if !heartbeat && !poll {
-        let mut event = build_sidecar_relay_audit_event(
+        let event = build_sidecar_relay_audit_event(
             &forwarded,
             &hub.settings.remote_instance_id,
-            AuditResultStatus::Completed,
+            AuditResultStatus::Called,
             None,
         );
-        event.event_type = AuditEventType::ToolCalled;
         if let Err(error) = hub.audit.append(&event).await {
             return response::<Value>(Err(error));
         }
@@ -423,20 +440,7 @@ async fn endpoint(State(hub): State<Arc<RelayHub>>, request: Request) -> Respons
     {
         return response(outcome);
     }
-    let event = build_sidecar_relay_audit_event(
-        &forwarded,
-        &hub.settings.remote_instance_id,
-        if outcome.is_ok() {
-            AuditResultStatus::Completed
-        } else {
-            AuditResultStatus::Failed
-        },
-        outcome.as_ref().err().map(|e| e.code),
-    );
-    if let Err(error) = hub.audit.append(&event).await {
-        return response::<Value>(Err(error));
-    }
-    response(outcome)
+    response(hub.record_outcome(&forwarded, outcome).await)
 }
 /// Builds the private relay router; TLS termination must expose it only over HTTPS.
 pub fn router(hub: Arc<RelayHub>) -> Router {

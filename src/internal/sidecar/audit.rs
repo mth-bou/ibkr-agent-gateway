@@ -25,6 +25,7 @@ pub fn build_sidecar_relay_audit_event(
     AuditEvent {
         event_id: AuditEventId::new(),
         event_type: match status {
+            AuditResultStatus::Called => AuditEventType::ToolCalled,
             AuditResultStatus::Completed => AuditEventType::SidecarRelayForwarded,
             _ => AuditEventType::SidecarRelayFailed,
         },
@@ -36,7 +37,7 @@ pub fn build_sidecar_relay_audit_event(
         tool_name: Some(request.tool_name.clone()),
         scopes: vec![request.scope.clone()],
         decision: match status {
-            AuditResultStatus::Completed => AuditDecision::Allow,
+            AuditResultStatus::Called | AuditResultStatus::Completed => AuditDecision::Allow,
             AuditResultStatus::DeniedScope | AuditResultStatus::DeniedAuth => AuditDecision::Deny,
             _ => AuditDecision::Refuse,
         },
