@@ -1,6 +1,8 @@
 //! SQLite append-only audit persistence.
 
 mod approvals;
+#[cfg(test)]
+mod failure_tests;
 mod recent;
 mod resolution;
 mod schema;
