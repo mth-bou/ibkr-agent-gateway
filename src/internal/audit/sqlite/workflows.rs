@@ -160,39 +160,8 @@ impl SqliteAuditWriter {
         {
             return Err(crate::internal::audit::state_backup::quarantine_error());
         }
-        for approval in approvals {
-            let row = query("SELECT status, expires_at, account_id_hash FROM approval_records WHERE approval_id = ?1")
-                .bind(approval.approval_id.as_uuid().to_string()).fetch_optional(&mut *tx).await
-                .audit_context("load approval for reservation")?;
-            let Some(row) = row else {
-                return Err(approval_reservation_error());
-            };
-            let status: String = row
-                .try_get("status")
-                .audit_context("decode approval status")?;
-            let expires_at: i64 = row
-                .try_get("expires_at")
-                .audit_context("decode approval expiry")?;
-            let account_hash: String = row
-                .try_get("account_id_hash")
-                .audit_context("decode approval account")?;
-            if status != "approved"
-                || expires_at <= now
-                || account_hash
-                    != self
-                        .audit_hmac_key
-                        .compute_account_id_hash(approval.account_id.as_str())?
-                        .as_str()
-            {
-                return Err(approval_reservation_error());
-            }
-            let inserted = query("INSERT OR IGNORE INTO approval_reservations (approval_id, idempotency_key, reserved_at) VALUES (?1, ?2, ?3)")
-                .bind(approval.approval_id.as_uuid().to_string()).bind(idempotency_key.as_str()).bind(now)
-                .execute(&mut *tx).await.audit_context("reserve one-use approval")?;
-            if inserted.rows_affected() != 1 {
-                return Err(approval_reservation_error());
-            }
-        }
+        self.reserve_approvals(&mut tx, idempotency_key, approvals, now)
+            .await?;
         // An unknown submit/modify owns the exposure budget. Cancellations
         // still need their own idempotency key and all of the live gates.
         if let Some(context) = recovery_context
@@ -232,6 +201,49 @@ impl SqliteAuditWriter {
         tx.commit()
             .await
             .audit_context("commit approval reservation")?;
+        Ok(())
+    }
+
+    async fn reserve_approvals(
+        &self,
+        tx: &mut sqlx_sqlite::SqliteConnection,
+        idempotency_key: &IdempotencyKey,
+        approvals: &[ApprovalRecord],
+        now: i64,
+    ) -> Result<(), GatewayError> {
+        for approval in approvals {
+            let row = query("SELECT status, expires_at, account_id_hash FROM approval_records WHERE approval_id = ?1 AND preview_id = ?2")
+                .bind(approval.approval_id.as_uuid().to_string()).bind(approval.preview_id.as_uuid().to_string()).fetch_optional(&mut *tx).await
+                .audit_context("load approval for reservation")?;
+            let Some(row) = row else {
+                return Err(approval_reservation_error());
+            };
+            let status: String = row
+                .try_get("status")
+                .audit_context("decode approval status")?;
+            let expires_at: i64 = row
+                .try_get("expires_at")
+                .audit_context("decode approval expiry")?;
+            let account_hash: String = row
+                .try_get("account_id_hash")
+                .audit_context("decode approval account")?;
+            if status != "approved"
+                || expires_at <= now
+                || account_hash
+                    != self
+                        .audit_hmac_key
+                        .compute_account_id_hash(approval.account_id.as_str())?
+                        .as_str()
+            {
+                return Err(approval_reservation_error());
+            }
+            let inserted = query("INSERT OR IGNORE INTO approval_reservations (approval_id, idempotency_key, reserved_at) VALUES (?1, ?2, ?3)")
+                .bind(approval.approval_id.as_uuid().to_string()).bind(idempotency_key.as_str()).bind(now)
+                .execute(&mut *tx).await.audit_context("reserve one-use approval")?;
+            if inserted.rows_affected() != 1 {
+                return Err(approval_reservation_error());
+            }
+        }
         Ok(())
     }
 
@@ -417,7 +429,6 @@ impl SqliteAuditWriter {
         approvals: &[ApprovalRecord],
     ) -> Result<(), GatewayError> {
         let payload_json = serialize_audit_payload(payload, "serialize idempotency payload")?;
-        let result_hash = sha256_hex(payload_json.as_bytes());
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -426,16 +437,16 @@ impl SqliteAuditWriter {
 
         // SQLx queues rollback on Drop. Wait for it before reporting failure so
         // another connection can immediately inspect or recover the reservation.
-        let result = Self::persist_order_completion(
-            &mut tx,
-            idempotency_key,
-            request_hash,
-            &payload_json,
-            &result_hash,
-            live_lifecycle,
-            approvals,
-        )
-        .await;
+        let result = self
+            .persist_order_completion(
+                &mut tx,
+                idempotency_key,
+                request_hash,
+                &payload_json,
+                live_lifecycle,
+                approvals,
+            )
+            .await;
 
         match result {
             Ok(()) => tx
@@ -452,14 +463,15 @@ impl SqliteAuditWriter {
     }
 
     async fn persist_order_completion(
+        &self,
         tx: &mut sqlx_sqlite::SqliteConnection,
         idempotency_key: &IdempotencyKey,
         request_hash: &str,
         payload_json: &str,
-        result_hash: &str,
         live_lifecycle: Option<&LiveOrderLifecycleRecord>,
         approvals: &[ApprovalRecord],
     ) -> Result<(), GatewayError> {
+        let result_hash = sha256_hex(payload_json.as_bytes());
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let row = query(
             "SELECT request_hash, status, payload_json FROM order_idempotency_records WHERE idempotency_key = ?1",
@@ -523,6 +535,10 @@ impl SqliteAuditWriter {
             .await
             .audit_context("complete order idempotency record")?;
         } else {
+            // SDK callers can persist a fresh receipt in a single transaction.
+            // Claim any approvals here as well, never from another pending writer.
+            self.reserve_approvals(tx, idempotency_key, approvals, now)
+                .await?;
             query(
                 "INSERT INTO order_idempotency_records
                  (idempotency_key, request_hash, result_hash, created_at, payload_json,

@@ -752,6 +752,19 @@ async fn completion_requires_all_and_only_the_approvals_held_by_the_workflow() -
     writer
         .insert_order_pending_with_approvals(&key, "request", None, reserved)
         .await?;
+    let fresh = IdempotencyKey::new("other-receipt")?;
+    assert_error(
+        writer
+            .complete_order_workflow(&fresh, "request", &json!({}), reserved)
+            .await,
+        ErrorCode::ApprovalConsumed,
+    );
+    assert!(
+        writer
+            .replay_order_idempotency(&fresh, "request")
+            .await?
+            .is_none()
+    );
     for wrong in [&[][..], std::slice::from_ref(&other)] {
         assert_error(
             writer
