@@ -412,13 +412,13 @@ impl StdioToolRuntime<'_> {
 }
 
 async fn handle_stdio_request(runtime: &StdioToolRuntime<'_>, request: &Value) -> Option<Value> {
-    let id = request.get("id").cloned().unwrap_or(Value::Null);
     if !valid_jsonrpc_request(request) {
         return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request"));
     }
-    let Some(method) = request.get("method").and_then(Value::as_str) else {
-        return Some(jsonrpc_error(id, -32600, "Invalid Request"));
-    };
+    // Only validated notifications can omit the id. Even unfamiliar
+    // notifications must not generate a JSON-RPC response.
+    let id = request.get("id")?.clone();
+    let method = request.get("method")?.as_str()?;
 
     match method {
         "initialize" => {
@@ -444,7 +444,6 @@ async fn handle_stdio_request(runtime: &StdioToolRuntime<'_>, request: &Value) -
             ))
         }
         "ping" => Some(jsonrpc_result(id, json!({}))),
-        "notifications/initialized" => None,
         "tools/list" => Some(jsonrpc_result(
             id,
             json!({

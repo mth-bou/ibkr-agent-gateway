@@ -281,13 +281,22 @@ async fn real_http_wire_authenticates_dispatches_and_returns_empty_notification_
         let response=raw_exchange(address,format!("POST /mcp HTTP/1.1\r\nAuthorization: Bearer synthetic-invalid-token\r\nContent-Length: {}\r\n\r\n{body}",body.len()).into_bytes()).await?;
         assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 401"));
         assert!(!String::from_utf8_lossy(&response).contains("synthetic-invalid-token"));
-        let body = json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string();
-        let response=raw_exchange(address,format!("POST /mcp HTTP/1.1\r\nAuthorization: {authorization}\r\nContent-Length: {}\r\n\r\n{body}",body.len()).into_bytes()).await?;
-        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 202"));
-        assert_eq!(
-            response.len(),
-            find_header_end(&response).ok_or("headers")? + 4
-        );
+        for body in [
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}),
+        ] {
+            let body = body.to_string();
+            let request = format!(
+                "POST /mcp HTTP/1.1\r\nAuthorization: {authorization}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let response = raw_exchange(address, request.into_bytes()).await?;
+            assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 202"));
+            assert_eq!(
+                response.len(),
+                find_header_end(&response).ok_or("headers")? + 4
+            );
+        }
         Ok::<(), Box<dyn std::error::Error>>(())
     };
     tokio::select! {

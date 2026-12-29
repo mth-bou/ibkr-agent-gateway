@@ -309,21 +309,35 @@ async fn tools_list_advertises_preview_when_scope_is_enabled() -> Result<(), Gat
 }
 
 #[tokio::test]
-async fn initialized_notification_has_no_stdio_response() -> Result<(), GatewayError> {
+async fn valid_notifications_have_no_stdio_response() -> Result<(), GatewayError> {
     let writer = test_writer().await?;
     let backend = fake_backend();
     let scopes = ScopeSet::read_only([HEALTH_READ])?;
-    let response = stdio_request(
+    for method in [
+        "notifications/initialized",
+        "notifications/cancelled",
+        "notifications/progress",
+        "notifications/custom",
+    ] {
+        let response = stdio_request(
+            &backend,
+            &writer,
+            &scopes,
+            &json!({"jsonrpc":"2.0","method":method,"params":{"requestId":1}}),
+        )
+        .await;
+        assert!(response.is_none(), "{method} returned {response:?}");
+    }
+    let invalid = stdio_request(
         &backend,
         &writer,
         &scopes,
-        &json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized"
-        }),
+        &json!({"jsonrpc":"2.0","id":9,"method":"notifications/cancelled"}),
     )
     .await;
-
-    assert!(response.is_none());
+    assert_eq!(
+        invalid.map(|value| value["error"]["code"].clone()),
+        Some(json!(-32600))
+    );
     Ok(())
 }
