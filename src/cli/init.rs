@@ -1,5 +1,6 @@
 //! Create a private, standalone gateway configuration and client fragments.
 mod clients;
+mod remote;
 
 use super::profile::{CONFIG_FILE, Profile, default_directory};
 use crate::internal::{
@@ -51,6 +52,8 @@ pub struct InitOptions {
     /// Explicit DU account allowlist for the Client Portal paper profile.
     #[arg(long)]
     paper_account: Option<String>,
+    #[command(flatten)]
+    remote: remote::RemoteOptions,
     /// Use defaults for omitted values even on an interactive terminal.
     #[arg(long)]
     non_interactive: bool,
@@ -134,6 +137,9 @@ impl InitOptions {
         }
         if self.client.is_none() {
             self.client = Some(prompt(input, output, "Client")?);
+        }
+        if self.client == Some(Client::Remote) {
+            self.remote.interactive(input, output)?;
         }
         if self.backend == Some(Backend::ClientPortal) {
             if self.ca_file.is_none() {
@@ -271,7 +277,11 @@ pub(super) fn run(mut options: InitOptions, json: bool) -> Result<(), GatewayErr
     }
     let profile = options.profile.unwrap_or_default();
     let backend = options.backend.unwrap_or_default();
-    let config = options.configuration(&directory, profile, backend)?;
+    let mut config = options.configuration(&directory, profile, backend)?;
+    let client = options.client.unwrap_or_default();
+    options
+        .remote
+        .configure(&mut config, &directory, client, profile)?;
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
@@ -284,7 +294,17 @@ pub(super) fn run(mut options: InitOptions, json: bool) -> Result<(), GatewayErr
     ))?;
     write_private(&directory.join(".gitignore"), b"*\n")?;
     write_key(&directory.join("audit.key"))?;
-    let files = clients::write_clients(&directory, &options, profile, backend)?;
+    let (files, instructions) = if client == Client::Remote {
+        (
+            remote::write_clients(&directory, &config["remote_mcp"])?,
+            "Keep both key files private. Configure HTTPS and OAuth before serving with --transport http --enable-remote-mcp.",
+        )
+    } else {
+        (
+            clients::write_clients(&directory, client, profile, backend)?,
+            "Merge the chosen client entry into your settings and restart the client. Keep audit.key private.",
+        )
+    };
     // Publish the entry point last, once the key and client fragments are durable.
     write_private(
         &directory.join(CONFIG_FILE),
@@ -312,7 +332,7 @@ pub(super) fn run(mut options: InitOptions, json: bool) -> Result<(), GatewayErr
         }
     };
     let summary = format!(
-        "Created {mode} profile in the {} directory.\n{access}\nClient files: {}\nNext: {next}\nMerge the chosen client entry into your settings and restart the client. Keep audit.key private.",
+        "Created {mode} profile in the {} directory.\n{access}\nClient files: {}\nNext: {next}\n{instructions}",
         if options.directory.is_some() {
             "selected"
         } else {
@@ -355,6 +375,25 @@ mod tests {
         assert_eq!(options.profile, Some(Profile::Paper));
         assert_eq!(options.paper_account.as_deref(), Some("DU1234567"));
         assert_eq!(options.ca_file.as_deref(), Some(Path::new("ca.pem")));
+        Ok(())
+    }
+
+    #[test]
+    fn remote_setup_only_prompts_for_missing_urls() -> Result<(), GatewayError> {
+        let mut options = InitOptions::default();
+        options.interactive(
+            &mut &b"fake\nresearch\nremote\nhttps://host/mcp\nhttps://issuer/\nhttps://issuer/keys\n"[..],
+            &mut io::sink(),
+        )?;
+        let mut config = json!({});
+        options.remote.configure(
+            &mut config,
+            Path::new("."),
+            Client::Remote,
+            Profile::Research,
+        )?;
+        assert_eq!(config["remote_mcp"]["issuer"], "https://issuer/");
+        options.interactive(&mut io::empty(), &mut io::sink())?;
         Ok(())
     }
 

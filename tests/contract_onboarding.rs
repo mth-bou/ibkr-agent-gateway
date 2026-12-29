@@ -290,3 +290,97 @@ fn invalid_broker_settings_leave_no_profile_or_secret() -> TestResult {
     }
     Ok(())
 }
+
+const REMOTE: &[&str] = &[
+    "--remote-url",
+    "https://gateway.example.com/mcp",
+    "--issuer",
+    "https://issuer.example.com/",
+    "--jwks-url",
+    "https://issuer.example.com/keys",
+];
+
+#[test]
+fn remote_setup_separates_keys_and_does_not_grant_broker_writes_or_start_http() -> TestResult {
+    for profile in ["read-only", "research"] {
+        let home = Home::new()?;
+        let flags = ["init", "--client", "remote", "--profile", profile];
+        let report = home.run(&[&flags[..], REMOTE].concat(), true)?;
+        assert_eq!(
+            report["client_files"],
+            json!(["cursor-remote-oauth.json", "remote.json"])
+        );
+        let dir = home.directory();
+        let config = read_json(&dir.join("gateway.json"))?;
+        let remote = &config["remote_mcp"];
+        let cursor = read_json(&dir.join("cursor-remote-oauth.json"))?;
+        let generic = read_json(&dir.join("remote.json"))?;
+        assert_eq!(remote["bind_address"], "127.0.0.1:8080");
+        assert_eq!(remote["audiences"], json!([REMOTE[1]]));
+        assert_eq!(generic["url"], REMOTE[1]);
+        assert_eq!(generic["scopes"], remote["allowed_scopes"]);
+        let entry = &cursor["mcpServers"]["ibkr-agent-gateway-remote"];
+        assert_eq!(entry["url"], generic["url"]);
+        assert_eq!(entry["auth"]["scopes"], generic["scopes"]);
+        assert_eq!(
+            entry["auth"]["CLIENT_ID"],
+            "${env:IBKR_MCP_OAUTH_CLIENT_ID}"
+        );
+        let audit = fs::read_to_string(dir.join("audit.key"))?;
+        let token = fs::read_to_string(dir.join("token.key"))?;
+        assert!(audit != token && token.len() >= 64);
+        for value in [report, config, cursor, generic] {
+            let text = value.to_string();
+            assert!(!text.contains(&token) && !text.contains(&audit));
+        }
+        let doctor = home.run(&["doctor"], true)?;
+        assert_eq!(doctor["remote_oauth"], "configured");
+        assert_eq!(doctor["remote_deployment"], "not_tested");
+        let args = [
+            "--config",
+            ".ibkr-agent/gateway.json",
+            "mcp",
+            "serve",
+            "--transport",
+            "http",
+            "--describe",
+        ];
+        let denied = home.command(BINARY).args(args).arg("--json").output()?;
+        assert!(!denied.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&denied.stderr)?["code"],
+            "CONFIG_REMOTE_MCP_FORBIDDEN"
+        );
+        let summary = home.run(&[&args[..], &["--enable-remote-mcp"]].concat(), true)?;
+        assert_eq!(summary["tool_count"], doctor["stdio_tools"]);
+        let names = summary["tools"].to_string();
+        assert_eq!(names.contains("preview"), profile == "research");
+        assert!(
+            !names.contains("submit") && !names.contains("simulate") && !names.contains("approval")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_remote_settings_are_rejected_before_profile_creation() -> TestResult {
+    let home = Home::new()?;
+    let init = &["init", "--client", "remote"][..];
+    for (index, replacement) in [
+        (1, "https://gateway.example.com/invalid"),
+        (1, "http://host/mcp"),
+        (3, "https://user:credential@host"),
+        (5, "https://host/jwks?key=credential"),
+        (5, "https://host/jwks#credential"),
+    ] {
+        let mut flags = REMOTE.to_vec();
+        flags[index] = replacement;
+        let error = home.run(&[init, &flags].concat(), false)?;
+        assert!(!error.to_string().contains("credential"));
+    }
+    home.run(init, false)?;
+    home.run(&[&["init"][..], REMOTE].concat(), false)?;
+    home.run(&[init, REMOTE, &["--profile", "paper"]].concat(), false)?;
+    assert!(!home.directory().exists());
+    Ok(())
+}

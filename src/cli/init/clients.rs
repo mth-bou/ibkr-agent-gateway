@@ -1,5 +1,5 @@
 //! Emit standalone client fragments. Never edit a user's existing client settings.
-use super::{Backend, InitOptions, Profile, invalid, write_private};
+use super::{Backend, Profile, invalid, write_private};
 use crate::internal::domain::GatewayError;
 use clap::ValueEnum;
 use serde_json::{Value, json};
@@ -17,11 +17,13 @@ pub enum Client {
     VsCode,
     Codex,
     Generic,
+    /// Prepare an HTTPS/OAuth endpoint with restricted read or research scopes.
+    Remote,
 }
 
 pub(super) fn write_clients(
     directory: &Path,
-    options: &InitOptions,
+    selected: Client,
     profile: Profile,
     backend: Backend,
 ) -> Result<Vec<&'static str>, GatewayError> {
@@ -43,10 +45,11 @@ pub(super) fn write_clients(
         }
     }
     let entry = json!({"command":super::utf8(&executable)?, "args":args});
-    let selected = options.client.unwrap_or_default();
     let mut files = Vec::new();
     for &client in Client::value_variants() {
-        if client == Client::All || (selected != Client::All && selected != client) {
+        if matches!(client, Client::All | Client::Remote)
+            || (selected != Client::All && selected != client)
+        {
             continue;
         }
         let (file, contents) = fragment(client, &entry)?;
@@ -92,7 +95,9 @@ fn fragment(client: Client, entry: &Value) -> Result<(&'static str, String), Gat
                 ),
             ));
         }
-        Client::All => return Err(invalid("Select an individual client format")),
+        Client::All | Client::Remote => {
+            return Err(invalid("Select an individual local client format"));
+        }
     };
     Ok((file, format!("{settings:#}\n")))
 }

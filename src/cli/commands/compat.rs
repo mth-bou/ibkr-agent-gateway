@@ -40,14 +40,7 @@ fn failure(message: &'static str) -> GatewayError {
 fn secure_url(input: &str) -> Result<Url, GatewayError> {
     Url::parse(input)
         .ok()
-        .filter(|url| {
-            url.scheme() == "https"
-                && url.host_str().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-        })
+        .filter(crate::internal::config::validation::is_https_endpoint)
         .ok_or_else(|| failure("Probe URLs must be HTTPS without credentials, query or fragment"))
 }
 
