@@ -1166,49 +1166,64 @@ async fn handle_stdio_request(runtime: &StdioToolRuntime<'_>, request: &Value) -
                     }),
                 )
             }
-            Err(error) => {
-                let message = crate::internal::audit::redaction::scrub_text(&format!(
-                    "{:?}: {}",
-                    error.code, error.message
-                ));
-                let name = request["params"]["name"]
-                    .as_str()
-                    .unwrap_or("<missing-tool-name>");
-                let empty_arguments = json!({});
-                let arguments = request["params"]
-                    .get("arguments")
-                    .unwrap_or(&empty_arguments);
-                if matches!(
-                    error.code,
-                    ErrorCode::AuditWriteFailed
-                        | ErrorCode::AuditChainInvalid
-                        | ErrorCode::OutputUnsafe
-                ) {
-                    jsonrpc_error(id, -32603, &message)
-                } else if matches!(
-                    error.code,
-                    ErrorCode::AuthMissingScope | ErrorCode::AuditReadForbidden
-                ) {
-                    jsonrpc_error(id, -32000, &message)
-                } else if runtime.find_tool(name).is_none()
-                    || crate::internal::mcp::registry::validate_tool_arguments(name, arguments)
-                        .is_err()
-                {
-                    jsonrpc_error(id, -32602, &message)
-                } else {
-                    // Valid tool invocations report execution failures as MCP results.
-                    jsonrpc_result(
-                        id,
-                        json!({"isError":true, "content":[{"type":"text", "text":message}]}),
-                    )
-                }
-            }
+            Err(failure) => tool_failure_response(id, failure),
         }),
         _ => Some(jsonrpc_error(id, -32601, "Method not found")),
     }
 }
 
-async fn call_tool(runtime: &StdioToolRuntime<'_>, request: &Value) -> Result<Value, GatewayError> {
+#[derive(Debug, thiserror::Error)]
+enum ToolFailure {
+    #[error(transparent)]
+    Gateway(#[from] GatewayError),
+    #[error(transparent)]
+    InvalidParams(GatewayError),
+}
+
+fn tool_failure_response(id: Value, failure: ToolFailure) -> Value {
+    use crate::internal::audit::redaction::{contains_secret_material, scrub_text};
+
+    let error = match failure {
+        ToolFailure::InvalidParams(error) => {
+            return jsonrpc_error(id, -32602, &scrub_text(&error.to_string()));
+        }
+        ToolFailure::Gateway(error) => error,
+    };
+    let mut message = scrub_text(&error.to_string());
+    match error.code {
+        ErrorCode::AuditWriteFailed | ErrorCode::AuditChainInvalid | ErrorCode::OutputUnsafe => {
+            return jsonrpc_error(id, -32603, &message);
+        }
+        ErrorCode::AuthMissingScope | ErrorCode::AuditReadForbidden => {
+            return jsonrpc_error(id, -32000, &message);
+        }
+        _ => {}
+    }
+    // Preserve the text fallback for clients that do not display MCP metadata.
+    let action = error
+        .user_action
+        .as_deref()
+        .filter(|text| !contains_secret_material(text));
+    if let Some(action) = action {
+        message.push('\n');
+        message.push_str(action);
+    }
+    message.push_str(if error.retryable {
+        "\nThis failure may be temporary."
+    } else {
+        "\nDo not retry the same request unchanged."
+    });
+    jsonrpc_result(
+        id,
+        json!({
+            "isError": true,
+            "content": [{"type":"text", "text":message}],
+            "_meta": {"code":error.code, "retryable":error.retryable, "user_action":action},
+        }),
+    )
+}
+
+async fn call_tool(runtime: &StdioToolRuntime<'_>, request: &Value) -> Result<Value, ToolFailure> {
     let params = request.get("params").unwrap_or(&Value::Null);
     let name = params
         .get("name")
@@ -1221,18 +1236,27 @@ async fn call_tool(runtime: &StdioToolRuntime<'_>, request: &Value) -> Result<Va
     let context = mcp_audit_context(runtime, args)?;
     // Fail closed before reads, workflow persistence, or broker writes.
     record_mcp_tool_audit(runtime.audit_writer, &context, name, scope, None).await?;
-    let result = match tool {
-        Some(_) => match crate::internal::mcp::enforce_scope(runtime.scopes, scope) {
-            Ok(()) => match crate::internal::mcp::registry::validate_tool_arguments(name, args) {
-                Ok(()) => execute_tool(runtime, name, args).await,
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error),
-        },
-        None => Err(unavailable_mcp_tool(name)),
+    let validation = tool
+        .as_ref()
+        .ok_or_else(|| unavailable_mcp_tool(name))
+        .and_then(|_| crate::internal::mcp::enforce_scope(runtime.scopes, scope))
+        .and_then(|()| registry::validate_tool_arguments(name, args));
+    let invalid_params = validation.as_ref().is_err_and(|error| {
+        matches!(
+            error.code,
+            ErrorCode::ConfigInvalid | ErrorCode::ReadonlyWriteForbidden
+        )
+    });
+    let result = match validation {
+        Ok(()) => execute_tool(runtime, name, args).await,
+        Err(error) => Err(error),
     };
     record_mcp_tool_audit(runtime.audit_writer, &context, name, scope, Some(&result)).await?;
-    result
+    result.map_err(if invalid_params {
+        ToolFailure::InvalidParams
+    } else {
+        ToolFailure::Gateway
+    })
 }
 
 fn mcp_audit_context(
@@ -2624,6 +2648,27 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn business_error_hints_never_repeat_credentials_or_local_paths() {
+        for action in [
+            "Bearer synthetic-private",
+            "/home/synthetic-private/ibkr",
+            "refresh_token synthetic-private",
+        ] {
+            let error = GatewayError::new(
+                ErrorCode::BrokerBackendUnavailable,
+                "Broker unavailable",
+                true,
+                Some(action.to_string()),
+            );
+            let response = tool_failure_response(json!(1), error.into());
+            assert_eq!(response["result"]["isError"], true);
+            assert_eq!(response["result"]["_meta"]["retryable"], true);
+            assert!(response["result"]["_meta"]["user_action"].is_null());
+            assert!(!response.to_string().contains("synthetic-private"));
+        }
+    }
+
     #[tokio::test]
     async fn mcp_distinguishes_protocol_errors_from_business_and_broker_failures()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2664,6 +2709,19 @@ mod tests {
                 &json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name, "arguments":arguments}})).await.ok_or("response")?;
             assert!(response.get("error").is_none(), "{response}");
             assert_eq!(response["result"]["isError"], true);
+            assert_eq!(response["result"]["_meta"]["retryable"], false);
+            if name == "ibkr_approvals_create" {
+                let action = response["result"]["_meta"]["user_action"]
+                    .as_str()
+                    .ok_or("user action")?;
+                assert!(action.contains("ibkr_order_preview"));
+                assert!(
+                    response["result"]["content"][0]["text"]
+                        .as_str()
+                        .ok_or("text")?
+                        .contains(action)
+                );
+            }
             assert!(
                 response["result"]["content"][0]["text"]
                     .as_str()
