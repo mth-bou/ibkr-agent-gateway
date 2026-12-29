@@ -58,7 +58,12 @@ pub fn validate_live_trading_config(
         ));
     }
 
-    if config.enabled && config.risk_policy_id.is_none() {
+    if config.enabled
+        && config
+            .risk_policy_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+    {
         return Err(live_config_error(
             "Live trading requires an explicit risk policy id",
             "Configure live_trading.risk_policy_id",
@@ -86,4 +91,22 @@ fn live_config_error(message: &str, user_action: &str) -> GatewayError {
         false,
         Some(user_action.to_string()),
     )
+}
+
+#[test]
+fn live_settings_require_both_switches_and_a_named_policy() {
+    let mut config = LiveTradingConfig {
+        enabled: true,
+        allowed_accounts: vec![AccountId::from_static("U1234567")],
+        risk_policy_id: Some("reviewed".into()),
+        paper_to_live_checklist_acknowledged: true,
+        ..Default::default()
+    };
+    assert!(validate_live_trading_config(&config, true).is_ok());
+    assert!(validate_live_trading_config(&config, false).is_err());
+    for name in [None, Some(""), Some("  ")] {
+        config.risk_policy_id = name.map(String::from);
+        assert!(matches!(validate_live_trading_config(&config, true),
+            Err(error) if error.code == ErrorCode::ConfigLiveTradingForbidden));
+    }
 }
