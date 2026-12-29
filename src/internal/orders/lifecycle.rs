@@ -1,7 +1,7 @@
 //! Order lifecycle models.
 
 use crate::internal::domain::{
-    AccountId, BrokerOrderId, Money, ReadOnlyOrderStatus, ValidatedOrder,
+    AccountId, BrokerOrderId, Money, PreviewOrderType, ReadOnlyOrderStatus, ValidatedOrder,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -108,7 +108,13 @@ pub enum LiveOrderLifecycleStatus {
 
 impl LiveOrderLifecycleStatus {
     pub(super) fn notional(self, order: &ValidatedOrder) -> Option<Money> {
-        if matches!(self, Self::Refused | Self::Cancelled) {
+        // Old previews can contain an input limit that the broker ignores.
+        if matches!(self, Self::Refused | Self::Cancelled)
+            || !matches!(
+                order.order_type,
+                PreviewOrderType::Limit | PreviewOrderType::StopLimit
+            )
+        {
             return None;
         }
         let price = order.limit_price.as_ref()?;

@@ -11,17 +11,27 @@ use ibkr_agent_gateway::testing::{
     auth::{ORDERS_LIVE_CANCEL, ScopeSet},
     backend::{FakeBackend, FakeFixtureStore},
     cpapi::{ClientPortalClient, ClientPortalLiveWriter},
-    domain::{AccountMode, AuditEventId, CurrencyCode, ErrorCode, GatewayError, LocalUserId},
+    domain::{
+        AccountMode, AuditEventId, CurrencyCode, ErrorCode, GatewayError, LocalUserId,
+        PreviewOrderType,
+    },
     mcp::live_orders::{McpLiveOrderContext, handle_live_cancel},
-    orders::{IdempotencyKey, create_order_preview, recover_pending_order_idempotency},
-    orders::{KillSwitch, PaperToLiveMigrationChecklist},
+    orders::{
+        IdempotencyKey, KillSwitch, PaperToLiveMigrationChecklist, create_order_preview,
+        recover_pending_order_idempotency,
+    },
 };
+use serde_json::json;
 use std::sync::Arc;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{method, path},
+};
 
 #[tokio::test]
 async fn recovered_submit_charges_only_the_verified_approved_notional()
 -> Result<(), Box<dyn std::error::Error>> {
-    for mismatch in [false, true] {
+    for (mismatch, legacy_stop) in [(false, false), (true, false), (false, true)] {
         let audit =
             SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
                 .await?;
@@ -29,6 +39,10 @@ async fn recovered_submit_charges_only_the_verified_approved_notional()
         let mut order = live::validated_order(account.clone())?;
         if mismatch {
             order.quantity.value += rust_decimal::Decimal::ONE;
+        }
+        if legacy_stop {
+            order.order_type = PreviewOrderType::Stop;
+            order.stop_price = order.limit_price.clone();
         }
         let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
         audit
@@ -57,8 +71,11 @@ async fn recovered_submit_charges_only_the_verified_approved_notional()
         let counts = audit
             .live_rate_counts_with_session_currency(&account, None, Some(&currency))
             .await;
-        if mismatch {
-            assert!(counts.is_err());
+        if mismatch || legacy_stop {
+            assert_eq!(
+                counts.err().map(|error| error.code),
+                Some(ErrorCode::LiveLimitRefused)
+            );
         } else {
             let counts = counts?;
             assert_eq!(counts.submitted_in_session, 1);
@@ -68,12 +85,6 @@ async fn recovered_submit_charges_only_the_verified_approved_notional()
     Ok(())
 }
 
-use serde_json::json;
-use wiremock::{
-    Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
-};
-
 async fn send_cancel(
     audit: &SqliteAuditWriter,
     uri: url::Url,
@@ -82,7 +93,8 @@ async fn send_cancel(
     let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi"));
     let registry = live::live_policy_registry()?;
     let operator = LocalUserId::from_static("operator");
-    let writer = ClientPortalLiveWriter::new(ClientPortalClient::new(uri, false)?);
+    let writer = ClientPortalLiveWriter::new(ClientPortalClient::new(uri, false)?)
+        .with_ticket_store(audit.clone());
     let ctx = McpLiveOrderContext {
         backend: &backend,
         audit_writer: audit,
