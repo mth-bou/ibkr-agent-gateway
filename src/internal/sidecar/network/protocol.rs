@@ -212,5 +212,42 @@ pub struct Job {
 pub struct JobReply {
     pub session_id: String,
     pub request_id: String,
+    #[serde(serialize_with = "serialize_outcome")]
     pub outcome: Result<Value, GatewayError>,
+}
+
+// Successful reads are scrubbed by ReadRequest::execute. Error diagnostics
+// must also be safe before any bytes leave the local host.
+fn serialize_outcome<S: serde::Serializer>(
+    outcome: &Result<Value, GatewayError>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    outcome
+        .as_ref()
+        .map_err(|error| super::redact_error(error.clone()))
+        .serialize(serializer)
+}
+
+#[test]
+fn broker_diagnostics_are_redacted_before_crossing_the_relay()
+-> Result<(), Box<dyn std::error::Error>> {
+    let reply = JobReply {
+        session_id: "session".into(),
+        request_id: "read".into(),
+        outcome: Err(GatewayError::new(
+            ErrorCode::BrokerBackendUnavailable,
+            "Bearer private-token",
+            true,
+            Some("/home/private-user/file".into()),
+        )),
+    };
+    let bytes = serde_json::to_vec(&reply)?;
+    assert!(!String::from_utf8_lossy(&bytes).contains("private-"));
+    let received: JobReply = serde_json::from_slice(&bytes)?;
+    let error = received.outcome.err().ok_or("lost error")?;
+    assert_eq!(error.code, ErrorCode::BrokerBackendUnavailable);
+    assert!(error.retryable);
+    assert_eq!(error.message, "[REDACTED]");
+    assert_eq!(error.user_action.as_deref(), Some("[REDACTED]"));
+    Ok(())
 }

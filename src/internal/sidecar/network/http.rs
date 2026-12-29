@@ -82,12 +82,6 @@ impl WireClient {
         if !successful_status && result.is_ok() {
             return Err(super::unavailable());
         }
-        result.map_err(|mut error| {
-            error.message = crate::internal::audit::redaction::scrub_text(&error.message);
-            error.user_action = error
-                .user_action
-                .map(|text| crate::internal::audit::redaction::scrub_text(&text));
-            error
-        })
+        result.map_err(super::redact_error)
     }
 }

@@ -214,13 +214,7 @@ impl RelayHub {
         let safe = reply
             .outcome
             .map(|v| crate::internal::audit::redaction::scrub_json(v).0)
-            .map_err(|mut e| {
-                e.message = crate::internal::audit::redaction::scrub_text(&e.message);
-                e.user_action = e
-                    .user_action
-                    .map(|v| crate::internal::audit::redaction::scrub_text(&v));
-                e
-            });
+            .map_err(super::redact_error);
         pending.sender.send(safe).map_err(|_| super::unavailable())
     }
     /// Accepts only typed reads after durable audit; bounded callers cannot build an unlimited queue.

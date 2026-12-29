@@ -7,6 +7,14 @@ pub mod protocol;
 pub mod server;
 pub mod store;
 use crate::internal::domain::{ErrorCode, GatewayError};
+
+fn redact_error(mut error: GatewayError) -> GatewayError {
+    use crate::internal::audit::redaction::scrub_text;
+    error.message = scrub_text(&error.message);
+    error.user_action = error.user_action.map(|action| scrub_text(&action));
+    error
+}
+
 pub(crate) fn invalid() -> GatewayError {
     GatewayError::new(
         ErrorCode::SidecarSessionInvalid,

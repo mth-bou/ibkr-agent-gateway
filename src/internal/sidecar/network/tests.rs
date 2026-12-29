@@ -247,6 +247,32 @@ async fn idle_traffic_omits_only_successful_heartbeats_and_empty_polls_from_audi
 }
 
 #[tokio::test]
+async fn relay_scrubs_untrusted_error_fields_even_from_an_older_daemon()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = hub().await?;
+    let proof = h.hello(hello()).await?;
+    let caller = h.clone();
+    let task = tokio::spawn(async move { caller.dispatch(ReadRequest::ListAccounts {}).await });
+    let job = h.poll(proof.clone()).await?.ok_or("job")?;
+    h.reply(JobReply {
+        session_id: proof.session_id,
+        request_id: job.request_id,
+        outcome: Err(super::GatewayError::new(
+            ErrorCode::BrokerBackendUnavailable,
+            "Bearer synthetic-marker",
+            true,
+            Some("/home/private-user/file".into()),
+        )),
+    })
+    .await?;
+    let error = task.await?.err().ok_or("relay reported success")?;
+    assert_eq!(error.code, ErrorCode::BrokerBackendUnavailable);
+    assert_eq!(error.message, "[REDACTED]");
+    assert_eq!(error.user_action.as_deref(), Some("[REDACTED]"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn request_response_is_bound_once_redacted_and_audited()
 -> Result<(), Box<dyn std::error::Error>> {
     let h = hub().await?;
