@@ -86,8 +86,8 @@ fn invalid_arguments(error: jsonschema::ValidationError<'_>) -> GatewayError {
     let field = error
         .schema_path()
         .as_str()
-        .strip_prefix("/properties/")
-        .and_then(|path| path.split_once('/'))
+        .rsplit_once("/properties/")
+        .and_then(|(_, path)| path.split_once('/'))
         .map_or("arguments", |(name, _)| name);
     let message = match error.kind() {
         Kind::Required { property } => format!("Missing required MCP argument {property}"),

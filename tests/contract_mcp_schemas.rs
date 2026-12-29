@@ -1,6 +1,24 @@
 use ibkr_agent_gateway::testing::mcp::{broker_tool_schemas, local_tool_schemas};
 
 #[test]
+fn conditional_schema_errors_identify_the_field_and_allowed_resolutions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let args = serde_json::json!({
+        "contract_ids": ["265598", "8314"], "duration": "1y", "bar_size": "1min"
+    });
+    let error = ibkr_agent_gateway::testing::mcp::registry::validate_tool_arguments(
+        "ibkr_market_correlation",
+        &args,
+    )
+    .err()
+    .ok_or("unsupported interval accepted")?;
+    assert!(error.message.contains("bar_size"), "{}", error.message);
+    assert!(error.message.contains("1d"));
+    assert!(!error.message.contains("265598"));
+    Ok(())
+}
+
+#[test]
 fn every_mcp_tool_has_scope_and_valid_schemas() {
     for tool in broker_tool_schemas() {
         assert!(!tool.scope.is_empty());
