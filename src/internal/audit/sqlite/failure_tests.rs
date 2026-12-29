@@ -176,3 +176,55 @@ async fn legacy_brackets_use_indexed_lookup_even_with_unrelated_corrupt_records(
     assert!(matches!(lookup().await, Err(e) if e.code==ErrorCode::ApprovalPreviewMismatch));
     Ok(())
 }
+
+#[tokio::test]
+async fn valid_json_cannot_substitute_another_preview_or_approval() -> Test {
+    use crate::internal::approval::{ApprovalId, ApprovalService};
+    use crate::internal::domain::{AuditEventId, LocalUserId};
+    use crate::internal::orders::create_order_preview;
+    let db = writer().await?;
+    let order = limit_order()?;
+    let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
+    let mut approval = ApprovalService::default().create_approval(
+        order.preview_id.clone(),
+        order.account_id.clone(),
+        LocalUserId::from_static("operator"),
+        300,
+    );
+    db.append_order_preview(&preview, &order).await?;
+    db.append_approval(&approval).await?;
+    let key = IdempotencyKey::new("held")?;
+    db.insert_order_pending_with_approvals(&key, "request", None, std::slice::from_ref(&approval))
+        .await?;
+    let expected = approval.approval_id.clone();
+    approval.approval_id = ApprovalId::new();
+    query("UPDATE approval_records SET payload_json=?1")
+        .bind(serde_json::to_string(&approval)?)
+        .execute(db.test_pool())
+        .await?;
+    assert!(
+        matches!(db.reserved_approvals(&key).await,Err(e) if e.code==ErrorCode::ApprovalConsumed)
+    );
+    assert_closed(db.load_approval(&expected).await);
+
+    for path in [
+        "$.preview.preview_id",
+        "$.validated_order.preview_id",
+        "$.validated_order.validated_order_id",
+    ] {
+        let changes =
+            query("UPDATE order_preview_records SET payload_json=json_set(payload_json,?1,?2)")
+                .bind(path)
+                .bind(uuid::Uuid::new_v4().to_string())
+                .execute(db.test_pool())
+                .await?;
+        assert_eq!(changes.rows_affected(), 1);
+        assert_closed(db.load_order_preview(&order.preview_id).await);
+        query("DELETE FROM order_preview_records")
+            .execute(db.test_pool())
+            .await?;
+        db.append_order_preview(&preview, &order).await?;
+    }
+    assert!(db.load_order_preview(&order.preview_id).await?.is_some());
+    Ok(())
+}

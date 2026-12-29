@@ -192,7 +192,7 @@ impl SqliteAuditWriter {
         &self,
         preview_id: &OrderPreviewId,
     ) -> Result<Option<OrderPreviewRecord>, GatewayError> {
-        let row = query("SELECT payload_json FROM order_preview_records WHERE preview_id = ?1")
+        let row = query("SELECT payload_json, validated_order_id, expires_at FROM order_preview_records WHERE preview_id = ?1")
             .bind(preview_id.as_uuid().to_string())
             .fetch_optional(&self.pool)
             .await
@@ -204,7 +204,23 @@ impl SqliteAuditWriter {
         let payload_json = row
             .try_get::<String, _>("payload_json")
             .audit_context("decode order preview payload_json")?;
-        deserialize_audit_payload(&payload_json, "order preview record", "preview").map(Some)
+        let record: OrderPreviewRecord =
+            deserialize_audit_payload(&payload_json, "order preview record", "preview")?;
+        let validated: &str = row
+            .try_get("validated_order_id")
+            .audit_context("decode validated order id")?;
+        let expires_at: i64 = row
+            .try_get("expires_at")
+            .audit_context("decode preview expiry")?;
+        if &record.preview.preview_id != preview_id
+            || &record.validated_order.preview_id != preview_id
+            || record.preview.validated_order_id != record.validated_order.validated_order_id
+            || record.preview.validated_order_id.as_uuid().to_string() != validated
+            || record.preview.expires_at.unix_timestamp() != expires_at
+        {
+            return Err(inconsistent_record());
+        }
+        Ok(Some(record))
     }
 
     /// Loads an approval record by id.
@@ -212,7 +228,7 @@ impl SqliteAuditWriter {
         &self,
         approval_id: &crate::internal::approval::ApprovalId,
     ) -> Result<Option<ApprovalRecord>, GatewayError> {
-        let row = query("SELECT payload_json FROM approval_records WHERE approval_id = ?1")
+        let row = query("SELECT payload_json, preview_id, status, expires_at FROM approval_records WHERE approval_id = ?1")
             .bind(approval_id.as_uuid().to_string())
             .fetch_optional(&self.pool)
             .await
@@ -224,7 +240,25 @@ impl SqliteAuditWriter {
         let payload_json = row
             .try_get::<String, _>("payload_json")
             .audit_context("decode approval payload_json")?;
-        deserialize_audit_payload(&payload_json, "approval record", "approval").map(Some)
+        let approval: ApprovalRecord =
+            deserialize_audit_payload(&payload_json, "approval record", "approval")?;
+        let preview: &str = row
+            .try_get("preview_id")
+            .audit_context("decode approved preview")?;
+        let status: &str = row
+            .try_get("status")
+            .audit_context("decode approval status")?;
+        let expires_at: i64 = row
+            .try_get("expires_at")
+            .audit_context("decode approval expiry")?;
+        if &approval.approval_id != approval_id
+            || approval.preview_id.as_uuid().to_string() != preview
+            || approval_status_name(approval.status) != status
+            || approval.expires_at.unix_timestamp() != expires_at
+        {
+            return Err(inconsistent_record());
+        }
+        Ok(Some(approval))
     }
 
     /// Marks a standalone approval as consumed after a successful submit.
@@ -257,4 +291,13 @@ impl SqliteAuditWriter {
         }
         Ok(())
     }
+}
+
+fn inconsistent_record() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::AuditWriteFailed,
+        "Stored order data does not match its index",
+        false,
+        Some("Inspect local approval and preview storage".into()),
+    )
 }
