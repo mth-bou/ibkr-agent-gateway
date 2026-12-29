@@ -241,33 +241,19 @@ pub(super) async fn execute_tool(
                     .map_err(output_error)?,
             )
         }
-        "ibkr_audit_tail" => {
+        "ibkr_audit_tail" | "ibkr_audit_export" => {
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok())
                 .unwrap_or(100);
-            Ok(serde_json::to_value(
-                runtime
-                    .audit_writer
-                    .tail_verified(AuditTailRequest::new(limit))
-                    .await?,
-            )
-            .map_err(output_error)?)
-        }
-        "ibkr_audit_export" => {
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .and_then(|value| u32::try_from(value).ok())
-                .unwrap_or(100);
-            Ok(serde_json::to_value(
-                runtime
-                    .audit_writer
-                    .export_jsonl(AuditTailRequest::new(limit))
-                    .await?,
-            )
-            .map_err(output_error)?)
+            let request = AuditTailRequest::new(limit);
+            if name == "ibkr_audit_tail" {
+                serde_json::to_value(runtime.audit_writer.tail_verified(request).await?)
+            } else {
+                serde_json::to_value(runtime.audit_writer.export_jsonl(request).await?)
+            }
+            .map_err(output_error)
         }
         PAPER_ORDER_SIMULATE_TOOL if runtime.enable_paper_simulation => {
             crate::internal::mcp::order_workflows::handle_paper_simulation(
@@ -393,11 +379,15 @@ pub(super) async fn execute_tool(
         | "ibkr_live_order_cancel"
         | "ibkr_live_order_modify"
         | "ibkr_live_bracket_order_submit" => {
+            let live_policy = crate::cli::commands::orders_live::configured_live_limit_policy(
+                runtime.live_config,
+                runtime.live_limit_policy,
+            )?;
+            let kill_switch = runtime.audit_writer.live_kill_switch().await?;
+            let migration_checklist = crate::cli::commands::orders_live::migration_checklist(
+                runtime.live_config.paper_to_live_checklist_acknowledged,
+            );
             if name == "ibkr_live_bracket_order_submit" {
-                let live_policy = crate::cli::commands::orders_live::configured_live_limit_policy(
-                    runtime.live_config,
-                    runtime.live_limit_policy,
-                )?;
                 let live_group_writer =
                     crate::internal::orders::SequentialLiveOrderGroupWriter::new(
                         runtime.live_writer,
@@ -408,10 +398,8 @@ pub(super) async fn execute_tool(
                     live_config: runtime.live_config.clone(),
                     live_limit_policy: live_policy,
                     live_group_writer: &live_group_writer,
-                    kill_switch: runtime.audit_writer.live_kill_switch().await?,
-                    migration_checklist: crate::cli::commands::orders_live::migration_checklist(
-                        runtime.live_config.paper_to_live_checklist_acknowledged,
-                    ),
+                    kill_switch,
+                    migration_checklist,
                 };
                 return crate::internal::mcp::order_groups::handle_order_group_tool(
                     &context,
@@ -421,10 +409,6 @@ pub(super) async fn execute_tool(
                 )
                 .await;
             }
-            let live_policy = crate::cli::commands::orders_live::configured_live_limit_policy(
-                runtime.live_config,
-                runtime.live_limit_policy,
-            )?;
             let policy_registry = crate::internal::risk::StaticPolicyRegistry::single(live_policy);
             let context = crate::internal::mcp::live_orders::McpLiveOrderContext {
                 backend: runtime.backend,
@@ -432,10 +416,8 @@ pub(super) async fn execute_tool(
                 writer: runtime.live_writer,
                 policy_registry: &policy_registry,
                 live_config: runtime.live_config.clone(),
-                kill_switch: runtime.audit_writer.live_kill_switch().await?,
-                migration_checklist: crate::cli::commands::orders_live::migration_checklist(
-                    runtime.live_config.paper_to_live_checklist_acknowledged,
-                ),
+                kill_switch,
+                migration_checklist,
             };
             crate::internal::mcp::live_orders::handle_live_order_tool(
                 &context,
