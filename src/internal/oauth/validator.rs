@@ -110,6 +110,18 @@ pub struct ValidatedOAuthToken {
 struct JwtHeader {
     alg: String,
     kid: Option<String>,
+    #[serde(
+        default,
+        rename = "crit",
+        deserialize_with = "reject_critical_extensions"
+    )]
+    _crit: (),
+}
+
+// RFC 7515 §4.1.11 requires every critical extension to be understood. This
+// verifier implements none, so even a malformed or null list must be refused.
+fn reject_critical_extensions<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom("Unsupported critical JWS header"))
 }
 
 /// Precompiled OAuth verifier for remote MCP hot paths.
@@ -513,6 +525,27 @@ mod verifier_boundaries {
                     .err()
                     .map(|e| e.code),
                 Some(ErrorCode::AuthTokenExpired)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jwt_rejects_unhandled_critical_headers_but_allows_optional_metadata() -> TestResult {
+        let verifier = PreparedOAuthVerifier::new(config(), &Jwks { keys: vec![key()] })?;
+        let header = json!({"alg": "HS256", "custom": true});
+        let now = OffsetDateTime::now_utc();
+        verifier.validate_bearer_jwt(&token(header.clone(), claims())?, None, now)?;
+        for crit in [json!(["custom"]), json!([]), json!(null)] {
+            let mut required = header.clone();
+            required["crit"] = crit;
+            let jwt = token(required, claims())?;
+            assert_eq!(
+                verifier
+                    .validate_bearer_jwt(&jwt, None, now)
+                    .err()
+                    .map(|e| e.code),
+                Some(ErrorCode::AuthTokenInvalid)
             );
         }
         Ok(())
