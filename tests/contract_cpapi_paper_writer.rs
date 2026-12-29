@@ -758,7 +758,9 @@ async fn concurrent_modify_and_cancel_cannot_restore_a_stale_ticket()
             .await?
             .accepted
     );
-    assert!(first.await?.is_err());
+    // The broker confirmed the earlier modification. Recording that fact must
+    // neither strand a writer reservation nor permit another modification.
+    assert!(first.await??.accepted);
     assert!(
         second_writer
             .modify_paper(
@@ -955,5 +957,61 @@ async fn ticket_storage_failure_after_broker_acceptance_keeps_submission_reserve
     drop(broker);
     drop(audit);
     let _ = std::fs::remove_file(database);
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_submit_after_cancel_does_not_make_a_ticket_modifiable()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::audit::{AuditHmacKey, SqliteAuditWriter};
+    let server = MockServer::start().await;
+    let db = SqliteAuditWriter::connect(
+        "sqlite::memory:",
+        std::sync::Arc::new(AuditHmacKey::ephemeral()?),
+    )
+    .await?;
+    let writer = ClientPortalPaperWriter::with_config(client(&server)?, paper_config())
+        .with_ticket_store(db);
+    let order = limit_order()?;
+    let id = BrokerOrderId::from_static("1234567892");
+    Mock::given(method("DELETE"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"order_id":"1234567892","order_status":"PendingCancel"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/iserver/account/DU1234567/orders"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"order_id":"1234567892","order_status":"Submitted"}])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    writer
+        .cancel_paper(
+            &order.account_id,
+            &id,
+            &IdempotencyKey::new("early-cancel")?,
+        )
+        .await?;
+    writer
+        .submit_paper(&order, &IdempotencyKey::new("late-reply")?)
+        .await?;
+    assert!(
+        writer
+            .modify_paper(
+                &order.account_id,
+                &id,
+                &quantity_change(),
+                &IdempotencyKey::new("after-late-reply")?
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(server.received_requests().await.ok_or("requests")?.len(), 2);
     Ok(())
 }

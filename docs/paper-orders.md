@@ -98,7 +98,10 @@ Orders without a recorded ticket cannot be modified.
 A reservation prevents concurrent changes. Confirmed `Submitted`,
 `PreSubmitted` or `Modified` responses update the ticket. Pending responses,
 warnings, rejections and ambiguous failures keep it reserved. Cancellation
-blocks further changes even if the response is lost. Reconcile at IBKR.
+blocks further changes even if the response is lost or a prior submission
+or modification is acknowledged later. Only a proven failure before dispatch
+releases that particular cancellation attempt. Reconcile uncertain outcomes
+at IBKR.
 
 ## Idempotency
 

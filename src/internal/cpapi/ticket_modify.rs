@@ -3,8 +3,8 @@
 use super::{
     ClientPortalClient,
     live_writer::{
-        build_submit_body, invalid_response, is_modify_accepted_status, read_broker_order_id,
-        validate_single_order_target,
+        build_submit_body, interpret_cancel_response, invalid_response, is_modify_accepted_status,
+        read_broker_order_id, validate_single_order_target,
     },
 };
 use crate::internal::{
@@ -42,18 +42,35 @@ pub(super) async fn remember_submit(
     Ok(())
 }
 
-pub(super) async fn block_ticket(
+pub(super) async fn cancel_ticket(
     client: &ClientPortalClient,
     store: Option<&SqliteAuditWriter>,
     account: &AccountId,
     broker_order_id: &BrokerOrderId,
-) -> Result<(), GatewayError> {
-    if let Some(store) = store {
-        store
-            .block_broker_ticket(client.ticket_namespace(), account, broker_order_id)
-            .await?;
+) -> Result<(bool, Option<String>), GatewayError> {
+    validate_single_order_target(broker_order_id)?;
+    let reservation = match store {
+        Some(db) => Some((
+            db,
+            db.reserve_cancellation(client.ticket_namespace(), account, broker_order_id)
+                .await?,
+        )),
+        None => None,
+    };
+    let path = [
+        "iserver",
+        "account",
+        account.as_str(),
+        "order",
+        broker_order_id.as_str(),
+    ];
+    let response: Result<Value, _> = client.delete_json(&path).await;
+    if matches!(&response, Err(e) if e.code == ErrorCode::BrokerRequestNotSent)
+        && let Some((db, attempt)) = reservation
+    {
+        db.release_unsent_cancellation(attempt).await?;
     }
-    Ok(())
+    interpret_cancel_response(&response?, account, broker_order_id)
 }
 
 pub(super) async fn modify_ticket(

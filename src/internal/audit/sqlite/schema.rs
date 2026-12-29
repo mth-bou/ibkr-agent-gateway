@@ -67,6 +67,10 @@ impl SqliteAuditWriter {
             .execute(&mut *schema)
             .await
             .map_err(|err| map_audit_error(err, "apply broker ticket migration"))?;
+        query(include_str!("../migrations/0009_ticket_cancellations.sql"))
+            .execute(&mut *schema)
+            .await
+            .map_err(|err| map_audit_error(err, "apply ticket cancellation migration"))?;
         ensure_order_idempotency_columns(&mut schema).await?;
         // Older versions also locked the account for a pending cancellation.
         // Leave the per-request record intact to prevent a duplicate DELETE.

@@ -3,7 +3,7 @@
 //! Single-order placement never acknowledges broker precautions automatically.
 
 use super::client::ClientPortalClient;
-use super::ticket_modify::{block_ticket, modify_ticket, remember_submit};
+use super::ticket_modify::{cancel_ticket, modify_ticket, remember_submit};
 use crate::internal::audit::SqliteAuditWriter;
 use crate::internal::domain::{
     AccountId, BrokerOrderId, ErrorCode, GatewayError, Money, OrderSide, PreviewOrderType,
@@ -80,24 +80,13 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
         if let Some(store) = &self.ticket_store {
             store.ensure_workflow_writes_allowed().await?;
         }
-        validate_single_order_target(broker_order_id)?;
-        let path = [
-            "iserver",
-            "account",
-            account_id.as_str(),
-            "order",
-            broker_order_id.as_str(),
-        ];
-        block_ticket(
+        let (accepted, broker_status) = cancel_ticket(
             &self.client,
             self.ticket_store.as_ref(),
             account_id,
             broker_order_id,
         )
         .await?;
-        let response: Value = self.client.delete_json(&path).await?;
-        let (accepted, broker_status) =
-            interpret_cancel_response(&response, account_id, broker_order_id)?;
         Ok(LiveCancelReceipt {
             broker_order_id: broker_order_id.clone(),
             accepted,
