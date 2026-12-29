@@ -1,7 +1,7 @@
 //! Market-data stale/delayed policy application.
 
 use crate::internal::domain::{
-    ErrorCode, GatewayError, MarketDataPolicy, MarketDataStatus, StalePolicy,
+    ErrorCode, GatewayError, MarketDataPolicy, MarketDataStatus, OptionGreeks, StalePolicy,
 };
 
 /// Validates market-data status against local policy.
@@ -43,6 +43,24 @@ fn invalid_timestamp() -> GatewayError {
     )
 }
 
+pub(crate) fn checked_greeks_status(
+    quote: &OptionGreeks,
+    policy: &MarketDataPolicy,
+    now: time::OffsetDateTime,
+) -> Result<MarketDataStatus, GatewayError> {
+    apply_market_data_policy(policy, quote.data_status)?;
+    if quote.timestamp > now {
+        return Err(invalid_timestamp());
+    }
+    let age =
+        u64::try_from((now - quote.timestamp).whole_seconds()).map_err(|_| invalid_timestamp())?;
+    if age > policy.max_snapshot_age_seconds {
+        apply_market_data_policy(policy, MarketDataStatus::Stale)?;
+        return Ok(MarketDataStatus::Stale);
+    }
+    Ok(quote.data_status)
+}
+
 /// Applies freshness and delayed-data rules to a returned snapshot.
 pub fn apply_snapshot_policy(
     policy: &MarketDataPolicy,
@@ -74,6 +92,39 @@ pub fn apply_snapshot_policy(
 mod snapshot_tests {
     use super::*;
     use crate::internal::domain::MarketSnapshot;
+
+    #[test]
+    fn greeks_check_delay_and_clock_before_allowing_fresh_quotes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut quote: OptionGreeks = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/cpapi/option_greeks.json"
+        ))?;
+        let policy = MarketDataPolicy {
+            allow_delayed: false,
+            ..Default::default()
+        };
+        let now = quote.timestamp;
+        assert_eq!(
+            checked_greeks_status(&quote, &policy, now)?,
+            MarketDataStatus::Live
+        );
+        quote.data_status = MarketDataStatus::Delayed;
+        assert_eq!(
+            checked_greeks_status(&quote, &policy, now)
+                .err()
+                .map(|e| e.code),
+            Some(ErrorCode::MarketDataDelayed)
+        );
+        quote.data_status = MarketDataStatus::Live;
+        quote.timestamp += time::Duration::SECOND;
+        assert_eq!(
+            checked_greeks_status(&quote, &policy, now)
+                .err()
+                .map(|e| e.code),
+            Some(ErrorCode::MarketDataIncomplete)
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_one_second_clock_skew_is_rejected_with_recovery_guidance()

@@ -1,31 +1,14 @@
 //! Sensitivities of a caller-supplied basket. No account lookup or currency conversion.
 use super::{PARALLEL_READS, Result, contracts, decimal, incomplete, invalid};
 use crate::internal::{
-    backend::{IbkrBackend, apply_market_data_policy},
+    backend::{IbkrBackend, market_data_policy::checked_greeks_status},
     cpapi::ClientPortalClient,
-    domain::{ContractId, CurrencyCode, MarketDataPolicy, MarketDataStatus, OptionGreeks},
+    domain::{ContractId, CurrencyCode, OptionGreeks},
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-
-fn checked_status(
-    quote: &OptionGreeks,
-    policy: &MarketDataPolicy,
-    now: OffsetDateTime,
-) -> Result<MarketDataStatus> {
-    apply_market_data_policy(policy, quote.data_status)?;
-    if quote.timestamp > now {
-        return Err(incomplete());
-    }
-    let age = u64::try_from((now - quote.timestamp).whole_seconds()).map_err(|_| incomplete())?;
-    if age > policy.max_snapshot_age_seconds {
-        apply_market_data_policy(policy, MarketDataStatus::Stale)?;
-        return Ok(MarketDataStatus::Stale);
-    }
-    Ok(quote.data_status)
-}
 
 struct Position {
     quantity: Decimal,
@@ -129,7 +112,7 @@ pub(super) async fn execute(backend: &dyn IbkrBackend, args: &Value) -> Result<V
         if id != quote.contract_id {
             return Err(incomplete());
         }
-        let status = checked_status(&quote, &policy, now)?;
+        let status = checked_greeks_status(&quote, &policy, now)?;
         let mut scaled = [Decimal::ZERO; 4];
         for (index, value) in [quote.delta, quote.gamma, quote.theta, quote.vega]
             .into_iter()

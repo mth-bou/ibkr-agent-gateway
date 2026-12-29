@@ -113,7 +113,13 @@ impl IbkrBackend for PolicyBackend {
         self.inner.options_chain(symbol).await
     }
     async fn option_greeks(&self, contract_id: &ContractId) -> BackendResult<OptionGreeks> {
-        self.inner.option_greeks(contract_id).await
+        let mut quote = self.inner.option_greeks(contract_id).await?;
+        quote.data_status = super::market_data_policy::checked_greeks_status(
+            &quote,
+            &self.policy,
+            time::OffsetDateTime::now_utc(),
+        )?;
+        Ok(quote)
     }
     async fn market_depth(&self, contract_id: &ContractId) -> BackendResult<MarketDepth> {
         self.inner.market_depth(contract_id).await
@@ -142,4 +148,18 @@ impl IbkrBackend for PolicyBackend {
     async fn transfer_history(&self, account_id: &AccountId) -> BackendResult<TransferHistory> {
         self.inner.transfer_history(account_id).await
     }
+}
+
+#[tokio::test]
+async fn individual_greeks_enforce_the_configured_freshness_policy() -> BackendResult<()> {
+    let contract = ContractId::from_static("700001");
+    let mut backend = super::factory::create_demo_backend(MarketDataPolicy::default())?;
+    let quote = backend.option_greeks(&contract).await?;
+    assert_eq!(quote.data_status, MarketDataStatus::Stale);
+    backend.policy.stale_policy = StalePolicy::Refuse;
+    assert_eq!(
+        backend.option_greeks(&contract).await.err().map(|e| e.code),
+        Some(ErrorCode::MarketDataStale)
+    );
+    Ok(())
 }
