@@ -68,9 +68,11 @@ pub async fn submit_paper_order(
         },
     )?;
     let idempotency_key = request.idempotency_key.clone();
-    if let Some(result) =
-        idempotency_store.begin_or_replay(idempotency_key.clone(), request_hash)?
-    {
+    if let Some(result) = idempotency_store.begin_with_approval(
+        idempotency_key.clone(),
+        request_hash,
+        Some(&request.approval),
+    )? {
         return Ok(result);
     }
 

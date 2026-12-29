@@ -1,5 +1,6 @@
 //! Paper order idempotency models.
 
+use crate::internal::approval::{ApprovalId, ApprovalRecord};
 use crate::internal::domain::{ErrorCode, GatewayError};
 use crate::internal::encoding::bytes_to_lower_hex;
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,7 @@ enum EntryState {
 struct Entry {
     record: IdempotencyRecord,
     state: EntryState,
+    approval: Option<(ApprovalId, OffsetDateTime)>,
 }
 
 /// In-memory idempotency store for local order workflows and adapters.
@@ -98,7 +100,8 @@ impl IdempotencyStore {
     ///
     /// Only standalone markers can be evicted early. New writes are refused
     /// if every slot holds a pending attempt or an unexpired receipt.
-    /// The receipt TTL starts when the writer result is stored.
+    /// The receipt TTL starts when the writer result is stored. Receipts
+    /// consuming a one-use approval remain protected at least until it expires.
     /// Unresolved writer attempts remain protected for the store's lifetime.
     #[must_use]
     pub const fn bounded(max_records: usize, ttl: Duration) -> Self {
@@ -127,7 +130,7 @@ impl IdempotencyStore {
         key: IdempotencyKey,
         request_hash: impl Into<String>,
     ) -> Result<IdempotencyDecision, GatewayError> {
-        self.reserve(key, request_hash.into(), EntryState::Marker)
+        self.reserve(key, request_hash.into(), EntryState::Marker, None)
     }
 
     fn reserve(
@@ -135,6 +138,7 @@ impl IdempotencyStore {
         key: IdempotencyKey,
         request_hash: String,
         state: EntryState,
+        approval: Option<&ApprovalRecord>,
     ) -> Result<IdempotencyDecision, GatewayError> {
         let now = OffsetDateTime::now_utc();
         self.purge_expired(now);
@@ -151,6 +155,21 @@ impl IdempotencyStore {
             ));
         }
 
+        if let Some(approval) = approval
+            && self.records.values().any(|entry| {
+                entry
+                    .approval
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &approval.approval_id)
+            })
+        {
+            return Err(GatewayError::new(
+                ErrorCode::ApprovalConsumed,
+                "This approval is already reserved by another writer attempt",
+                false,
+                Some("Reconcile or replay the original request".into()),
+            ));
+        }
         if self.max_records == 0 {
             return Err(GatewayError::new(
                 ErrorCode::PaperIdempotencyConflict,
@@ -173,6 +192,7 @@ impl IdempotencyStore {
                     created_at: now,
                 },
                 state,
+                approval: approval.map(|record| (record.approval_id.clone(), record.expires_at)),
             },
         );
         Ok(IdempotencyDecision::New)
@@ -185,7 +205,16 @@ impl IdempotencyStore {
         key: IdempotencyKey,
         request_hash: String,
     ) -> Result<Option<T>, GatewayError> {
-        match self.reserve(key.clone(), request_hash, EntryState::Pending)? {
+        self.begin_with_approval(key, request_hash, None)
+    }
+
+    pub(crate) fn begin_with_approval<T: serde::de::DeserializeOwned>(
+        &mut self,
+        key: IdempotencyKey,
+        request_hash: String,
+        approval: Option<&ApprovalRecord>,
+    ) -> Result<Option<T>, GatewayError> {
+        match self.reserve(key.clone(), request_hash, EntryState::Pending, approval)? {
             IdempotencyDecision::New => Ok(None),
             IdempotencyDecision::Replayed => {
                 let Some(Entry {
@@ -252,7 +281,13 @@ impl IdempotencyStore {
         self.records.retain(|_, entry| match &entry.state {
             EntryState::Marker => now - entry.record.created_at <= ttl,
             EntryState::Pending => true,
-            EntryState::Completed { completed_at, .. } => now - *completed_at <= ttl,
+            EntryState::Completed { completed_at, .. } => {
+                now - *completed_at <= ttl
+                    || entry
+                        .approval
+                        .as_ref()
+                        .is_some_and(|(_, expiry)| now < *expiry)
+            }
         });
     }
 

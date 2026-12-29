@@ -228,3 +228,50 @@ async fn live_modification_replays_the_receipt_without_dispatching_again() -> Te
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn one_local_approval_cannot_authorize_multiple_idempotency_keys() -> TestResult {
+    use ibkr_agent_gateway::testing::{
+        config::PaperTradingConfig,
+        domain::AccountId,
+        orders::{
+            IdempotencyKey, LocalCandidatePaperWriter, PaperSubmitRequest, submit_paper_order,
+        },
+    };
+    let registry = live::live_policy_registry()?;
+    let mut store = IdempotencyStore::bounded(2, time::Duration::ZERO);
+    let mut live = live::live_submit_request()?;
+    submit_live_order(
+        live.clone(),
+        &LocalCandidateLiveWriter,
+        &registry,
+        &mut store,
+    )
+    .await?;
+    live.idempotency_key = IdempotencyKey::new("other-live")?;
+    let replay = submit_live_order(live, &LocalCandidateLiveWriter, &registry, &mut store).await;
+    assert_eq!(
+        replay.err().map(|error| error.code),
+        Some(ErrorCode::ApprovalConsumed)
+    );
+
+    let account = AccountId::from_static("DU1234567");
+    let order = live::validated_order(account.clone())?;
+    let mut paper = PaperSubmitRequest {
+        approval: live::approval_for_order(account.clone(), &order),
+        order,
+        idempotency_key: IdempotencyKey::new("first-paper")?,
+        paper_config: PaperTradingConfig {
+            enabled: true,
+            allowed_accounts: vec![account],
+        },
+    };
+    submit_paper_order(paper.clone(), &LocalCandidatePaperWriter, &mut store).await?;
+    paper.idempotency_key = IdempotencyKey::new("other-paper")?;
+    let replay = submit_paper_order(paper, &LocalCandidatePaperWriter, &mut store).await;
+    assert_eq!(
+        replay.err().map(|error| error.code),
+        Some(ErrorCode::ApprovalConsumed)
+    );
+    Ok(())
+}

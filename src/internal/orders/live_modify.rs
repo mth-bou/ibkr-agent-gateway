@@ -143,7 +143,11 @@ async fn modify_live_order_inner(
     )?;
     let idempotency_key = request.idempotency_key.clone();
     if let Some(store) = idempotency_store.as_deref_mut()
-        && let Some(result) = store.begin_or_replay(idempotency_key.clone(), request_hash)?
+        && let Some(result) = store.begin_with_approval(
+            idempotency_key.clone(),
+            request_hash,
+            Some(&request.approval),
+        )?
     {
         return Ok(result);
     }
