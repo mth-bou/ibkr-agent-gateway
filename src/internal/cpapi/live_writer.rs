@@ -3,7 +3,7 @@
 //! Single-order placement never acknowledges broker precautions automatically.
 
 use super::client::ClientPortalClient;
-use super::ticket_modify::{block_ticket, modify_ticket, remember_submit};
+use super::ticket_modify::{cancel_ticket, modify_ticket, remember_submit};
 use crate::internal::audit::SqliteAuditWriter;
 use crate::internal::domain::{
     AccountId, BrokerOrderId, ErrorCode, GatewayError, Money, OrderSide, PreviewOrderType,
@@ -54,8 +54,9 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
         }
         let body = build_submit_body(order, idempotency_key)?;
         let path = ["iserver", "account", order.account_id.as_str(), "orders"];
-        let response: Value = self.client.post_json(&path, &body).await?;
-        let (broker_order_id, broker_status) = interpret_submit_response(&response)?;
+        let response: Value = self.client.post_order(&path, &body).await?;
+        let (broker_order_id, broker_status) =
+            interpret_submit_response(&response, &order.account_id)?;
         remember_submit(
             &self.client,
             self.ticket_store.as_ref(),
@@ -80,24 +81,13 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
         if let Some(store) = &self.ticket_store {
             store.ensure_workflow_writes_allowed().await?;
         }
-        validate_single_order_target(broker_order_id)?;
-        let path = [
-            "iserver",
-            "account",
-            account_id.as_str(),
-            "order",
-            broker_order_id.as_str(),
-        ];
-        block_ticket(
+        let (accepted, broker_status) = cancel_ticket(
             &self.client,
             self.ticket_store.as_ref(),
             account_id,
             broker_order_id,
         )
         .await?;
-        let response: Value = self.client.delete_json(&path).await?;
-        let (accepted, broker_status) =
-            interpret_cancel_response(&response, account_id, broker_order_id)?;
         Ok(LiveCancelReceipt {
             broker_order_id: broker_order_id.clone(),
             accepted,
@@ -134,11 +124,21 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
 
 pub(super) fn interpret_submit_response(
     response: &Value,
+    account: &AccountId,
 ) -> Result<(BrokerOrderId, Option<String>), GatewayError> {
     let [single] = response.as_array().ok_or_else(invalid_response)?.as_slice() else {
         return Err(invalid_response());
     };
     let object = single.as_object().ok_or_else(invalid_response)?;
+    read_acknowledgement(object, account, None)
+}
+
+/// A prompt, a foreign target, or a malformed status cannot confirm any write.
+pub(super) fn read_acknowledgement(
+    object: &Map<String, Value>,
+    account: &AccountId,
+    expected: Option<&BrokerOrderId>,
+) -> Result<(BrokerOrderId, Option<String>), GatewayError> {
     if ["id", "message", "messageIds", "error"]
         .iter()
         .any(|key| object.contains_key(*key))
@@ -152,14 +152,27 @@ pub(super) fn interpret_submit_response(
     }
     let id = read_broker_order_id(object).ok_or_else(invalid_response)?;
     validate_single_order_target(&id).map_err(|_| invalid_response())?;
+    if expected.is_some_and(|expected| expected != &id)
+        || ["account", "acctId", "accountId"]
+            .iter()
+            .filter_map(|field| object.get(*field))
+            .any(|value| !value.is_null() && value.as_str() != Some(account.as_str()))
+    {
+        return Err(invalid_response());
+    }
     let status = object
         .get("order_status")
-        .map(|v| v.as_str().map(str::to_owned).ok_or_else(invalid_response))
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or_else(invalid_response)
+        })
         .transpose()?;
     Ok((id, status))
 }
 
-pub(super) fn read_broker_order_id(object: &Map<String, Value>) -> Option<BrokerOrderId> {
+fn read_broker_order_id(object: &Map<String, Value>) -> Option<BrokerOrderId> {
     object
         .get("order_id")
         .and_then(|value| match value {
@@ -176,18 +189,7 @@ pub(super) fn interpret_cancel_response(
     expected: &BrokerOrderId,
 ) -> Result<(bool, Option<String>), GatewayError> {
     let object = response.as_object().ok_or_else(invalid_response)?;
-    if object.contains_key("error")
-        || read_broker_order_id(object).as_ref() != Some(expected)
-        || object
-            .get("account")
-            .is_some_and(|value| !value.is_null() && value.as_str() != Some(account.as_str()))
-    {
-        return Err(invalid_response());
-    }
-    let broker_status = object
-        .get("order_status")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let (_, broker_status) = read_acknowledgement(object, account, Some(expected))?;
     let accepted = match broker_status.as_deref() {
         Some(status) => is_cancel_accepted_status(status),
         None => object.get("msg").and_then(Value::as_str) == Some("Request was submitted"),
@@ -231,20 +233,15 @@ pub(super) fn build_submit_body(
     order: &ValidatedOrder,
     idempotency_key: &IdempotencyKey,
 ) -> Result<Value, GatewayError> {
-    let order_type = match order.order_type {
-        PreviewOrderType::Limit => "LMT",
-        PreviewOrderType::Market => {
-            return Err(GatewayError::new(
-                ErrorCode::OrderValidationFailed,
-                "Broker submit refuses market orders",
-                false,
-                Some("Submit a limit order with an explicit price".to_string()),
-            ));
-        }
-        PreviewOrderType::Stop => "STP",
-        PreviewOrderType::StopLimit => "STP LMT",
-        PreviewOrderType::TrailingStop => "TRAIL",
-    };
+    build_order_body(order, Some(idempotency_key))
+}
+
+/// One ticket format for submission and preview. Only submissions carry a cOID.
+pub(super) fn build_order_body(
+    order: &ValidatedOrder,
+    idempotency_key: Option<&IdempotencyKey>,
+) -> Result<Value, GatewayError> {
+    crate::internal::risk::validate::validate_ticket_values(order)?;
     let side = match order.side {
         OrderSide::Buy => "BUY",
         OrderSide::Sell => "SELL",
@@ -253,22 +250,23 @@ pub(super) fn build_submit_body(
         TimeInForce::Day => "DAY",
         TimeInForce::GoodTillCancelled => "GTC",
     };
-    let conid: i64 = order
-        .contract_id
-        .as_str()
-        .parse()
-        .map_err(|_| invalid_order_field("conid"))?;
+    let raw = order.contract_id.as_str();
+    let conid = raw
+        .parse::<i64>()
+        .ok()
+        .filter(|_| ClientPortalClient::valid_conid(raw))
+        .ok_or_else(|| invalid_order_field("conid"))?;
 
     let mut order_object = Map::new();
     order_object.insert(
         "acctId".to_string(),
         Value::String(order.account_id.as_str().to_string()),
     );
-    order_object.insert(
-        "cOID".to_string(),
-        Value::String(idempotency_key.as_str().to_string()),
-    );
+    if let Some(key) = idempotency_key {
+        order_object.insert("cOID".to_string(), Value::String(key.as_str().to_string()));
+    }
     order_object.insert("conid".to_string(), Value::Number(conid.into()));
+    let order_type = insert_order_prices(order, &mut order_object)?;
     order_object.insert(
         "orderType".to_string(),
         Value::String(order_type.to_string()),
@@ -279,7 +277,6 @@ pub(super) fn build_submit_body(
         "quantity".to_string(),
         decimal_to_json(order.quantity.value),
     );
-    insert_order_prices(order, &mut order_object)?;
 
     Ok(Value::Object({
         let mut map = Map::new();
@@ -294,39 +291,50 @@ pub(super) fn build_submit_body(
 fn insert_order_prices(
     order: &ValidatedOrder,
     order_object: &mut Map<String, Value>,
-) -> Result<(), GatewayError> {
+) -> Result<&'static str, GatewayError> {
     match order.order_type {
         PreviewOrderType::Limit => {
             let limit_price = required_money(order.limit_price.as_ref(), "limit")?;
             order_object.insert("price".to_string(), decimal_to_json(limit_price.amount));
+            Ok("LMT")
         }
         PreviewOrderType::Stop => {
             let stop_price = required_money(order.stop_price.as_ref(), "stop")?;
-            order_object.insert("auxPrice".to_string(), decimal_to_json(stop_price.amount));
+            order_object.insert("price".to_string(), decimal_to_json(stop_price.amount));
+            Ok("STP")
         }
         PreviewOrderType::StopLimit => {
             let limit_price = required_money(order.limit_price.as_ref(), "limit")?;
             let stop_price = required_money(order.stop_price.as_ref(), "stop")?;
             order_object.insert("price".to_string(), decimal_to_json(limit_price.amount));
             order_object.insert("auxPrice".to_string(), decimal_to_json(stop_price.amount));
+            Ok("STP LMT")
         }
         PreviewOrderType::TrailingStop => {
-            if let Some(amount) = &order.trailing_amount {
-                order_object.insert("auxPrice".to_string(), decimal_to_json(amount.amount));
-            } else if let Some(percent) = order.trailing_percent {
-                order_object.insert("trailingPercent".to_string(), decimal_to_json(percent));
+            let (kind, offset) = if let Some(amount) = &order.trailing_amount {
+                ("amt", amount.amount)
             } else {
-                return Err(GatewayError::new(
-                    ErrorCode::OrderValidationFailed,
-                    "Broker submit requires a trailing amount or percent",
-                    false,
-                    Some("Provide a trailing offset in the validated order".to_string()),
-                ));
+                (
+                    "%",
+                    order
+                        .trailing_percent
+                        .ok_or_else(|| invalid_order_field("trailing offset"))?,
+                )
+            };
+            order_object.insert("trailingType".into(), Value::String(kind.into()));
+            order_object.insert("trailingAmt".into(), decimal_to_json(offset));
+            if let Some(stop) = &order.stop_price {
+                order_object.insert("price".into(), decimal_to_json(stop.amount));
             }
+            Ok("TRAIL")
         }
-        PreviewOrderType::Market => unreachable!("market orders are refused before price mapping"),
+        PreviewOrderType::Market => Err(GatewayError::new(
+            ErrorCode::OrderValidationFailed,
+            "Broker submit refuses market orders",
+            false,
+            Some("Submit a limit order with an explicit price".to_string()),
+        )),
     }
-    Ok(())
 }
 
 fn required_money<'a>(value: Option<&'a Money>, field: &str) -> Result<&'a Money, GatewayError> {

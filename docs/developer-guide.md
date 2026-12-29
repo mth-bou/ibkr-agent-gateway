@@ -1,248 +1,82 @@
-# Developer Guide
+# Developer guide
 
-This guide is the shortest path for developers who want to use or extend
-`ibkr-agent-gateway`.
+For client setup, start with the [local demo](getting-started-local.md).
+For embedding, use the [Rust SDK](public-api.md).
 
-## Codebase and Current Scope
+## Codebase and current scope
 
-The package is a single Cargo crate. `src/public/` defines the supported Rust
-facade, `src/cli/` constructs command/server runtimes, and `src/internal/`
-contains domain, broker, risk, approval, orders, audit, MCP/OAuth, sidecar and
-provider modules. Historical specs mentioning `crates/ibkr-*/` predate this
-consolidation.
+One Cargo package builds the `ibkr-agent` binary and `ibkr_agent_gateway`
+library. The implementation is organized by domain.
 
-The high-level `Gateway` SDK supports session status, keepalive, account listing
-and contract search. CLI/MCP have a wider surface. Tool discovery declares an
-interface; fake fixture availability does not guarantee a real CPAPI adapter.
-See [production readiness](production-readiness.md) for supported broker reads
-and remaining qualification work. The network sidecar is locally tested with
-running relay/daemon processes and mock CPAPI; target-host and actual broker
-qualification remain open. Provider tests are local snapshots.
+| Area | Responsibility |
+|------|----------------|
+| `src/lib.rs`, `src/public/` | Public Rust types and service exports |
+| `src/bin/ibkr-agent.rs`, `src/cli/` | CLI parsing, profile selection, runtime construction and commands |
+| `src/internal/mcp/` | Tool schemas, discovery, handlers and transports |
+| `src/internal/auth/`, `src/internal/oauth/` | Scopes, identities and remote token validation |
+| `src/internal/domain/`, `src/internal/config/` | Shared types, policies and configuration validation |
+| `src/internal/backend/`, `src/internal/cpapi/`, `src/internal/sidecar/` | Read adapters, Client Portal API and remote read relay |
+| `src/internal/risk/`, `src/internal/approval/`, `src/internal/orders/` | Preview checks, decisions, execution gates and recovery |
+| `src/internal/audit/` | Redacted events, SQLite workflow state, migrations and backup |
+| `tests/`, `examples/` | Integration contracts, fixtures and runnable examples |
 
-## Install and Run
+## Install and run
 
-From this checkout:
-
-```bash
-cargo run --bin ibkr-agent -- health --json
-cargo run --bin ibkr-agent -- accounts list --json
-```
-
-Install the CLI locally:
+The checkout pins Rust and includes the SQLite driver. With Cargo and a
+native build toolchain available, check local reads without installing a
+binary or connecting to IBKR.
 
 ```bash
-cargo install --path .
-ibkr-agent health --json
+cargo run --locked --bin ibkr-agent -- accounts list --json
+cargo run --locked --bin ibkr-agent -- mcp serve --transport stdio --describe --json
 ```
 
-`health` is a process-liveness check. Verify broker status, session requirements
-and authenticated reads separately before concluding that the integration
-works. An installed binary does not imply an authenticated IBKR session.
+## Backend modes
 
-Embed the library from another local Rust project:
+`IbkrBackend` provides session and account reads. CLI and MCP share the
+backend selected by the runtime. Order services use separate
+`PaperOrderWriter` and `LiveOrderWriter` interfaces.
 
-```bash
-cargo add ibkr-agent-gateway --path /path/to/ibkr-agent-gateway
-```
+- `fake` uses embedded CLI samples. The SDK reads [fixture files](public-api.md#gateway).
+- `client_portal_gateway` connects to a [signed-in local gateway](ibkr-client-portal-gateway.md).
+  Broker writes require explicit writer selection and policy checks.
+- `sidecar_relay` routes reads through a [private relay and daemon](sidecar-relay.md).
+  Only the daemon connects to the local broker.
 
-```rust
-use ibkr_agent_gateway::prelude::*;
+## CLI surface
 
-#[tokio::main]
-async fn main() -> Result<(), GatewayError> {
-    let gateway = Gateway::new(GatewayConfig::fake_local())?;
-    let accounts = gateway.list_accounts().await?;
-    println!("visible_accounts={}", accounts.len());
-    Ok(())
-}
-```
-
-`GatewayConfig::fake_local()` resolves `tests/fixtures/cpapi/` relative to the
-process working directory. When embedding outside this checkout, use
-`GatewayConfig::fake_with_fixture_root(...)` with a fixture directory or use an
-explicit Client Portal configuration. Installing the binary does not install a
-fixture directory into every caller's working directory.
-
-## Backend Modes
-
-Use `GatewayConfig::fake_local()` while developing. It reads deterministic
-fixtures from `tests/fixtures/cpapi/` and needs no broker session.
-
-Use `GatewayConfig::client_portal(url)` only when the Interactive Brokers
-Client Portal Gateway is already running and manually authenticated outside this
-project. HTTPS requires certificate verification. For a private loopback CA,
-see [Client Portal Gateway](ibkr-client-portal-gateway.md).
-
-For production-like deployments, read
-[production-readiness.md](production-readiness.md). The CLI runner defaults to
-fake fixtures only when `--config` is omitted. A real broker CLI run should pass
-an explicit YAML config, such as `config/local.example.yaml`, and supply the
-configured audit HMAC secret through the environment. Offline fixture timestamps
-are historical; do not disable live freshness guards to make a fake quote look
-current.
-
-Use `GatewayConfig::sidecar_relay(url)` to read through the authenticated remote
-relay, with `IBKR_RELAY_GATEWAY_TOKEN` in the gateway environment. In CLI YAML,
-select `broker.backend: sidecar_relay`, set `broker.base_url` to the relay URL and
-keep `allow_insecure_tls_for_localhost: false`. Relay clients verify TLS; HTTP
-is allowed only with a literal loopback IP for local tests. The local daemon
-uses separate standalone settings and a separate role token. Follow
-[sidecar-relay.md](sidecar-relay.md) for `sidecar serve`, `run`, durable `revoke`
-and the shipped configuration examples. This transport carries only typed reads;
-it does not provide a remote order writer or replace MCP OAuth.
-
-## CLI Surface
-
-Read and session inspection:
-
-```bash
-ibkr-agent backend status --json
-ibkr-agent session requirements --json
-ibkr-agent account summary --account DU1234567 --json
-ibkr-agent portfolio snapshot --account DU1234567 --json
-ibkr-agent positions list --account DU1234567 --json
-ibkr-agent market snapshot --contract-id 265598 --json
-ibkr-agent executions list --account DU1234567 --json
-```
-
-CLI contract search/resolve apply the requested asset class, currency and
-exchange before unique resolution. Unsupported or mismatched filters refuse
-instead of silently selecting another instrument.
-
-Order preview is non-executable and must be explicitly enabled:
-
-```bash
-ibkr-agent orders preview \
-  --account DU1234567 \
-  --symbol AAPL \
-  --side buy \
-  --quantity 1 \
-  --limit-price 100 \
-  --currency USD \
-  --enable-preview \
-  --json
-```
-
-Paper submit/cancel commands require explicit paper enablement and an
-idempotency key. Submit also requires the approval id returned by
-`approvals create`:
-
-```bash
-ibkr-agent approvals create --account DU1234567 --preview-id <preview_id> --ttl-seconds 300 --json
-ibkr-agent orders submit --account DU1234567 --approval-id <approval_id> --idempotency-key paper-submit-001 --enable-paper --json
-ibkr-agent orders cancel --account DU1234567 --broker-order-id paper-order-local --idempotency-key paper-cancel-001 --enable-paper --json
-```
-
-The examples above use the default simulated paper writer. A real paper run
-requires explicit `paper_trading.enabled`, an account allowlist, the Client
-Portal backend and `--paper-broker client-portal` on submit/cancel or MCP server
-startup. See [paper-orders.md](paper-orders.md) for setup and qualification.
-
-CLI live submit and cancel run the full gate stack and then call a
-`LiveOrderWriter`. The CLI defaults to `LocalCandidateLiveWriter`, so the
-broker order id is a deterministic `local-candidate-*` value. Use
-`--live-broker client-portal` with a Client Portal Gateway config to call
-`ClientPortalLiveWriter` from the CLI; `--live-broker refusing` is available
-for fail-closed checks. Every live invocation also requires a complete enabled
-`live_trading.limit_policy` matching `live_trading.risk_policy_id`; no AAPL,
-quantity or dollar limit is silently created. The command below assumes that
-configuration, an approved preview and current valid quotes. SDK applications
-can inject their own writer and trusted policy registry (see
-[production readiness](production-readiness.md)):
-
-```bash
-ibkr-agent --config <live-config.yaml> kill-switch open --reason "review complete" --json
-ibkr-agent --config <live-config.yaml> orders live-submit \
-  --account DU1234567 \
-  --approval-id <approval_id> \
-  --idempotency-key live-submit-001 \
-  --enable-live \
-  --live-scope \
-  --acknowledge-paper-to-live \
-  --live-broker local-candidate \
-  --json
-```
-
-Live incident control uses the persistent database shared with the server:
-
-```bash
-ibkr-agent --config <live-config.yaml> kill-switch status --json
-ibkr-agent --config <live-config.yaml> kill-switch close --reason "operator incident" --json
-```
-
-See [live-runbook.md](live-runbook.md) for reopening, scopes and existing-order
-handling. A local development database is not the deployed server's control.
-
-Audit review:
-
-```bash
-ibkr-agent audit tail --limit 20 --json
-ibkr-agent audit export --limit 500 --json
-ibkr-agent audit verify --json
-```
+The runtime loads permissions, audit storage and broker configuration.
+Use [CLI commands](tools.md) for examples and `ibkr-agent help` for current
+arguments. Keep command handling separate from domain rules shared with MCP.
 
 ## MCP
 
-Local stdio MCP:
+Local stdio uses a [permission profile](scopes.md#local-profiles) or explicit
+scopes. [Remote HTTP](remote-mcp-oauth.md) intersects token grants with the
+configured allowlist. Discovery filters schemas by capabilities and scopes.
+Handlers enforce access independently for each request.
 
-```bash
-ibkr-agent mcp serve --transport stdio --describe --json
-ibkr-agent mcp serve --transport stdio --json
-```
-
-`--describe` exits after a smoke-check description. Without it, the command
-runs the stdio JSON-RPC loop, advertises only tools enabled by local scopes, and
-audits every tool call.
-
-Remote HTTP MCP is disabled by default. Enabling it requires complete
-remote MCP runtime config, an OAuth/OIDC issuer, RS256/RSA JWKS validation, a
-token-id HMAC secret, accepted audiences, allowed scopes, and the independent
-safety flag. In CLI YAML, that safety flag is `safety.remote_mcp_enabled`; the
-SDK-facing `GatewayConfiguration` field is `safety.remote_public_mcp_enabled`.
-
-```bash
-ibkr-agent --config config/remote.example.yaml mcp serve --transport http --enable-remote-mcp --bind 127.0.0.1:8080
-```
-
-The HTTP listener serves protected-resource metadata and routes authorized
-JSON-RPC requests on `POST /mcp`. See
-[remote-mcp-oauth.md](remote-mcp-oauth.md).
-
-Example client configs live under `examples/mcp-clients/`.
+When adding a tool, update the schema, capability checks, handler, audit
+metadata and [registry](mcp-local.md#tool-registry). Test both discovery and
+direct calls, including denied requests and unsupported backends.
 
 ## Validation
 
-Run these after behavior changes and before committing:
+Run the [testing and packaging checks](testing.md). The default suite covers
+public consumers. Internal integration tests and global line coverage use
+`unstable-internal-test-support`. Keep local, CI, broker, provider and
+[deployment evidence](production-readiness.md) separate.
 
-```bash
-cargo fmt --check
-cargo clippy --workspace --all-targets --features unstable-internal-test-support -- -D warnings
-cargo test --workspace
-cargo test --workspace --features unstable-internal-test-support
-cargo llvm-cov --locked --workspace --features unstable-internal-test-support --lcov --output-path target/coverage/lcov.info --fail-under-lines 90
-cargo doc --workspace --no-deps
-mdbook build
-cargo audit --deny warnings
-```
+## Safety rules for contributors
 
-Global line coverage is enforced at 90% over workspace source, including the
-internal-feature runtime paths. See [testing.md](testing.md) for reports,
-toolchain requirements and the distinction between local and CI evidence.
+Preserve redaction at every output boundary. Keep provider-specific behavior
+in examples and compatibility tests. Require explicit permission before
+writes and preserve one-use approvals, idempotency, durable audit and
+[recovery controls](package-operations.md).
 
-Run packaging checks before release work:
+## Contributing
 
-```bash
-cargo package --allow-dirty --no-verify --list
-cargo publish --dry-run --locked
-```
-
-## Safety Rules for Contributors
-
-- Do not return broker cookies, bearer tokens, credentials, raw headers, local
-  paths, or raw session material from any CLI, MCP, log, fixture, or audit path.
-- Keep broker logic provider-neutral; provider-specific behavior belongs in
-  compatibility examples and tests.
-- Keep write-capable flows fail-closed unless explicit config, scope, approval,
-  idempotency, audit, and risk gates are satisfied.
-- Preserve the public facade boundary in `src/public/*` and `src/lib.rs`; keep
-  implementation details under `src/internal/*`.
+Include a regression test for each behavior fix. Keep commits focused and
+update affected guides, examples and release notes. The [contribution guide](https://github.com/mth-bou/ibkr-agent-gateway/blob/master/CONTRIBUTING.md)
+covers pull requests and releases. Disclose vulnerabilities privately through
+the [security policy](https://github.com/mth-bou/ibkr-agent-gateway/blob/master/SECURITY.md).

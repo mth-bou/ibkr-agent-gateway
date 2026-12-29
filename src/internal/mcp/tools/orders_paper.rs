@@ -11,6 +11,17 @@ pub const PAPER_ORDER_SUBMIT_TOOL: &str = "ibkr_paper_order_submit";
 pub const PAPER_ORDER_CANCEL_TOOL: &str = "ibkr_paper_order_cancel";
 /// Paper modify tool.
 pub const PAPER_ORDER_MODIFY_TOOL: &str = "ibkr_paper_order_modify";
+/// Local, opt-in preview simulation. Never available over HTTP.
+pub(crate) const PAPER_ORDER_SIMULATE_TOOL: &str = "ibkr_paper_order_simulate";
+
+pub(crate) fn paper_order_simulate_schema() -> ToolSchema {
+    ToolSchema {
+        name: PAPER_ORDER_SIMULATE_TOOL.to_string(),
+        scope: ORDERS_PAPER_SUBMIT.to_string(),
+        input_schema: object_schema(&["preview_id"]),
+        output_schema: safe_output_schema(),
+    }
+}
 
 /// Schema for paper submit.
 #[must_use]

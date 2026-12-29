@@ -48,6 +48,7 @@ pub(crate) async fn create_for(
             Some("Create the approval for the account used by the preview".to_string()),
         ));
     }
+    preview_record.require_mode(purpose.account_mode())?;
     if preview_record.preview.expires_at <= OffsetDateTime::now_utc() {
         return Err(GatewayError::new(
             ErrorCode::PaperApprovalRequired,

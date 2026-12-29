@@ -1,106 +1,83 @@
-# Provider Compatibility
+# Provider compatibility
 
-The gateway exposes provider-neutral MCP tools. Production modules have no
-OpenAI or Anthropic SDK dependency. The official Rust MCP SDK `rmcp` is a
-development-only dependency for protocol tests.
+Clients choose and authenticate the model. The gateway implements MCP
+without production dependencies on a model provider SDK. The Rust MCP SDK
+`rmcp` is used in protocol tests.
 
 ## Integration modes
 
-| Mode | Requirements |
-|------|--------------|
-| Embedded Rust SDK | Public `Gateway` facade and supported backend configuration |
-| Local CLI or MCP stdio | Local configuration, scopes, backend and audit |
-| Remote MCP HTTP | Explicit activation, HTTPS, OAuth issuer/JWKS, audiences, scopes and audit |
-| Sidecar read backend | Private relay/daemon and local Client Portal Gateway |
+| Mode | Setup |
+|------|-------|
+| [Local stdio](getting-started-local.md) | The client launches a child process with a local profile. No hosted OAuth service is required. |
+| [Remote HTTP](remote-mcp-oauth.md) | A connector reaches an explicitly enabled HTTPS endpoint. An external issuer supplies tokens that the gateway validates. |
+| [Embedded Rust](public-api.md) | The host constructs a gateway and handles application authorization. |
 
-Local CLI/stdio and the embedded SDK require no MCP OAuth service. Remote MCP
-is disabled by default. The configured issuer supplies tokens; the gateway
-verifies them and does not implement an OAuth authorization server. Broker
-session authentication is separate from MCP authorization. Sidecar role
-credentials are also separate from MCP OAuth.
-
-## Qualification status
-
-| Client/transport | Automated evidence | Remaining validation |
-|------------------|--------------------|----------------------|
-| Cursor CLI stdio | Tool discovery exercised with the shipped profile and a fake backend | Health calls and scope-denial session evidence |
-| Cursor IDE / Continue stdio | Launch profiles exercised with mock CPAPI; stdio protocol tested with the official MCP SDK | Actual application sessions |
-| Generic MCP HTTP/OAuth | Production TCP listener exercised with synthetic RS256 credentials and the official MCP SDK | External issuer and TLS deployment |
-| OpenAI / Anthropic remote connectors | Local protocol/schema contracts | Actual connector sessions against HTTPS/OAuth test infrastructure |
-
-Automated tests cover initialization, scope-filtered discovery, JSON Schemas,
-structured results, authorization denials and selected configuration/audit.
-They do not authenticate actual providers or IBKR. Dated measurements are in
-the source checkout's `specs/012-provider-qualification/validation.md`.
+Broker login is separate in all modes. The optional [sidecar](sidecar-relay.md)
+uses its own credentials for remote reads.
 
 ## Client profiles
 
-Profiles are under `examples/mcp-clients/`:
+Use [generated client entries](getting-started-local.md#first-connection)
+for absolute paths and a private key file. The manual templates in
+`examples/mcp-clients/` accept these settings.
 
-| Profile | Usage |
-|---------|-------|
-| `generic-inspector.json` | Inspector command/arguments |
-| `cursor.json` | Cursor stdio server entry |
-| `continue.yaml` | Native Continue MCP block |
-| `continue.json` | Cursor-compatible JSON import in `.continue/mcpServers/` |
-| `cursor-remote-oauth.json` | Remote HTTPS/public OAuth client template |
+| Template | Configuration |
+|----------|---------------|
+| `generic-inspector.json` | Set the executable, configuration path and child environment in the inspector. |
+| `cursor.json` | Resolve `IBKR_AUDIT_HMAC_SECRET` with `${env:IBKR_AUDIT_HMAC_SECRET}`. |
+| `continue.yaml` or `continue.json` | Use one file in `.continue/mcpServers/` and resolve `${{ secrets.IBKR_AUDIT_HMAC_SECRET }}`. |
+| `cursor-remote-oauth.json` | Set the HTTPS endpoint and the public client ID via `IBKR_MCP_OAUTH_CLIENT_ID`. |
 
-Set the executable and absolute gateway config path. `--config` selects the
-configuration; the CLI does not read `IBKR_CONFIG`. Profiles explicitly pass
-`IBKR_AUDIT_HMAC_SECRET` to the MCP child process: Cursor uses
-`${env:IBKR_AUDIT_HMAC_SECRET}`; Continue uses
-`${{ secrets.IBKR_AUDIT_HMAC_SECRET }}` through its local secret resolution.
-Match this name to `audit.hmac_secret_env` in the gateway configuration. For the
-inspector, configure the child-process environment through the client settings.
-Keep credential values outside profiles. The Continue YAML and JSON profiles
-are alternative configurations.
-
-```bash
-ibkr-agent --config /absolute/path/gateway.yaml mcp serve --transport stdio --describe --json
-ibkr-agent --config /absolute/path/gateway.yaml mcp serve --transport stdio
-```
-
-`--describe` prints a description and exits; omit it in actual MCP clients.
-Health indicates process liveness, not an authenticated IBKR session.
-
-The remote Cursor template interpolates a public `CLIENT_ID` from environment.
-Customize its HTTPS endpoint. Interactive OAuth in Continue has not been
-validated. Profile references: [Cursor MCP](https://cursor.com/docs/mcp) and
-[Continue MCP](https://docs.continue.dev/customize/deep-dives/mcp).
+For manual stdio templates, set an absolute path after `--config`. Match
+`audit.hmac_secret_env` to the child environment variable. The CLI ignores
+`IBKR_CONFIG`. Keep secret values outside templates. When the client
+cannot find `ibkr-agent`, set the full path to the executable. Check its
+arguments with [local inspection](mcp-local.md#local-stdio).
+See [Cursor MCP](https://cursor.com/docs/mcp) and [Continue MCP](https://docs.continue.dev/customize/deep-dives/mcp).
 
 ## Deployment diagnostic
 
-With a configured [remote MCP service](remote-mcp-oauth.md), supply a dedicated
-OAuth token carrying only `ibkr:health:read` through the named environment variable:
+For a configured remote endpoint, replace the example URLs and supply a
+dedicated token with only `ibkr:health:read` through `IBKR_COMPAT_TOKEN`.
 
 ```bash
 ibkr-agent compat-probe --endpoint https://gateway.example.com/mcp --issuer https://auth.example.com/ --token-env IBKR_COMPAT_TOKEN --json
 ```
 
-The diagnostic checks missing-token rejection, canonical metadata and issuer,
-invalid-signature rejection, initialization, health-only discovery, a health
-call and account-scope denial. It verifies metadata before sending credentials,
-requires HTTPS, rejects redirects, limits requests to 5 seconds and the overall
-run to 30 seconds, and caps JSON bodies at 256 KiB, including chunked responses.
+The probe verifies metadata before sending credentials. It checks issuer,
+missing-token and invalid-signature rejection, initialization, tool discovery,
+health and account-scope denial. It requires HTTPS, rejects redirects and
+limits JSON bodies to 256 KiB. Requests time out after 5 seconds and the full
+run after 30 seconds.
 
-The report includes UTC time, endpoint, issuer, probe/server versions,
-correlation id, check results and duration. It excludes credentials, remote
-error bodies and tool payloads. Failures exit nonzero. The report always sets
-`provider_qualification: false`; it does not prove a provider/client session.
+Failures exit nonzero. The report records timing, versions, endpoint, issuer,
+correlation ID and outcomes. It excludes credentials and tool payloads.
+`provider_qualification` remains false even on success.
+
+## Qualification status
+
+| Client or transport | Recorded evidence | Still to verify |
+|---------------------|-------------------|-----------------|
+| Cursor CLI over stdio | Discovery with the shipped profile and demo | Health call and scope denial |
+| Cursor IDE and Continue | Launch profiles with simulated Client Portal and SDK protocol tests | Actual application sessions |
+| MCP HTTP with OAuth | TCP listener with synthetic RS256 tokens and protocol tests | External issuer and TLS deployment |
+| [OpenAI](https://developers.openai.com/api/docs/guides/tools-connectors-mcp) and [Anthropic](https://platform.claude.com/docs/en/agents-and-tools/mcp-connector) connectors | Local protocol and schema tests | Authenticated connector sessions |
+
+### Local discovery checks on 2026-12-29
+
+Claude Code 2.1.318 reported both generated `claude-desktop.json` entries
+connected in separate read-only and fake paper tests. Codex CLI 0.180.0
+loaded the generated TOML and discovered 12 and 29 tools respectively.
+These isolated checks predate the [analytics tools](agent-analytics.md).
+They exercised neither Claude Desktop nor authenticated model sessions.
+Use [transport inspection](mcp-local.md#local-stdio) for current counts.
 
 ## Session evidence
 
-Record client/version, transport, model when applicable, gateway commit/version,
-UTC time, granted scopes, schema hashes, call outcomes and correlation ids.
-Remote sessions also require resource/issuer and authentication-denial evidence.
-Use `not_applicable` for OAuth-only fields in stdio records. Store redacted
-summaries and evidence references, not headers, credentials or account data.
-The [session record template](provider-session-record.example.json) starts with
-`status: not_run` and does not establish qualification.
-
-Actual application/provider sessions are required for qualification; snapshots
-and direct protocol probes are separate evidence. Remote connector references:
-[OpenAI MCP](https://developers.openai.com/api/docs/guides/tools-connectors-mcp)
-and [Anthropic MCP](https://platform.claude.com/docs/en/agents-and-tools/mcp-connector).
-Provider qualification does not establish broker authentication or authorize
-paper/live trading.
+Record each client and transport separately in the [session template](provider-session-record.example.json).
+Include versions, model where applicable, gateway revision, UTC time,
+granted scopes, schema hashes, outcomes and correlation IDs. For remote
+sessions include resource, issuer and authentication denials. Use
+`not_applicable` for OAuth fields in stdio records. Keep only redacted
+summaries and evidence references. [Broker qualification](broker-qualification.md)
+is independent of provider compatibility.

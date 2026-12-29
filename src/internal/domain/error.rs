@@ -59,6 +59,8 @@ pub enum ErrorCode {
     BrokerSessionExpired,
     /// Broker backend is unavailable.
     BrokerBackendUnavailable,
+    /// The order request failed while connecting, before any dispatch.
+    BrokerRequestNotSent,
     /// Broker rate limit was reached.
     BrokerRateLimited,
     /// Broker capability is unavailable.

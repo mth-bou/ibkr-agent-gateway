@@ -1,5 +1,6 @@
 //! MCP handlers for explicit live order tools.
 
+use super::tool_io::arg_string;
 use super::{
     order_workflows::parse_modify_fields,
     tools::orders_live::{LIVE_ORDER_CANCEL_TOOL, LIVE_ORDER_MODIFY_TOOL, LIVE_ORDER_SUBMIT_TOOL},
@@ -12,14 +13,16 @@ use crate::internal::{
     auth::{ORDERS_LIVE_CANCEL, ORDERS_LIVE_MODIFY, ORDERS_LIVE_SUBMIT, ScopeSet},
     backend::IbkrBackend,
     config::LiveTradingConfig,
-    domain::{AccountId, BrokerOrderId, ErrorCode, GatewayError, OrderPreviewId},
+    domain::{AccountMode, ErrorCode, GatewayError, OrderPreviewId},
     mcp::enforce_scope,
     orders::{
         IdempotencyKey, KillSwitch, LiveCancelRequest, LiveModifyRequest, LiveOrderWriter,
         LiveSubmitRequest, OrderModifyFields, PaperToLiveMigrationChecklist,
         cancel_live_order_without_local_idempotency, handle_pending_order_error,
-        modify_live_order_without_local_idempotency, stable_request_hash,
-        submit_live_order_without_local_idempotency,
+        inputs::{parse_account_id, parse_broker_order_id},
+        modify_live_order_without_local_idempotency,
+        receipt::{receipt_payload, replay_payload},
+        stable_request_hash, submit_live_order_without_local_idempotency,
     },
     risk::{LivePolicyRegistry, apply_live_rate_counters, live_limit_context_for_order},
 };
@@ -89,7 +92,7 @@ pub async fn handle_live_submit(
         .replay_order_idempotency(&idempotency_key, &request_hash)
         .await?
     {
-        return Ok(payload);
+        return Ok(replay_payload(payload));
     }
 
     let approval = context
@@ -119,6 +122,7 @@ pub async fn handle_live_submit(
         ));
     }
 
+    preview_record.require_mode(AccountMode::Live)?;
     let market_snapshot = context
         .backend
         .market_snapshot(&preview_record.validated_order.contract_id)
@@ -194,7 +198,11 @@ pub async fn handle_live_submit(
             return Err(error);
         }
     };
-    let payload = serde_json::to_value(&result.lifecycle).map_err(output_error)?;
+    let payload = receipt_payload(
+        &result.lifecycle,
+        context.writer.is_simulation(),
+        Some(context.backend.kind()),
+    )?;
     context
         .audit_writer
         .complete_live_order_workflow(
@@ -230,7 +238,7 @@ pub async fn handle_live_cancel(
         .replay_order_idempotency(&idempotency_key, &request_hash)
         .await?
     {
-        return Ok(payload);
+        return Ok(replay_payload(payload));
     }
 
     let request = LiveCancelRequest {
@@ -267,7 +275,11 @@ pub async fn handle_live_cancel(
             return Err(error);
         }
     };
-    let payload = serde_json::to_value(&result.lifecycle).map_err(output_error)?;
+    let payload = receipt_payload(
+        &result.lifecycle,
+        context.writer.is_simulation(),
+        Some(context.backend.kind()),
+    )?;
     context
         .audit_writer
         .complete_live_order_workflow(
@@ -310,7 +322,7 @@ pub async fn handle_live_modify(
         .replay_order_idempotency(&idempotency_key, &request_hash)
         .await?
     {
-        return Ok(payload);
+        return Ok(replay_payload(payload));
     }
 
     let approval = context
@@ -339,6 +351,7 @@ pub async fn handle_live_modify(
             Some("Use the account id from the approved replacement preview".to_string()),
         ));
     }
+    preview_record.require_mode(AccountMode::Live)?;
     let market_snapshot = context
         .backend
         .market_snapshot(&preview_record.validated_order.contract_id)
@@ -418,7 +431,11 @@ pub async fn handle_live_modify(
             return Err(error);
         }
     };
-    let payload = serde_json::to_value(&result.lifecycle).map_err(output_error)?;
+    let payload = receipt_payload(
+        &result.lifecycle,
+        context.writer.is_simulation(),
+        Some(context.backend.kind()),
+    )?;
     context
         .audit_writer
         .complete_live_order_workflow(
@@ -454,42 +471,6 @@ struct LiveModifyMcpFingerprint<'a> {
     changes: &'a OrderModifyFields,
 }
 
-fn arg_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, GatewayError> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            GatewayError::new(
-                ErrorCode::ConfigInvalid,
-                format!("Missing MCP argument: {key}"),
-                false,
-                Some("Send a valid MCP live order request".to_string()),
-            )
-        })
-}
-
-fn parse_account_id(account_id: &str) -> Result<AccountId, GatewayError> {
-    AccountId::new(account_id).ok_or_else(|| {
-        GatewayError::new(
-            ErrorCode::InputMissingAccount,
-            "Account id is required",
-            false,
-            Some("Select one account explicitly".to_string()),
-        )
-    })
-}
-
-fn parse_broker_order_id(broker_order_id: &str) -> Result<BrokerOrderId, GatewayError> {
-    BrokerOrderId::new(broker_order_id).ok_or_else(|| {
-        GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Broker order id is required",
-            false,
-            Some("Provide a broker order id".to_string()),
-        )
-    })
-}
-
 fn missing_approval() -> GatewayError {
     GatewayError::new(
         ErrorCode::PaperApprovalRequired,
@@ -505,14 +486,5 @@ fn missing_preview() -> GatewayError {
         "Live submit requires the approved preview to be present",
         false,
         Some("Create a fresh preview and approval before live submit".to_string()),
-    )
-}
-
-fn output_error(_error: serde_json::Error) -> GatewayError {
-    GatewayError::new(
-        ErrorCode::OutputUnsafe,
-        "Failed to serialize live MCP result",
-        false,
-        Some("Retry the MCP request".to_string()),
     )
 }

@@ -1,37 +1,22 @@
-# Documentation
+# IBKR Agent Gateway
 
-This directory contains developer-facing usage, production, and operations
-documentation.
+[Connect an agent to the offline demo](getting-started-local.md) to inspect
+a sample portfolio without an IBKR account. The client handles model access.
+Local stdio needs no OAuth service.
 
-## Start Here
+| Goal | Start here | Next step |
+|---|---|---|
+| Use an existing installation | [Upgrade from v0.6.0](getting-started-local.md#upgrading-from-v060) | [Diagnose failures](troubleshooting.md) |
+| Read an IBKR account | [Connect Client Portal](getting-started-local.md#connect-a-local-broker) | [Verify the broker session](ibkr-client-portal-gateway.md) |
+| Analyze a portfolio | [Pick a profile](scopes.md#local-profiles) | [Try the analytics examples](agent-analytics.md) |
+| Inspect available operations | [MCP tool registry](mcp-local.md#tool-registry) | [CLI reference](tools.md) |
+| Estimate an order | [Preview and impact](order-preview.md) | [Simulate a paper order](mcp-local.md#offline-paper-simulation) |
+| Use broker paper trading | [Paper orders](paper-orders.md) | [Validate the full cycle](broker-qualification.md) |
+| Review live trading | [Readiness checklist](paper-to-live.md) | [Live runbook](live-runbook.md) |
+| Embed the Rust SDK | [Public API](public-api.md) | [Build and test](developer-guide.md) |
+| Deploy remotely | [HTTP and OAuth](remote-mcp-oauth.md) | [Deployment checks](production-readiness.md) |
+| Maintain state | [Verify audit records](audit-log.md) | [Back up and restore](package-operations.md) |
 
-- [Developer Guide](developer-guide.md): install, CLI, SDK, MCP, order workflows,
-  audit, and validation commands.
-- [Production Readiness](production-readiness.md): deployment checklist,
-  secrets, remote MCP, audit, sidecar, paper, and live gates.
-- [Public API](public-api.md): supported Rust facade modules and examples.
-- [Testing](testing.md): local/CI gates, fixture coverage, replay, secret
-  regression, and performance budgets.
-
-## Feature Guides
-
-- [Client Portal Gateway](ibkr-client-portal-gateway.md): local broker session
-  expectations and troubleshooting.
-- [Read and Tool Commands](tools.md): read-only data, MCP maturity tools,
-  preview, paper, live-gated, bracket, and sidecar commands.
-- [Local and Remote MCP](mcp-local.md): MCP transports, tool registry, forbidden
-  generic write tools, and provider usage.
-- [Remote MCP OAuth/OIDC](remote-mcp-oauth.md): protected resource metadata,
-  RS256/JWKS validation, token-id hashing, rate limiting, and connection caps.
-- [Order Preview](order-preview.md): non-executable previews and deterministic
-  risk checks.
-- [Paper Orders](paper-orders.md): approval and idempotent paper lifecycle.
-- [Paper to Live](paper-to-live.md) and [Live Runbook](live-runbook.md): live
-  trading gates and operational checklist.
-- [Sidecar Relay](sidecar-relay.md): pairing, heartbeat, and local CP Gateway
-  forwarding boundary.
-- [Provider Compatibility](provider-compatibility.md): MCP client targets and
-  provider-neutral compatibility checks.
-- [Audit Log](audit-log.md), [Audit Retention](audit-retention.md), and
-  [Incident Review](incident-review.md): evidence handling and redacted review
-  workflows.
+For a suspected live incident, follow [emergency disable](live-runbook.md#emergency-disable)
+and preserve [incident evidence](incident-review.md). Closing the gateway
+does not cancel orders already at IBKR.

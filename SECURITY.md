@@ -11,16 +11,9 @@ itself should be reported to Interactive Brokers, not here.
 
 ## Supported Versions
 
-Only the most recent minor release line on `master` is supported with security
-fixes. Older lines may receive backports at the maintainer's discretion when
-the fix is mechanical.
-
-| Version | Supported |
-|---------|-----------|
-| 0.5.x   | ✅        |
-| < 0.5.0 | ❌        |
-
-Patch releases (`0.5.y`) are published whenever a security fix lands.
+The [latest released minor line](https://github.com/mth-bou/ibkr-agent-gateway/releases/latest)
+receives security fixes as patch releases. Older lines may receive mechanical
+backports at the maintainer's discretion.
 
 ## Reporting a Vulnerability
 
@@ -40,8 +33,8 @@ Please include:
 - A minimal reproduction (commands, fixtures, or test case). The
   `unstable-internal-test-support` feature is the easiest harness for
   reproducible PoCs.
-- The affected version(s), backend (`fake` / `client-portal`), and transport
-  (CLI / MCP stdio / MCP HTTP / sidecar relay).
+- The affected versions, backend (`fake`, `client_portal_gateway` or
+  `sidecar_relay`) and entry point (SDK, CLI, MCP stdio or MCP HTTP).
 - Whether the reporter wants public credit after disclosure.
 
 Do not include real broker credentials, real account numbers, or real session
@@ -91,14 +84,13 @@ The following are out of scope unless they cause one of the above:
 
 Operators are expected to:
 
-- Run the local Client Portal Gateway over localhost only; the config
-  validator enforces this.
+- Keep the local Client Portal Gateway on loopback. The direct adapter also
+  accepts remote HTTPS endpoints. HTTPS requires certificate verification.
 - Store `CARGO_REGISTRY_TOKEN`, OAuth credentials, JWKS material, and audit
   HMAC keys outside the repo (`.env`, secret store, OS keychain).
-- Treat `unstable-internal-test-support` as an internal feature; never enable
-  it in production builds.
-- Watch the `ibkr-agent audit verify` chain output and quarantine the host on
-  first verification failure.
+- Keep `unstable-internal-test-support` out of production builds.
+- [Verify the audit chain](docs/audit-log.md#review-and-export) with the operator
+  profile and original key. Quarantine the host on the first verification failure.
 
 For non-security questions, use issues or discussions on the public repo
 instead.

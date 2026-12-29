@@ -223,6 +223,14 @@ pub fn fresh_live_fixtures() -> Result<FreshLiveFixtures, Box<dyn std::error::Er
             std::fs::copy(entry.path(), fixtures.root.join(entry.file_name()))?;
         }
     }
+    let accounts = fixtures.root.join("accounts_success.json");
+    std::fs::write(
+        accounts,
+        serde_json::to_vec(&serde_json::json!([{
+            "account_id":account_id(), "account_mode":"live",
+            "account_id_hash":"test-live-account", "metadata_redacted":true
+        }]))?,
+    )?;
     let path = fixtures.root.join("market_snapshot_live.json");
     let mut snapshot: MarketSnapshot = serde_json::from_slice(&std::fs::read(&path)?)?;
     let now = OffsetDateTime::now_utc();

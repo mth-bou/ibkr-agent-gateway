@@ -9,6 +9,10 @@ fn sidecar_forwarder_rejects_secret_like_payload_fields() -> Result<(), Box<dyn 
         serde_json::json!({ "cookie": "session=secret" }),
         serde_json::json!({ "local_path": "/home/user/.ibkr/session" }),
         serde_json::json!({ "nested": { "client_secret": "secret" } }),
+        serde_json::json!({ "nested": [{ "x-api-key": "synthetic" }] }),
+        serde_json::json!({ "password": "[REDACTED]" }),
+        serde_json::json!({ "query": ["Bearer synthetic"] }),
+        serde_json::json!({ "query": "/home/user/.ibkr/session" }),
     ];
 
     for payload in forbidden_payloads {
@@ -28,7 +32,7 @@ fn sidecar_forwarded_request_serialization_contains_only_hashes()
     let forwarded = build_forwarded_broker_request(
         "ibkr_accounts_list",
         "ibkr:accounts:read",
-        &serde_json::json!({ "account_hint": "paper" }),
+        &serde_json::json!({ "account_hint": "paper", "queries": [{"symbol": "AAPL"}] }),
     )?;
     let serialized = serde_json::to_string(&forwarded)?;
 

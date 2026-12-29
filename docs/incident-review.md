@@ -1,44 +1,29 @@
 # Incident Review
 
-Use this template for refused or unexpected broker-gateway behavior, including
-remote MCP auth failures, sidecar relay failures, paper order issues, live gate
-refusals, and live kill switch events.
+## Immediate actions
 
-## Immediate Actions
+1. Stop clients repeating unsafe requests. For possible live exposure,
+   [close the kill switch](live-runbook.md#durable-kill-switch) using the
+   affected gateway's configuration. Check outstanding orders directly with
+   IBKR. Closing the switch cannot recall requests in flight or cancel orders.
+2. Preserve the workflow database and key. Take a
+   [state backup](package-operations.md#complete-state-backup) before recovery.
+   Retain [recent audit records](audit-retention.md#backup) and any older
+   archived evidence covering the incident.
+3. Reconcile uncertain outcomes with broker records before any new submission.
+   Keep the original idempotency keys and receipts.
 
-- Close the live kill switch if live trading may be affected.
-- Preserve audit storage and avoid destructive cleanup.
-- Export relevant audit records as redacted JSONL.
-- Record request ids, event ids, approval ids, idempotency keys, and account id
-  hashes only.
-- Stop any provider, MCP, or sidecar client that is repeating unsafe requests.
+## Review template
 
-## Review Template
+| Record | Include |
+|---|---|
+| Context | Incident ID, UTC interval, gateway version, topology, affected tools and impact |
+| Evidence | Request and audit event IDs, account hashes, approval IDs, idempotency keys, stable error codes |
+| Decisions | Expected and observed results, kill switch state before and after, broker reconciliation |
+| Follow-up | Cause, redacted replay fixture, corrective actions, owner and due date |
 
-- Incident id:
-- Time range:
-- Summary:
-- Affected tools:
-- Affected topology:
-- Audit event ids:
-- Request ids:
-- Account id hashes:
-- Approval ids:
-- Idempotency keys:
-- Stable error codes:
-- Kill switch state before:
-- Kill switch state after:
-- Replay fixture path:
-- Expected decision:
-- Actual decision:
-- Root cause:
-- Customer/operator impact:
-- Follow-up actions:
-- Owner:
-- Due date:
+## Replay expectations
 
-## Replay Expectations
-
-Replay fixtures must contain redacted audit events and expected structured
-decisions only. They must not contain raw bearer tokens, cookies, credentials,
-broker session material, local filesystem paths, or live broker dependencies.
+Replay with synthetic or redacted data and explicit expected decisions.
+Exclude secrets, raw account identifiers, local paths and live broker
+dependencies. Keep incident records private.

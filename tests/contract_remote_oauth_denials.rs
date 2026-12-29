@@ -16,6 +16,34 @@ use std::collections::BTreeMap;
 use time::{Duration, OffsetDateTime};
 
 #[test]
+fn http_facades_resolve_routing_errors_before_authentication()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut config = remote_oauth::remote_config()?;
+    let runtime = HttpMcpRuntime::new(&config, &remote_oauth::jwks())?;
+    for (enabled, tool, status, code) in [
+        (false, None, 404, "remote_mcp_disabled"),
+        (true, None, 400, "missing_tool"),
+        (true, Some("unknown"), 404, "unknown_tool"),
+    ] {
+        config.enabled = enabled;
+        let request = HttpMcpRequest {
+            path: "/mcp".into(),
+            headers: BTreeMap::new(),
+            tool_name: tool.map(str::to_owned),
+            body: serde_json::json!({}),
+        };
+        let response = handle_http_mcp_request(&config, None, &request);
+        assert_eq!(response.status, status);
+        assert_eq!(response.body["error"], code);
+        assert_eq!(
+            response,
+            handle_http_mcp_request_with_runtime(&config, &runtime, &request)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn remote_mcp_missing_token_returns_401() -> Result<(), Box<dyn std::error::Error>> {
     let request = HttpMcpRequest {
         path: "/mcp".to_string(),
@@ -252,6 +280,26 @@ fn remote_mcp_auth_preserves_valid_request_and_session_headers()
 
     assert_eq!(context.request_id.as_uuid(), request_id);
     assert_eq!(context.session_id.as_uuid(), session_id);
+    Ok(())
+}
+
+#[test]
+fn malformed_bearer_attempts_share_the_runtime_quota() -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = remote_oauth::remote_config()?;
+    config.rate_limit_max_requests = 1;
+    let runtime = HttpMcpRuntime::new(&config, &remote_oauth::jwks())?;
+    let request = HttpMcpRequest {
+        path: "/mcp".into(),
+        headers: BTreeMap::from([("authorization".into(), "Bearer malformed".into())]),
+        tool_name: Some("ibkr_accounts_list".into()),
+        body: serde_json::json!({}),
+    };
+    let denied = handle_http_mcp_request_with_runtime(&config, &runtime, &request);
+    assert_eq!(denied.status, 401);
+    assert_eq!(denied.body["error"], "AUTH_TOKEN_INVALID");
+    assert!(denied.headers.contains_key("www-authenticate"));
+    let limited = handle_http_mcp_request_with_runtime(&config, &runtime, &request);
+    assert_eq!(limited.status, 429);
     Ok(())
 }
 

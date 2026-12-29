@@ -27,3 +27,17 @@ fn audit_event_contract_includes_refused_event_type() {
     assert_eq!(event.event_type, AuditEventType::ToolRefused);
     assert_eq!(event.decision, AuditDecision::Refuse);
 }
+
+#[test]
+fn operator_keys_have_redacted_diagnostics_and_distinct_lengths()
+-> Result<(), ibkr_agent_gateway::testing::domain::GatewayError> {
+    use ibkr_agent_gateway::testing::audit::AuditHmacKey;
+    let a = AuditHmacKey::new(b"private-synthetic-audit-key-for-fixtures".to_vec())?;
+    let b = AuditHmacKey::new(b"private-synthetic-audit-key-for-fixtures!".to_vec())?;
+    assert_eq!(a.clone(), a);
+    assert_ne!(a, b);
+    let diagnostics = format!("{a:?}");
+    assert!(diagnostics.contains("len"));
+    assert!(!diagnostics.contains("private"));
+    Ok(())
+}

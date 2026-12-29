@@ -14,8 +14,8 @@ pub use crate::internal::orders::{
     PaperOrderLifecycleRecord, PaperOrderLifecycleStatus, PaperOrderWriter, PaperSubmitReceipt,
     PaperSubmitRequest, PaperSubmitResult, PaperToLiveMigrationChecklist, RefusingLiveWriter,
     RefusingPaperWriter, build_order_audit_event, build_validated_order, cancel_live_order,
-    cancel_paper_order, create_order_preview, submit_live_order, submit_paper_order,
-    validate_paper_to_live_migration,
+    cancel_paper_order, create_order_preview, create_order_preview_with_optional_cost,
+    submit_live_order, submit_paper_order, validate_paper_to_live_migration,
 };
 pub use crate::internal::risk::{
     LiveFrequencyLimit, LiveGate, LiveLimitContext, LiveLimitPolicy, LivePolicyRegistry,

@@ -758,7 +758,9 @@ async fn concurrent_modify_and_cancel_cannot_restore_a_stale_ticket()
             .await?
             .accepted
     );
-    assert!(first.await?.is_err());
+    // The broker confirmed the earlier modification. Recording that fact must
+    // neither strand a writer reservation nor permit another modification.
+    assert!(first.await??.accepted);
     assert!(
         second_writer
             .modify_paper(
@@ -805,7 +807,7 @@ async fn stopped_and_trailing_modifications_preserve_original_fields()
                 order.limit_price = None;
                 changes.stop_price = order.stop_price.clone();
                 expected["orderType"] = json!("STP");
-                expected["auxPrice"] = json!(120);
+                expected["price"] = json!(120);
             }
             PreviewOrderType::StopLimit => {
                 changes.limit_price = order.limit_price.clone();
@@ -823,12 +825,21 @@ async fn stopped_and_trailing_modifications_preserve_original_fields()
                 });
                 changes.trailing_percent = Some(Decimal::new(2, 0));
                 expected["orderType"] = json!("TRAIL");
-                expected["trailingPercent"] = json!(2);
+                expected["trailingType"] = json!("%");
+                expected["trailingAmt"] = json!(2);
             }
             _ => return Err("unexpected order type".into()),
         }
+        let mut original = expected.clone();
+        original["quantity"] = json!(10);
+        original["tif"] = json!("DAY");
+        if kind == PreviewOrderType::TrailingStop {
+            original["trailingType"] = json!("amt");
+            original["trailingAmt"] = json!(1);
+        }
         Mock::given(method("POST"))
             .and(path("/iserver/account/DU1234567/orders"))
+            .and(wiremock::matchers::body_json(json!({"orders":[original]})))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(json!([{"order_id":"1234567892", "order_status":"Submitted"}])),
@@ -946,5 +957,61 @@ async fn ticket_storage_failure_after_broker_acceptance_keeps_submission_reserve
     drop(broker);
     drop(audit);
     let _ = std::fs::remove_file(database);
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_submit_after_cancel_does_not_make_a_ticket_modifiable()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::audit::{AuditHmacKey, SqliteAuditWriter};
+    let server = MockServer::start().await;
+    let db = SqliteAuditWriter::connect(
+        "sqlite::memory:",
+        std::sync::Arc::new(AuditHmacKey::ephemeral()?),
+    )
+    .await?;
+    let writer = ClientPortalPaperWriter::with_config(client(&server)?, paper_config())
+        .with_ticket_store(db);
+    let order = limit_order()?;
+    let id = BrokerOrderId::from_static("1234567892");
+    Mock::given(method("DELETE"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"order_id":"1234567892","order_status":"PendingCancel"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/iserver/account/DU1234567/orders"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"order_id":"1234567892","order_status":"Submitted"}])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    writer
+        .cancel_paper(
+            &order.account_id,
+            &id,
+            &IdempotencyKey::new("early-cancel")?,
+        )
+        .await?;
+    writer
+        .submit_paper(&order, &IdempotencyKey::new("late-reply")?)
+        .await?;
+    assert!(
+        writer
+            .modify_paper(
+                &order.account_id,
+                &id,
+                &quantity_change(),
+                &IdempotencyKey::new("after-late-reply")?
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(server.received_requests().await.ok_or("requests")?.len(), 2);
     Ok(())
 }

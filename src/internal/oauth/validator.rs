@@ -110,6 +110,18 @@ pub struct ValidatedOAuthToken {
 struct JwtHeader {
     alg: String,
     kid: Option<String>,
+    #[serde(
+        default,
+        rename = "crit",
+        deserialize_with = "reject_critical_extensions"
+    )]
+    _crit: (),
+}
+
+// RFC 7515 §4.1.11 requires every critical extension to be understood. This
+// verifier implements none, so even a malformed or null list must be refused.
+fn reject_critical_extensions<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom("Unsupported critical JWS header"))
 }
 
 /// Precompiled OAuth verifier for remote MCP hot paths.
@@ -245,6 +257,22 @@ pub fn validate_bearer_jwt(
     )
 }
 
+// An untrusted key hint may only influence when to re-read the configured JWKS.
+// The verifier still checks the full original token, including its signature.
+pub(crate) fn refresh_key_id(token: &str) -> Option<String> {
+    let (header, _, _, signature) = decode_parts(token).ok()?;
+    if signature.is_empty() {
+        return None;
+    }
+    match header.alg.as_str() {
+        "RS256" => {}
+        #[cfg(feature = "unstable-internal-test-support")]
+        "HS256" => {}
+        _ => return None,
+    }
+    header.kid.filter(|kid| !kid.trim().is_empty())
+}
+
 fn decode_parts(token: &str) -> Result<(JwtHeader, OAuthTokenClaims, &str, Vec<u8>), GatewayError> {
     let Some((header_part, rest)) = token.split_once('.') else {
         return Err(invalid_token(
@@ -372,7 +400,8 @@ fn validate_claims(
     let clamped_skew = config.clock_skew_seconds.min(MAX_CLOCK_SKEW_SECONDS);
     let skew = i64::try_from(clamped_skew).unwrap_or(i64::MAX);
     let now_unix = now.unix_timestamp();
-    if claims.exp.saturating_add(skew) < now_unix {
+    // RFC 7519 §4.1.4 requires the current instant to precede the cutoff.
+    if claims.exp.saturating_add(skew) <= now_unix {
         return Err(GatewayError::new(
             ErrorCode::AuthTokenExpired,
             "JWT is expired",
@@ -391,7 +420,8 @@ fn validate_claims(
         .scope
         .as_deref()
         .unwrap_or_default()
-        .split_whitespace()
+        // RFC 6749 §3.3 uses ASCII SP. Other whitespace must not create grants.
+        .split(' ')
         .filter(|scope| allowed_scopes.contains(*scope))
         .map(ToString::to_string)
         .collect::<BTreeSet<_>>();
@@ -495,6 +525,103 @@ mod verifier_boundaries {
         ))
     }
     #[test]
+    fn only_a_supported_well_formed_jwt_can_hint_at_key_rotation() -> TestResult {
+        let jwt = token(json!({"alg":"RS256","kid":"rotated"}), claims())?;
+        assert_eq!(refresh_key_id(&jwt).as_deref(), Some("rotated"));
+        let (signed_part, _) = jwt.rsplit_once('.').ok_or("signature")?;
+        assert!(refresh_key_id(&format!("{signed_part}.")).is_none());
+        assert!(refresh_key_id("invalid.jwt.parts").is_none());
+        for header in [
+            json!({"alg":"RS256"}),
+            json!({"alg":"RS256","kid":" "}),
+            json!({"alg":"none","kid":"rotated"}),
+            json!({"alg":"RS256","kid":"rotated","crit":["other"]}),
+        ] {
+            assert!(refresh_key_id(&token(header, claims())?).is_none());
+        }
+        let old_keys = Jwks { keys: vec![key()] };
+        let jwt = token(json!({"alg":"HS256","kid":"rotated"}), claims())?;
+        let now = OffsetDateTime::now_utc();
+        assert!(validate_bearer_jwt(&jwt, &config(), &old_keys, None, now).is_err());
+        let mut new_keys = old_keys;
+        new_keys.keys[0].kid = refresh_key_id(&jwt);
+        validate_bearer_jwt(&jwt, &config(), &new_keys, None, now)?;
+        new_keys.keys[0].k = Some(URL_SAFE_NO_PAD.encode(b"different-key"));
+        assert!(validate_bearer_jwt(&jwt, &config(), &new_keys, None, now).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_ascii_space_separates_oauth_scopes() -> TestResult {
+        let verifier = PreparedOAuthVerifier::new(config(), &Jwks { keys: vec![key()] })?;
+        let now = OffsetDateTime::now_utc();
+        let required = "ibkr:health:read";
+        for separator in ["\t", "\n", "\u{a0}", "\u{2003}"] {
+            let mut payload = claims();
+            payload["scope"] = json!(format!("unknown{separator}{required}"));
+            let jwt = token(json!({"alg": "HS256"}), payload)?;
+            assert!(
+                verifier
+                    .validate_bearer_jwt(&jwt, None, now)?
+                    .granted_scopes
+                    .is_empty()
+            );
+            assert_eq!(
+                verifier
+                    .validate_bearer_jwt(&jwt, Some(required), now)
+                    .err()
+                    .map(|e| e.code),
+                Some(ErrorCode::AuthMissingScope)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_is_exclusive_with_and_without_clock_skew() -> TestResult {
+        let expires = 1_800_000_000;
+        let mut payload = claims();
+        payload["exp"] = json!(expires);
+        let jwt = token(json!({"alg": "HS256"}), payload)?;
+        for skew in [0, 30] {
+            let mut cfg = config();
+            cfg.clock_skew_seconds = skew;
+            let verifier = PreparedOAuthVerifier::new(cfg, &Jwks { keys: vec![key()] })?;
+            let cutoff = OffsetDateTime::from_unix_timestamp(expires + i64::try_from(skew)?)?;
+            verifier.validate_bearer_jwt(&jwt, None, cutoff - time::Duration::SECOND)?;
+            assert_eq!(
+                verifier
+                    .validate_bearer_jwt(&jwt, None, cutoff)
+                    .err()
+                    .map(|e| e.code),
+                Some(ErrorCode::AuthTokenExpired)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jwt_rejects_unhandled_critical_headers_but_allows_optional_metadata() -> TestResult {
+        let verifier = PreparedOAuthVerifier::new(config(), &Jwks { keys: vec![key()] })?;
+        let header = json!({"alg": "HS256", "custom": true});
+        let now = OffsetDateTime::now_utc();
+        verifier.validate_bearer_jwt(&token(header.clone(), claims())?, None, now)?;
+        for crit in [json!(["custom"]), json!([]), json!(null)] {
+            let mut required = header.clone();
+            required["crit"] = crit;
+            let jwt = token(required, claims())?;
+            assert_eq!(
+                verifier
+                    .validate_bearer_jwt(&jwt, None, now)
+                    .err()
+                    .map(|e| e.code),
+                Some(ErrorCode::AuthTokenInvalid)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn jwt_decoder_rejects_every_malformed_segment_without_panicking() -> TestResult {
         let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims())?);
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256"}"#);
@@ -517,6 +644,14 @@ mod verifier_boundaries {
     }
     #[test]
     fn prepared_keys_refuse_missing_invalid_unsupported_or_ambiguous_material() -> TestResult {
+        let mut weak_config = config();
+        weak_config.token_id_hmac_secret.truncate(31);
+        assert_eq!(
+            PreparedOAuthVerifier::new(weak_config, &Jwks { keys: vec![key()] })
+                .err()
+                .map(|error| error.code),
+            Some(ErrorCode::ConfigInvalid)
+        );
         let mut missing = key();
         missing.k = None;
         let mut malformed = key();
@@ -563,12 +698,18 @@ mod verifier_boundaries {
             )
             .is_err()
         );
+        // Even when the JWK omits alg the validator still enforces the key type.
+        let mut unspecified = key();
+        unspecified.alg = None;
+        let keys = Jwks {
+            keys: vec![unspecified],
+        };
         for algorithm in ["RS256", "none"] {
             assert!(
                 validate_bearer_jwt(
                     &token(json!({"alg":algorithm,"kid":"fixture"}), claims())?,
                     &config(),
-                    &Jwks { keys: vec![key()] },
+                    &keys,
                     None,
                     now
                 )

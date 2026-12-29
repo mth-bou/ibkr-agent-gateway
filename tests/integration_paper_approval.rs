@@ -119,6 +119,33 @@ async fn paper_submit_refuses_consumed_approval() -> Result<(), Box<dyn std::err
 }
 
 #[tokio::test]
+async fn paper_submit_refuses_a_preview_that_expired_before_its_approval()
+-> Result<(), Box<dyn std::error::Error>> {
+    let account = account_id()?;
+    let mut order = validated_order(account.clone())?;
+    let mut approval = approval_for_order(account.clone(), &order);
+    approval.approved_at = Some(OffsetDateTime::now_utc() - Duration::minutes(1));
+    order.expires_at = OffsetDateTime::now_utc() - Duration::seconds(1);
+    let request = PaperSubmitRequest {
+        order,
+        approval,
+        idempotency_key: IdempotencyKey::new("paper-expired-preview")?,
+        paper_config: PaperTradingConfig {
+            enabled: true,
+            allowed_accounts: vec![account],
+        },
+    };
+    let mut store = IdempotencyStore::default();
+    let error = submit_paper_order(request, &LocalCandidatePaperWriter, &mut store)
+        .await
+        .err()
+        .ok_or("expired preview allowed paper submission")?;
+    assert_eq!(error.code, ErrorCode::PaperApprovalRequired);
+    assert!(store.is_empty(), "invalid preview reserved the order key");
+    Ok(())
+}
+
+#[tokio::test]
 async fn paper_submit_refuses_expired_approval() -> Result<(), Box<dyn std::error::Error>> {
     let account_id = account_id()?;
     let order = validated_order(account_id.clone())?;

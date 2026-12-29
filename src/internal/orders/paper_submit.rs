@@ -39,27 +39,7 @@ pub async fn submit_paper_order(
     writer: &dyn PaperOrderWriter,
     idempotency_store: &mut IdempotencyStore,
 ) -> Result<PaperSubmitResult, GatewayError> {
-    if !request.paper_config.enabled {
-        return Err(GatewayError::new(
-            ErrorCode::PaperTradingDisabled,
-            "Paper trading is disabled",
-            false,
-            Some("Enable paper trading explicitly".to_string()),
-        ));
-    }
-
-    if !request
-        .paper_config
-        .allowed_accounts
-        .contains(&request.order.account_id)
-    {
-        return Err(GatewayError::new(
-            ErrorCode::PaperTradingDisabled,
-            "Account is not in the paper trading allowlist",
-            false,
-            Some("Use an allowlisted paper account".to_string()),
-        ));
-    }
+    super::approval_gate::validate_paper_account(&request.paper_config, &request.order.account_id)?;
 
     let now = OffsetDateTime::now_utc();
     super::approval_gate::validate_approved_preview(
@@ -71,6 +51,14 @@ pub async fn submit_paper_order(
         "A matching approved preview is required",
         "Approve the preview before paper submit",
     )?;
+    if request.order.expires_at <= now {
+        return Err(GatewayError::new(
+            ErrorCode::PaperApprovalRequired,
+            "Paper submit cannot use an expired preview",
+            false,
+            Some("Create and approve a fresh paper preview".to_string()),
+        ));
+    }
 
     let request_hash = stable_request_hash(
         "paper.submit",
@@ -80,15 +68,17 @@ pub async fn submit_paper_order(
         },
     )?;
     let idempotency_key = request.idempotency_key.clone();
-    if let Some(result) =
-        idempotency_store.begin_or_replay(idempotency_key.clone(), request_hash)?
-    {
+    if let Some(result) = idempotency_store.begin_with_approval(
+        idempotency_key.clone(),
+        request_hash,
+        Some(&request.approval),
+    )? {
         return Ok(result);
     }
 
-    let receipt = writer
-        .submit_paper(&request.order, &idempotency_key)
-        .await?;
+    let response = writer.submit_paper(&request.order, &idempotency_key).await;
+    let receipt =
+        IdempotencyStore::writer_result(Some(idempotency_store), &idempotency_key, response)?;
     let status =
         PaperOrderLifecycleStatus::from_submit_receipt_status(receipt.broker_status.as_deref());
     let mut consumed_approval = request.approval.clone();

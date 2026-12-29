@@ -3,6 +3,16 @@
 use crate::internal::domain::{ErrorCode, GatewayError};
 use url::Url;
 
+/// HTTPS endpoint suitable for public OAuth discovery and generated settings.
+pub(crate) fn is_https_endpoint(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
 pub(crate) fn is_loopback(base_url: &Url) -> bool {
     match base_url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),

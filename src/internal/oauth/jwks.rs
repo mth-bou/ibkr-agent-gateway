@@ -1,6 +1,7 @@
 //! JWKS and authorization-server metadata discovery.
 
 use crate::internal::domain::{ErrorCode, GatewayError};
+use crate::internal::http_body::{BodyError, read_complete};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration as StdDuration};
 use time::{Duration, OffsetDateTime};
@@ -9,6 +10,7 @@ use url::Url;
 const DEFAULT_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
 const DEFAULT_CACHE_TTL: Duration = Duration::minutes(10);
+const MIN_KEY_REFRESH_INTERVAL: Duration = Duration::seconds(30);
 
 /// One JSON Web Key.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -99,9 +101,16 @@ impl JwksHttpClient {
             .get(url.as_str())
             .send()
             .await
-            .map_err(|_| jwks_error("Unable to fetch JWKS"))?
-            .error_for_status()
-            .map_err(|_| jwks_error("JWKS endpoint returned an unsuccessful status"))?;
+            .map_err(|_| jwks_error("Unable to fetch JWKS"))?;
+        self.parse_response(response).await
+    }
+
+    async fn parse_response(&self, response: reqwest::Response) -> Result<Jwks, GatewayError> {
+        // A redirect may still have a body even when following it is disabled.
+        // Only a complete response to the unconditional GET can supply keys.
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(jwks_error("JWKS endpoint returned an unsuccessful status"));
+        }
 
         let bytes = read_bounded_jwks_body(response, self.max_body_bytes).await?;
 
@@ -110,33 +119,29 @@ impl JwksHttpClient {
 }
 
 async fn read_bounded_jwks_body(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     max_body_bytes: usize,
 ) -> Result<Vec<u8>, GatewayError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > max_body_bytes as u64)
-    {
-        return Err(jwks_error("JWKS response body is too large"));
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    read_complete(response, max_body_bytes)
         .await
-        .map_err(|_| jwks_error("Unable to read JWKS response body"))?
-    {
-        if chunk.len() > max_body_bytes.saturating_sub(bytes.len()) {
-            return Err(jwks_error("JWKS response body is too large"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+        .map_err(|error| match error {
+            BodyError::Transport(_) => jwks_error("Unable to read JWKS response body"),
+            BodyError::Partial => jwks_error("Incomplete JWKS response"),
+            BodyError::TooLarge => jwks_error("JWKS response body is too large"),
+        })
 }
 
 #[derive(Clone, Debug)]
 struct CachedJwks {
     jwks: Jwks,
     fetched_at: OffsetDateTime,
+    last_attempt: OffsetDateTime,
+}
+
+impl CachedJwks {
+    fn fresh(&self, now: OffsetDateTime, ttl: Duration) -> bool {
+        now - self.fetched_at <= ttl
+    }
 }
 
 /// In-memory JWKS cache keyed by endpoint URL.
@@ -163,6 +168,7 @@ impl JwksCache {
             CachedJwks {
                 jwks,
                 fetched_at: now,
+                last_attempt: now,
             },
         );
     }
@@ -171,11 +177,7 @@ impl JwksCache {
     #[must_use]
     pub fn get_cached(&self, url: &Url, now: OffsetDateTime) -> Option<&Jwks> {
         let cached = self.entries.get(url.as_str())?;
-        if now - cached.fetched_at <= self.ttl {
-            Some(&cached.jwks)
-        } else {
-            None
-        }
+        cached.fresh(now, self.ttl).then_some(&cached.jwks)
     }
 
     /// Returns a cached JWKS document or fetches and stores a fresh one.
@@ -185,11 +187,43 @@ impl JwksCache {
         url: &Url,
         now: OffsetDateTime,
     ) -> Result<Jwks, GatewayError> {
-        if let Some(jwks) = self.get_cached(url, now) {
-            return Ok(jwks.clone());
-        }
+        self.get_or_fetch_for_key(client, url, now, None).await
+    }
 
-        let jwks = client.fetch(url).await?;
+    pub(crate) async fn get_or_fetch_for_key(
+        &mut self,
+        client: &JwksHttpClient,
+        url: &Url,
+        now: OffsetDateTime,
+        kid: Option<&str>,
+    ) -> Result<Jwks, GatewayError> {
+        self.cached_or_refresh(url, now, kid, client.fetch(url))
+            .await
+    }
+
+    async fn cached_or_refresh(
+        &mut self,
+        url: &Url,
+        now: OffsetDateTime,
+        kid: Option<&str>,
+        fetch: impl Future<Output = Result<Jwks, GatewayError>>,
+    ) -> Result<Jwks, GatewayError> {
+        if let Some(cached) = self.entries.get_mut(url.as_str())
+            && cached.fresh(now, self.ttl)
+        {
+            // A token's unverified kid can request a refresh only for this
+            // configured endpoint. Never cache or rate-limit by attacker input.
+            if now - cached.last_attempt < MIN_KEY_REFRESH_INTERVAL
+                || kid.is_none()
+                || cached.jwks.select_key(kid).is_some()
+            {
+                return Ok(cached.jwks.clone());
+            }
+            // Failed or cancelled refreshes consume the same budget without
+            // extending the lifetime of the last successful response.
+            cached.last_attempt = now;
+        }
+        let jwks = fetch.await?;
         self.insert(url, jwks.clone(), now);
         Ok(jwks)
     }
@@ -286,31 +320,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_non_https_jwks_url() {
-        let Ok(client) = JwksHttpClient::new(StdDuration::from_secs(1), 1024) else {
-            unreachable!("client should build");
-        };
-        let Ok(url) = Url::parse("http://issuer.example.com/jwks.json") else {
-            unreachable!("static URL should parse");
-        };
-        let Err(error) = client.fetch(&url).await else {
-            unreachable!("http scheme must be rejected without a network call");
-        };
-        assert_eq!(error.code, ErrorCode::AuthTokenInvalid);
-    }
-
-    #[tokio::test]
-    async fn rejects_file_scheme_jwks_url() {
-        let Ok(client) = JwksHttpClient::new(StdDuration::from_secs(1), 1024) else {
-            unreachable!("client should build");
-        };
-        let Ok(url) = Url::parse("file:///etc/passwd") else {
-            unreachable!("static URL should parse");
-        };
-        let Err(error) = client.fetch(&url).await else {
-            unreachable!("file scheme must be rejected");
-        };
-        assert_eq!(error.code, ErrorCode::AuthTokenInvalid);
+    async fn rejects_non_https_jwks_url() -> Result<(), Box<dyn std::error::Error>> {
+        let client = JwksHttpClient::new(StdDuration::from_secs(1), 1024)?;
+        for url in ["http://issuer.example.com/jwks.json", "file:///etc/passwd"] {
+            let error = client
+                .fetch(&Url::parse(url)?)
+                .await
+                .err()
+                .ok_or("unsafe URL accepted")?;
+            assert_eq!(error.code, ErrorCode::AuthTokenInvalid);
+            assert!(error.message.contains("requires HTTPS"));
+        }
+        Ok(())
     }
 }
 
@@ -332,6 +353,39 @@ mod discovery_boundaries {
             }],
         }
     }
+    #[tokio::test]
+    async fn discovery_requires_a_successful_bounded_json_response() -> TestResult {
+        let document = serde_json::to_vec(&keys())?;
+        let client = JwksHttpClient::new(StdDuration::from_secs(1), document.len())?;
+        let response = |status, body| {
+            axum::http::Response::builder()
+                .status(status)
+                .body(body)
+                .map(reqwest::Response::from)
+        };
+        assert_eq!(
+            client
+                .parse_response(response(200, document.clone())?)
+                .await?,
+            keys()
+        );
+        let ranged = axum::http::Response::builder()
+            .status(200)
+            .header("content-range", "bytes 0-13/200")
+            .body(document.clone())?;
+        assert!(client.parse_response(ranged.into()).await.is_err());
+        for status in [206, 301, 302, 307, 400, 503] {
+            let result = client
+                .parse_response(response(status, document.clone())?)
+                .await;
+            assert!(result.is_err(), "JWKS accepted from HTTP {status}");
+        }
+        for body in [b"invalid JSON".to_vec(), [document, vec![b' ']].concat()] {
+            assert!(client.parse_response(response(200, body)?).await.is_err());
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn bounded_response_reader_accepts_small_documents_and_refuses_declared_oversize()
     -> TestResult {
@@ -374,6 +428,79 @@ mod discovery_boundaries {
         server.await??;
         Ok(())
     }
+    #[tokio::test]
+    async fn concurrent_unknown_key_ids_share_one_refresh_per_endpoint() -> TestResult {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let url = Url::parse("https://issuer.example/jwks")?;
+        let now = OffsetDateTime::now_utc();
+        let mut cache = JwksCache::default();
+        cache.insert(&url, keys(), now);
+        let cache = tokio::sync::Mutex::new(cache);
+        let mut rotated = keys();
+        rotated.keys[0].kid = Some("rotated".into());
+        let requests = AtomicUsize::new(0);
+        let lookup = async |kid: Option<&str>, when| {
+            cache
+                .lock()
+                .await
+                .cached_or_refresh(&url, when, kid, async {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    Ok(rotated.clone())
+                })
+                .await
+        };
+        let ready = now + MIN_KEY_REFRESH_INTERVAL;
+        assert_eq!(lookup(Some("rotated"), now).await?, keys());
+        assert_eq!(lookup(None, ready).await?, keys());
+        assert_eq!(lookup(Some("fixture-key"), ready).await?, keys());
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        let (first, second, unrelated) = tokio::try_join!(
+            lookup(Some("rotated"), ready),
+            lookup(Some("rotated"), ready),
+            lookup(Some("unrelated"), ready),
+        )?;
+        assert_eq!(first, rotated);
+        assert_eq!(second, rotated);
+        assert!(unrelated.select_key(Some("unrelated")).is_none());
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_key_refresh_is_rate_limited_without_extending_expiration() -> TestResult {
+        let url = Url::parse("https://issuer.example/jwks")?;
+        let mut cache = JwksCache::default();
+        let now = OffsetDateTime::now_utc();
+        cache.insert(&url, keys(), now);
+        let failure = || async { Err(jwks_error("test discovery failure")) };
+        let attempt = now + DEFAULT_CACHE_TTL - Duration::SECOND;
+        assert!(
+            cache
+                .cached_or_refresh(&url, attempt, Some("new"), failure())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            cache
+                .cached_or_refresh(&url, attempt, Some("another"), failure())
+                .await?,
+            keys()
+        );
+        assert!(
+            cache
+                .cached_or_refresh(
+                    &url,
+                    attempt + Duration::seconds(2),
+                    Some("fixture-key"),
+                    failure()
+                )
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn cache_expiry_key_selection_and_failed_refresh_do_not_invent_keys() -> TestResult {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

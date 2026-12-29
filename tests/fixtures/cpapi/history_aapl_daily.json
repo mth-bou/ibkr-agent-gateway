@@ -1,0 +1,7 @@
+[
+  {"timestamp": "2026-05-08T13:30:00Z", "open": {"amount": "195", "currency": "USD"}, "high": {"amount": "198", "currency": "USD"}, "low": {"amount": "194", "currency": "USD"}, "close": {"amount": "196", "currency": "USD"}, "volume": {"value": "1000000"}, "currency": "USD"},
+  {"timestamp": "2026-05-11T13:30:00Z", "open": {"amount": "197", "currency": "USD"}, "high": {"amount": "200", "currency": "USD"}, "low": {"amount": "196", "currency": "USD"}, "close": {"amount": "198", "currency": "USD"}, "volume": {"value": "1000000"}, "currency": "USD"},
+  {"timestamp": "2026-05-12T13:30:00Z", "open": {"amount": "196", "currency": "USD"}, "high": {"amount": "199", "currency": "USD"}, "low": {"amount": "195", "currency": "USD"}, "close": {"amount": "197", "currency": "USD"}, "volume": {"value": "1000000"}, "currency": "USD"},
+  {"timestamp": "2026-05-13T13:30:00Z", "open": {"amount": "199", "currency": "USD"}, "high": {"amount": "202", "currency": "USD"}, "low": {"amount": "198", "currency": "USD"}, "close": {"amount": "200", "currency": "USD"}, "volume": {"value": "1000000"}, "currency": "USD"},
+  {"timestamp": "2026-05-14T13:30:00Z", "open": {"amount": "201", "currency": "USD"}, "high": {"amount": "204", "currency": "USD"}, "low": {"amount": "200", "currency": "USD"}, "close": {"amount": "202", "currency": "USD"}, "volume": {"value": "1000000"}, "currency": "USD"}
+]

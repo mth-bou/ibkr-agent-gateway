@@ -1,8 +1,10 @@
 //! Incremental projection of completed receipts. Amounts remain exact decimals.
-use super::{LiveRateCounts, SqliteAuditWriter, sqlite::map_audit_error};
+use super::{LiveRateCounts, SqliteAuditWriter, sqlite::AuditContext};
 use crate::internal::{
     domain::{AccountId, CurrencyCode, ErrorCode, GatewayError, Money, OrderGroupLifecycle},
-    orders::{LiveOrderLifecycleRecord, LiveOrderLifecycleStatus},
+    orders::{
+        LiveOrderLifecycleRecord, LiveOrderLifecycleStatus, receipt::simulation_outside_demo,
+    },
 };
 use rust_decimal::Decimal;
 use sqlx_core::{query::query, row::Row};
@@ -23,6 +25,10 @@ fn invalid_usage() -> GatewayError {
     )
 }
 
+fn usage_error<E>(_: E) -> GatewayError {
+    invalid_usage()
+}
+
 fn project(
     kind: Option<&str>,
     operation: Option<&str>,
@@ -31,24 +37,28 @@ fn project(
     if kind == Some("paper") || operation == Some("cancel") {
         return Ok(Usage::default());
     }
-    let value: serde_json::Value = serde_json::from_str(payload).map_err(|_| invalid_usage())?;
-    if kind.is_none() && value.get("execution_correlation").is_none() {
+    let value: serde_json::Value = serde_json::from_str(payload).map_err(usage_error)?;
+    if simulation_outside_demo(&value)
+        || (kind.is_none() && value.get("execution_correlation").is_none())
+    {
         return Ok(Usage::default());
     }
     if value.get("broker_order_ids").is_some() {
-        let group: OrderGroupLifecycle =
-            serde_json::from_value(value).map_err(|_| invalid_usage())?;
-        if group.broker_order_ids.is_empty() {
-            return Err(invalid_usage());
-        }
+        let group: OrderGroupLifecycle = serde_json::from_value(value).map_err(usage_error)?;
+        // A partial legacy receipt cannot establish how many legs were sent.
+        // Mark only its own account and window as unknown, never charge one leg.
+        let count = if OrderGroupLifecycle::valid_leg_ids(&group.broker_order_ids) {
+            3
+        } else {
+            -1
+        };
         return Ok(Usage {
             account: Some(group.account_id),
-            count: i64::try_from(group.broker_order_ids.len()).map_err(|_| invalid_usage())?,
+            count,
             notional: None,
         });
     }
-    let order: LiveOrderLifecycleRecord =
-        serde_json::from_value(value).map_err(|_| invalid_usage())?;
+    let order: LiveOrderLifecycleRecord = serde_json::from_value(value).map_err(usage_error)?;
     if !counts_as_live_submit(order.status)
         || (operation.is_none() && order.status == LiveOrderLifecycleStatus::PendingCancel)
     {
@@ -84,45 +94,56 @@ impl SqliteAuditWriter {
                 .pool
                 .begin()
                 .await
-                .map_err(|e| map_audit_error(e, "begin usage snapshot"))?;
-            if query("SELECT 1 FROM order_idempotency_records WHERE status='submitted' AND usage_count IS NULL LIMIT 1").fetch_optional(&mut *snapshot).await.map_err(|e|map_audit_error(e,"check usage projection"))?.is_none(){break snapshot;}
+                .audit_context("begin usage snapshot")?;
+            if query("SELECT 1 FROM order_idempotency_records WHERE status='submitted' AND usage_count IS NULL LIMIT 1").fetch_optional(&mut *snapshot).await.audit_context("check usage projection")?.is_none(){break snapshot;}
             drop(snapshot);
             let mut tx = self
                 .pool
                 .begin_with("BEGIN IMMEDIATE")
                 .await
-                .map_err(|e| map_audit_error(e, "begin usage projection"))?;
+                .audit_context("begin usage projection")?;
             let rows = query(
                 "SELECT rowid,workflow_kind,operation,payload_json FROM order_idempotency_records
                 WHERE status='submitted' AND usage_count IS NULL LIMIT 256",
             )
             .fetch_all(&mut *tx)
             .await
-            .map_err(|e| map_audit_error(e, "read unindexed usage"))?;
+            .audit_context("read unindexed usage")?;
 
             for row in rows {
                 let usage = project(
-                    row.try_get("workflow_kind").map_err(|_| invalid_usage())?,
-                    row.try_get("operation").map_err(|_| invalid_usage())?,
-                    row.try_get("payload_json").map_err(|_| invalid_usage())?,
+                    row.try_get("workflow_kind").map_err(usage_error)?,
+                    row.try_get("operation").map_err(usage_error)?,
+                    row.try_get("payload_json").map_err(usage_error)?,
                 )?;
-                let rowid: i64 = row.try_get("rowid").map_err(|_| invalid_usage())?;
+                let rowid: i64 = row.try_get("rowid").map_err(usage_error)?;
                 query("UPDATE order_idempotency_records SET usage_count=?1,usage_account=?2,usage_currency=?3,usage_amount=?4 WHERE rowid=?5")
                     .bind(usage.count).bind(usage.account.as_ref().map(AccountId::as_str))
                     .bind(usage.notional.as_ref().map(|m|m.currency.as_str()))
                     .bind(usage.notional.map(|m|m.amount.to_string())).bind(rowid)
-                    .execute(&mut *tx).await.map_err(|e|map_audit_error(e,"project live usage"))?;
+                    .execute(&mut *tx).await.audit_context("project live usage")?;
             }
-            tx.commit()
-                .await
-                .map_err(|e| map_audit_error(e, "commit usage projection"))?;
+            tx.commit().await.audit_context("commit usage projection")?;
         };
+        if query(
+            "SELECT 1 FROM order_idempotency_records WHERE status='submitted'
+                    AND usage_count < 0 AND usage_account = ?1 AND created_at >= ?2 LIMIT 1",
+        )
+        .bind(account.as_str())
+        .bind(start.min(window))
+        .fetch_optional(&mut *tx)
+        .await
+        .audit_context("check incomplete bracket receipts")?
+        .is_some()
+        {
+            return Err(invalid_usage());
+        }
         let row=query("SELECT COALESCE(SUM(usage_count) FILTER(WHERE created_at>=?2),0), COALESCE(SUM(usage_count) FILTER(WHERE created_at>=?3),0)
                     FROM order_idempotency_records WHERE status='submitted' AND usage_count>0 AND usage_account=?1 AND created_at>=min(?2,?3)")
-            .bind(account.as_str()).bind(window).bind(start).fetch_one(&mut *tx).await.map_err(|e|map_audit_error(e,"read live usage"))?;
+            .bind(account.as_str()).bind(window).bind(start).fetch_one(&mut *tx).await.audit_context("read live usage")?;
         let mut counts = LiveRateCounts {
-            submitted_in_window: row.try_get(0).map_err(|_| invalid_usage())?,
-            submitted_in_session: row.try_get(1).map_err(|_| invalid_usage())?,
+            submitted_in_window: row.try_get(0).map_err(usage_error)?,
+            submitted_in_session: row.try_get(1).map_err(usage_error)?,
             session_notional: None,
         };
         if let Some(currency) = currency {
@@ -134,14 +155,10 @@ impl SqliteAuditWriter {
             .bind(account.as_str())
             .bind(start)
             .fetch(&mut *tx);
-            while let Some(row) = rows
-                .try_next()
-                .await
-                .map_err(|e| map_audit_error(e, "read live amounts"))?
-            {
-                let stored: &str = row.try_get(0).map_err(|_| invalid_usage())?;
-                let amount = Decimal::from_str_exact(row.try_get(1).map_err(|_| invalid_usage())?)
-                    .map_err(|_| invalid_usage())?;
+            while let Some(row) = rows.try_next().await.audit_context("read live amounts")? {
+                let stored: &str = row.try_get(0).map_err(usage_error)?;
+                let amount = Decimal::from_str_exact(row.try_get(1).map_err(usage_error)?)
+                    .map_err(usage_error)?;
                 if stored != currency.as_str() || amount < Decimal::ZERO {
                     return Err(invalid_usage());
                 }
@@ -189,6 +206,28 @@ const fn counts_as_live_submit(status: LiveOrderLifecycleStatus) -> bool {
 mod tests {
     use super::*;
     use crate::internal::audit::AuditHmacKey;
+
+    #[test]
+    fn simulated_receipts_on_a_broker_backend_do_not_spend_the_live_budget()
+    -> Result<(), GatewayError> {
+        use crate::internal::domain::BrokerBackendKind;
+        use crate::internal::orders::receipt::receipt_payload;
+        let order = serde_json::json!({
+            "account_id":"U1234567","broker_order_id":"123","status":"submitted",
+            "notional":{"amount":"100","currency":"USD"},"updated_at":"2026-01-01T00:00:00Z"
+        });
+        for (simulation, count) in [(true, 0), (false, 1)] {
+            let payload = receipt_payload(
+                &order,
+                simulation,
+                Some(BrokerBackendKind::ClientPortalGateway),
+            )?;
+            let usage = project(Some("live"), Some("submit"), &payload.to_string())?;
+            assert_eq!(usage.count, count);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn usage_is_indexed_once_across_pages_and_scoped_by_account()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -232,4 +271,28 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn malformed_history_rolls_back_the_whole_counter_page()
+-> Result<(), Box<dyn std::error::Error>> {
+    let writer = SqliteAuditWriter::connect(
+        "sqlite::memory:",
+        std::sync::Arc::new(super::AuditHmacKey::ephemeral()?),
+    )
+    .await?;
+    query("INSERT INTO order_idempotency_records(idempotency_key,request_hash,created_at,status,workflow_kind,payload_json)
+        VALUES ('paper','p',0,'submitted','paper','{}'), ('live','l',1,'submitted','live','not-json')")
+        .execute(&writer.pool).await?;
+    let account = AccountId::from_static("U1234567");
+    assert!(
+        matches!(writer.live_rate_counts(&account,None).await,Err(e) if e.code==ErrorCode::LiveLimitRefused)
+    );
+    let touched: i64 = sqlx_core::query_scalar::query_scalar(
+        "SELECT COUNT(*) FROM order_idempotency_records WHERE usage_count IS NOT NULL",
+    )
+    .fetch_one(&writer.pool)
+    .await?;
+    assert_eq!(touched, 0);
+    Ok(())
 }

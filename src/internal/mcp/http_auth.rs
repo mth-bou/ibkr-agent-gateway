@@ -157,11 +157,14 @@ pub fn require_bearer_token<'a>(
     Ok(token)
 }
 
-pub(super) fn bearer_token(headers: &BTreeMap<String, String>) -> Option<&str> {
-    let value = headers
+fn bearer_token(headers: &BTreeMap<String, String>) -> Option<&str> {
+    let mut credentials = headers
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-        .map(|(_, value)| value.as_str())?;
+        .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+    let (_, value) = credentials.next()?;
+    if credentials.next().is_some() {
+        return None;
+    }
     let (scheme, token) = value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("Bearer") {
         return None;
@@ -172,7 +175,10 @@ pub(super) fn bearer_token(headers: &BTreeMap<String, String>) -> Option<&str> {
     (!token.is_empty() && !token.bytes().any(|byte| byte.is_ascii_whitespace())).then_some(token)
 }
 
-fn auth_error_response(config: &RemoteMcpConfig, error: GatewayError) -> HttpMcpResponse {
+pub(super) fn auth_error_response(
+    config: &RemoteMcpConfig,
+    error: GatewayError,
+) -> HttpMcpResponse {
     let status = match error.code {
         ErrorCode::AuthMissingScope => 403,
         ErrorCode::AuthTokenMissing
@@ -246,4 +252,24 @@ fn invalid_time() -> GatewayError {
         false,
         Some("Use a token with a valid exp claim".to_string()),
     )
+}
+
+#[test]
+fn unavailable_auth_service_does_not_expose_internal_diagnostics_or_challenge() {
+    let response = auth_error_response(
+        &RemoteMcpConfig::default(),
+        GatewayError::new(
+            ErrorCode::BrokerBackendUnavailable,
+            "internal-service-name",
+            true,
+            Some("internal-action".into()),
+        ),
+    );
+    assert_eq!(response.status, 503);
+    assert_eq!(
+        response.body["message"],
+        "Authentication service unavailable"
+    );
+    assert!(!response.body.to_string().contains("internal-"));
+    assert!(!response.headers.contains_key("www-authenticate"));
 }

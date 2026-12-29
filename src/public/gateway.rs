@@ -9,7 +9,7 @@ use std::sync::Arc;
 use url::Url;
 
 /// SDK configuration for constructing a gateway client.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct GatewayConfig {
     /// Broker backend used by the gateway.
     pub backend: BrokerBackendKind,
@@ -20,8 +20,20 @@ pub struct GatewayConfig {
     /// Must be true for HTTPS, including local Client Portal Gateway calls.
     pub verify_tls: bool,
     /// Optional override for the audit HMAC key. When `None`, [`Gateway::new`]
-    /// generates a fresh ephemeral key for the process lifetime.
+    /// generates a fresh ephemeral key for this gateway.
     pub audit_hmac_key: Option<Arc<AuditHmacKey>>,
+}
+
+impl fmt::Debug for GatewayConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Raw config can still contain unvalidated URLs and local paths.
+        formatter
+            .debug_struct("GatewayConfig")
+            .field("backend", &self.backend)
+            .field("verify_tls", &self.verify_tls)
+            .field("has_audit_key", &self.audit_hmac_key.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl GatewayConfig {
@@ -74,7 +86,7 @@ impl GatewayConfig {
 
     /// Supplies the audit HMAC key used to redact account identifiers.
     ///
-    /// When unset, [`Gateway::new`] derives a fresh ephemeral key per process.
+    /// When unset, [`Gateway::new`] derives a fresh ephemeral key per gateway.
     #[must_use]
     pub fn with_audit_hmac_key(mut self, key: AuditHmacKey) -> Self {
         self.audit_hmac_key = Some(Arc::new(key));

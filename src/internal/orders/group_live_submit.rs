@@ -2,15 +2,12 @@
 
 use super::{
     IdempotencyKey, IdempotencyStore, KillSwitch, LiveOrderGroupWriter,
-    PaperToLiveMigrationChecklist, idempotency::stable_request_hash,
-    live_migration::validate_paper_to_live_migration,
+    PaperToLiveMigrationChecklist, idempotency::stable_request_hash, live_gate::LiveAction,
 };
 use crate::internal::config::LiveTradingConfig;
-use crate::internal::domain::{
-    ErrorCode, GatewayError, OrderGroupLifecycle, OrderGroupStatus, ValidatedOrderGroup,
-};
+use crate::internal::domain::{ErrorCode, GatewayError, OrderGroupLifecycle, ValidatedOrderGroup};
 use crate::internal::risk::{
-    LiveLimitContext, LiveLimitPolicy, RiskDecision, RiskRefusal, evaluate_live_limits,
+    LiveLimitContext, LiveLimitPolicy, RiskDecision, evaluate_live_limits,
 };
 
 /// Live group submit request.
@@ -46,50 +43,21 @@ pub struct LiveGroupSubmitRequest {
 /// gates before building this request; additional call-sites must do the same
 /// before invoking the live writer.
 pub async fn submit_live_group_order(
-    request: LiveGroupSubmitRequest,
+    mut request: LiveGroupSubmitRequest,
     writer: &dyn LiveOrderGroupWriter,
     idempotency_store: &mut IdempotencyStore,
 ) -> Result<OrderGroupLifecycle, GatewayError> {
-    if !request.live_config.enabled {
-        return Err(live_error(
-            ErrorCode::LiveTradingDisabled,
-            "Live trading is disabled",
-            "Enable live trading explicitly in configuration",
-        ));
-    }
-    if !request
-        .live_config
-        .allowed_accounts
-        .contains(&request.group.account_id)
-    {
-        return Err(live_error(
-            ErrorCode::LiveGateMissing,
-            "Account is not in the live trading allowlist",
-            "Use an explicitly allowlisted live account",
-        ));
-    }
-    if !request.live_scope_granted {
-        return Err(live_error(
-            ErrorCode::LiveGateMissing,
-            "Live group submit scope is missing",
-            "Grant the live submit scope",
-        ));
-    }
-    if !request.kill_switch.is_open() {
-        return Err(live_error(
-            ErrorCode::LiveKillSwitchClosed,
-            "Live kill switch is closed",
-            "Open the live kill switch only after operator review",
-        ));
-    }
-    if !request.audit_available {
-        return Err(live_error(
-            ErrorCode::LiveGateMissing,
-            "Live group submit requires audit storage",
-            "Restore audit storage before live trading",
-        ));
-    }
-    validate_paper_to_live_migration(&request.migration_checklist)?;
+    LiveAction::GroupSubmit.validate_access(
+        &request.live_config,
+        &request.group.account_id,
+        request.live_scope_granted,
+        &request.kill_switch,
+        request.audit_available,
+        &request.migration_checklist,
+    )?;
+    let policy_id = super::live_gate::required_policy_id(&request.live_config)?;
+    super::live_gate::verify_policy_id(policy_id, &request.live_limit_policy)?;
+    apply_group_exposure(&request.group, &mut request.live_limit_contexts)?;
     evaluate_group_limits(
         &request.group,
         &request.live_limit_policy,
@@ -102,17 +70,71 @@ pub async fn submit_live_group_order(
     {
         return Ok(result);
     }
-    let receipt = writer
+    let response = writer
         .submit_live_group(&request.group, &request.idempotency_key)
-        .await?;
-    let result = OrderGroupLifecycle {
-        group_id: request.group.group_id,
-        account_id: request.group.account_id,
-        broker_order_ids: receipt.broker_order_ids,
-        status: OrderGroupStatus::Submitted,
-    };
+        .await;
+    let receipt = IdempotencyStore::writer_result(
+        Some(idempotency_store),
+        &request.idempotency_key,
+        response,
+    )?;
+    let result = receipt.into_lifecycle(request.group)?;
     idempotency_store.complete(&request.idempotency_key, &result)?;
     Ok(result)
+}
+
+/// Each leg sees at least the preceding leg's exposure plus its own counters.
+/// A caller that has already accounted for prior legs must not be double-charged.
+pub(crate) fn apply_group_exposure(
+    group: &ValidatedOrderGroup,
+    contexts: &mut [LiveLimitContext],
+) -> Result<(), GatewayError> {
+    let [parent, target, stop] = contexts else {
+        return Err(GatewayError::new(
+            ErrorCode::LiveGateMissing,
+            "Live group submit requires limit context for all three legs",
+            false,
+            Some("Load live limit context for parent, take-profit, and stop-loss".into()),
+        ));
+    };
+    include_prior_leg(target, parent, &group.parent)?;
+    include_prior_leg(stop, target, &group.take_profit)
+}
+
+fn include_prior_leg(
+    next: &mut LiveLimitContext,
+    prior: &LiveLimitContext,
+    order: &crate::internal::domain::ValidatedOrder,
+) -> Result<(), GatewayError> {
+    next.submitted_in_window = next
+        .submitted_in_window
+        .max(prior.submitted_in_window.saturating_add(1));
+    next.submitted_in_session = next
+        .submitted_in_session
+        .max(prior.submitted_in_session.saturating_add(1));
+    if let (Some(exposure), Some(previous), Some(price)) = (
+        &mut next.session_notional,
+        &prior.session_notional,
+        &order.limit_price,
+    ) && previous.currency == price.currency
+        && exposure.currency == price.currency
+        && !exposure.amount.is_sign_negative()
+    {
+        let minimum = price
+            .amount
+            .checked_mul(order.quantity.value)
+            .and_then(|amount| previous.amount.checked_add(amount))
+            .ok_or_else(|| {
+                GatewayError::new(
+                    ErrorCode::LiveLimitRefused,
+                    "Bracket exposure exceeds decimal range",
+                    false,
+                    None,
+                )
+            })?;
+        exposure.amount = exposure.amount.max(minimum);
+    }
+    Ok(())
 }
 
 fn evaluate_group_limits(
@@ -120,34 +142,13 @@ fn evaluate_group_limits(
     policy: &LiveLimitPolicy,
     contexts: &[LiveLimitContext],
 ) -> Result<(), GatewayError> {
-    if contexts.len() != 3 {
-        return Err(live_error(
-            ErrorCode::LiveGateMissing,
-            "Live group submit requires limit context for all three legs",
-            "Load live limit context for parent, take-profit, and stop-loss",
-        ));
-    }
-    for (order, context) in [
-        (&group.parent, &contexts[0]),
-        (&group.take_profit, &contexts[1]),
-        (&group.stop_loss, &contexts[2]),
-    ] {
+    for (order, context) in [&group.parent, &group.take_profit, &group.stop_loss]
+        .into_iter()
+        .zip(contexts)
+    {
         if let RiskDecision::Refuse { refusals } = evaluate_live_limits(order, policy, context) {
-            return Err(live_limit_error(&refusals));
+            return Err(super::live_gate::limit_error(refusals, "bracket leg"));
         }
     }
     Ok(())
-}
-
-fn live_limit_error(refusals: &[RiskRefusal]) -> GatewayError {
-    GatewayError::new(
-        ErrorCode::LiveLimitRefused,
-        format!("Live limit refused bracket leg: {}", refusals[0].code),
-        false,
-        refusals[0].user_action.clone(),
-    )
-}
-
-fn live_error(code: ErrorCode, message: &str, user_action: &str) -> GatewayError {
-    GatewayError::new(code, message, false, Some(user_action.to_string()))
 }

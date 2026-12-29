@@ -164,3 +164,88 @@ pub struct AuditEvent {
     /// Non-sensitive metadata.
     pub metadata: BTreeMap<String, Value>,
 }
+
+impl AuditResultStatus {
+    pub(crate) const fn for_tool_error(code: ErrorCode) -> Self {
+        match code {
+            ErrorCode::AuthMissingScope | ErrorCode::AuditReadForbidden => Self::DeniedScope,
+            ErrorCode::ReadonlyWriteForbidden
+            | ErrorCode::ReadonlyOrderPreviewForbidden
+            | ErrorCode::ReadonlyOrderSubmitForbidden
+            | ErrorCode::ReadonlyOrderCancelForbidden
+            | ErrorCode::OrderPreviewDisabled
+            | ErrorCode::OrderPolicyRefused
+            | ErrorCode::PaperTradingDisabled
+            | ErrorCode::PaperApprovalRequired
+            | ErrorCode::ApprovalPreviewMismatch
+            | ErrorCode::ApprovalConsumed
+            | ErrorCode::PaperIdempotencyConflict
+            | ErrorCode::LiveTradingDisabled
+            | ErrorCode::LiveGateMissing
+            | ErrorCode::LiveLimitRefused
+            | ErrorCode::LiveKillSwitchClosed
+            | ErrorCode::LiveMigrationRequired => Self::Refused,
+            _ => Self::Failed,
+        }
+    }
+}
+
+impl AuditEvent {
+    pub(crate) fn local_tool(
+        tool_name: impl Into<String>,
+        scope: impl Into<String>,
+        status: AuditResultStatus,
+    ) -> Self {
+        Self::tool(
+            tool_name,
+            scope,
+            status,
+            LocalUserId::from_static("local-user"),
+            SessionId::new(),
+            RequestId::new(),
+        )
+    }
+
+    pub(crate) fn tool(
+        tool_name: impl Into<String>,
+        scope: impl Into<String>,
+        status: AuditResultStatus,
+        user_id: LocalUserId,
+        session_id: SessionId,
+        request_id: RequestId,
+    ) -> Self {
+        let (event_type, decision) = match status {
+            AuditResultStatus::DeniedScope => {
+                (AuditEventType::ToolDeniedScope, AuditDecision::Deny)
+            }
+            AuditResultStatus::Refused => (AuditEventType::ToolRefused, AuditDecision::Refuse),
+            AuditResultStatus::Failed => (AuditEventType::ToolFailed, AuditDecision::Allow),
+            AuditResultStatus::Completed => (AuditEventType::ToolCompleted, AuditDecision::Allow),
+            AuditResultStatus::DeniedAuth => {
+                (AuditEventType::RemoteAuthDenied, AuditDecision::Deny)
+            }
+            AuditResultStatus::Authenticated => {
+                (AuditEventType::RemoteAuthSucceeded, AuditDecision::Allow)
+            }
+            AuditResultStatus::Called => (AuditEventType::ToolCalled, AuditDecision::Allow),
+        };
+        Self {
+            event_id: AuditEventId::new(),
+            event_type,
+            timestamp: OffsetDateTime::now_utc(),
+            user_id,
+            session_id,
+            request_id,
+            account_id_hash: None,
+            tool_name: Some(tool_name.into()),
+            scopes: vec![scope.into()],
+            decision,
+            result_status: status,
+            error_code: None,
+            input_hash: None,
+            output_hash: None,
+            redactions: Vec::new(),
+            metadata: BTreeMap::new(),
+        }
+    }
+}

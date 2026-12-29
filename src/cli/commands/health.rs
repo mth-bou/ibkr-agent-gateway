@@ -1,9 +1,6 @@
 //! Health command.
 
-use crate::cli::audit::build_cli_audit_event;
 use crate::cli::output::print_output;
-use crate::internal::audit::{AuditEventType, AuditResultStatus};
-use crate::internal::auth::HEALTH_READ;
 use crate::internal::domain::GatewayError;
 use serde::Serialize;
 
@@ -22,11 +19,5 @@ pub fn run(json: bool) -> Result<(), GatewayError> {
         gateway: "ok",
         read_only: true,
     };
-    let _event = build_cli_audit_event(
-        "ibkr_health",
-        HEALTH_READ,
-        AuditEventType::ToolCompleted,
-        AuditResultStatus::Completed,
-    );
     print_output(json, "gateway: ok\nmode: read-only", &output)
 }

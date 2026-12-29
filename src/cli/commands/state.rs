@@ -3,51 +3,77 @@
 use crate::{
     cli::{StateCommand, output::print_output},
     internal::{
-        audit::{AuditHmacKey, backup_state_file, restore_state},
+        audit::{AuditHmacKey, SqliteAuditWriter, backup_state_file, restore_state},
         domain::{ErrorCode, GatewayError},
+        orders::IdempotencyKey,
     },
 };
-use std::sync::Arc;
 
 pub async fn run(command: &StateCommand, json: bool) -> Result<(), GatewayError> {
-    let name = match command {
-        StateCommand::Backup {
-            hmac_secret_env, ..
-        }
-        | StateCommand::Restore {
-            hmac_secret_env, ..
-        } => hmac_secret_env,
+    let source = match command {
+        StateCommand::Backup { key, .. }
+        | StateCommand::ResolveLive { key, .. }
+        | StateCommand::Restore { key, .. } => key,
     };
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|value| value.is_ascii_alphanumeric() || value == b'_')
-    {
-        return Err(GatewayError::new(
-            ErrorCode::ConfigInvalid,
-            "Invalid HMAC environment-variable name",
-            false,
-            None,
-        ));
-    }
-    let key = Arc::new(AuditHmacKey::new(
-        std::env::var(name)
-            .map_err(|_| {
-                GatewayError::new(
-                    ErrorCode::ConfigInvalid,
-                    "State maintenance requires its configured HMAC environment variable",
-                    false,
-                    None,
-                )
-            })?
-            .into_bytes(),
-    )?);
+    let key = match (&source.hmac_secret_env, &source.hmac_secret_file) {
+        (None, Some(path)) => std::sync::Arc::new(AuditHmacKey::new(
+            crate::cli::secret_file::read(path)?.into_bytes(),
+        )?),
+        (Some(name), None)
+            if !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|value| value.is_ascii_alphanumeric() || value == b'_') =>
+        {
+            super::audit::audit_key_from_env(name)?
+        }
+        _ => {
+            return Err(GatewayError::new(
+                ErrorCode::ConfigInvalid,
+                "Invalid HMAC key source",
+                false,
+                None,
+            ));
+        }
+    };
     match command {
         StateCommand::Backup {
             database, output, ..
         } => {
             let report = backup_state_file(database, output, key).await?;
             print_output(json, "complete runtime state backed up", &report)
+        }
+        StateCommand::ResolveLive {
+            database,
+            account,
+            idempotency_key,
+            evidence_reference,
+            confirm_not_applied,
+            ..
+        } => {
+            if !confirm_not_applied || !(1..=256).contains(&evidence_reference.trim().len()) {
+                return Err(GatewayError::new(
+                    ErrorCode::ConfigInvalid,
+                    "Resolution requires independent confirmation and an evidence reference",
+                    false,
+                    None,
+                ));
+            }
+            let account = super::account::parse_account_id(account)?;
+            let id = IdempotencyKey::new(idempotency_key)?;
+            let event_id = SqliteAuditWriter::resolve_unapplied_live_write(
+                database,
+                key,
+                &account,
+                &id,
+                evidence_reference.trim(),
+            )
+            .await?;
+            print_output(
+                json,
+                "Unapplied operation resolved. Live kill switch remains closed.",
+                &serde_json::json!({"status":"resolved_not_applied","audit_event_id":event_id}),
+            )
         }
         StateCommand::Restore { input, output, .. } => {
             let report = restore_state(input, output, key).await?;

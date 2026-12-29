@@ -47,7 +47,8 @@ fn argument_schema(name: &str) -> Value {
         "side" => json!({"type":"string", "enum":["buy", "sell"]}),
         "order_type" => json!({"type":"string", "enum":["limit", "market", "stop",
             "stop_limit", "stop-limit", "trailing_stop", "trailing-stop"]}),
-        "time_in_force" => json!({"type":"string", "enum":["day"]}),
+        "time_in_force" => json!({"type":"string",
+            "enum":["day", "gtc", "good_till_cancelled", "good-till-cancelled"]}),
         "quantity"
         | "limit_price"
         | "stop_price"
@@ -86,8 +87,6 @@ pub fn order_modify_input_schema(required: &[&str]) -> Value {
     let mut optional = changes.to_vec();
     optional.push("currency");
     let mut schema = object_schema_with_optional(required, &optional);
-    schema["properties"]["time_in_force"] = json!({"type":"string",
-        "enum":["day", "gtc", "good_till_cancelled", "good-till-cancelled"]});
     schema["anyOf"] = json!(
         changes
             .iter()

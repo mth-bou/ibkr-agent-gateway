@@ -2,12 +2,12 @@
 
 use super::{
     http_auth::{
-        RemoteMcpAuthVerifier, authorize_remote_request_with_verifier, bearer_token,
+        RemoteMcpAuthVerifier, auth_error_response, authorize_remote_request_with_verifier,
         with_resource_metadata_challenge,
     },
     oauth_metadata::{is_protected_resource_metadata_path, protected_resource_metadata},
     registry::find_broker_tool_schema_with_live,
-    session::HttpMcpSessionIds,
+    schemas::ToolSchema,
 };
 use crate::internal::oauth::Jwks;
 use crate::internal::{
@@ -24,7 +24,7 @@ use time::OffsetDateTime;
 #[derive(Clone, Debug)]
 pub struct HttpMcpRuntime {
     auth_verifier: RemoteMcpAuthVerifier,
-    rate_limiter: Arc<Mutex<RateLimiter>>,
+    rate_limiter: HttpMcpRateLimiter,
 }
 
 impl HttpMcpRuntime {
@@ -35,7 +35,7 @@ impl HttpMcpRuntime {
     ) -> Result<Self, crate::internal::domain::GatewayError> {
         Ok(Self {
             auth_verifier: RemoteMcpAuthVerifier::new(config, jwks)?,
-            rate_limiter: Arc::new(Mutex::new(RateLimiter::from_config(config))),
+            rate_limiter: HttpMcpRateLimiter::from_config(config),
         })
     }
 }
@@ -208,65 +208,25 @@ pub fn handle_http_mcp_request(
     jwks: Option<&Jwks>,
     request: &HttpMcpRequest,
 ) -> HttpMcpResponse {
-    if is_protected_resource_metadata_path(config, &request.path) {
-        return protected_resource_metadata_response(config);
-    }
+    route_mcp_request(config, request, |tool| {
+        let Some(jwks) = jwks else {
+            return jwks_unavailable(config, "Remote MCP cannot validate tokens without JWKS");
+        };
+        let Ok(runtime) = HttpMcpRuntime::new(config, jwks) else {
+            return jwks_unavailable(config, "Remote MCP cannot prepare token validation");
+        };
+        authorize_tool(config, &runtime, request, tool)
+    })
+}
 
-    if !config.enabled {
-        return HttpMcpResponse::json(
-            404,
-            json!({
-                "error": "remote_mcp_disabled",
-                "message": "Remote MCP is disabled"
-            }),
-        );
-    }
-
-    let _ids = HttpMcpSessionIds::from_headers(&request.headers);
-    let Some(tool_name) = &request.tool_name else {
-        return HttpMcpResponse::json(
-            400,
-            json!({
-                "error": "missing_tool",
-                "message": "MCP tool name is required"
-            }),
-        );
-    };
-    if find_broker_tool_schema_with_live(tool_name, live_tools_enabled(config)).is_none() {
-        return HttpMcpResponse::json(
-            404,
-            json!({
-                "error": "unknown_tool",
-                "message": "MCP tool is not registered"
-            }),
-        );
-    }
-    let Some(jwks) = jwks else {
-        return with_resource_metadata_challenge(
-            config,
-            HttpMcpResponse::json(
-                401,
-                json!({
-                    "error": "jwks_unavailable",
-                    "message": "Remote MCP cannot validate tokens without JWKS"
-                }),
-            ),
-        );
-    };
-    let Ok(runtime) = HttpMcpRuntime::new(config, jwks) else {
-        return with_resource_metadata_challenge(
-            config,
-            HttpMcpResponse::json(
-                401,
-                json!({
-                    "error": "jwks_unavailable",
-                    "message": "Remote MCP cannot prepare token validation"
-                }),
-            ),
-        );
-    };
-
-    handle_http_mcp_request_with_runtime(config, &runtime, request)
+fn jwks_unavailable(config: &RemoteMcpConfig, message: &str) -> HttpMcpResponse {
+    with_resource_metadata_challenge(
+        config,
+        HttpMcpResponse::json(
+            401,
+            json!({"error": "jwks_unavailable", "message": message}),
+        ),
+    )
 }
 
 /// Handles a remote MCP HTTP request using prepared runtime state.
@@ -275,6 +235,17 @@ pub fn handle_http_mcp_request_with_runtime(
     config: &RemoteMcpConfig,
     runtime: &HttpMcpRuntime,
     request: &HttpMcpRequest,
+) -> HttpMcpResponse {
+    route_mcp_request(config, request, |tool| {
+        authorize_tool(config, runtime, request, tool)
+    })
+}
+
+// Resolve discovery and routing errors before preparing keys or consuming a quota.
+fn route_mcp_request(
+    config: &RemoteMcpConfig,
+    request: &HttpMcpRequest,
+    authorize: impl FnOnce(&ToolSchema) -> HttpMcpResponse,
 ) -> HttpMcpResponse {
     if is_protected_resource_metadata_path(config, &request.path) {
         return protected_resource_metadata_response(config);
@@ -290,7 +261,6 @@ pub fn handle_http_mcp_request_with_runtime(
         );
     }
 
-    let _ids = HttpMcpSessionIds::from_headers(&request.headers);
     let Some(tool_name) = &request.tool_name else {
         return HttpMcpResponse::json(
             400,
@@ -310,10 +280,16 @@ pub fn handle_http_mcp_request_with_runtime(
             }),
         );
     };
-    if !has_structurally_valid_bearer_jwt(&request.headers) {
-        return bearer_token_invalid_response(config);
-    }
-    if !rate_limit_allows(&runtime.rate_limiter, "anonymous".to_string()) {
+    authorize(&tool)
+}
+
+fn authorize_tool(
+    config: &RemoteMcpConfig,
+    runtime: &HttpMcpRuntime,
+    request: &HttpMcpRequest,
+    tool: &ToolSchema,
+) -> HttpMcpResponse {
+    if !runtime.rate_limiter.allows(&request.headers) {
         return HttpMcpResponse::json(
             429,
             json!({
@@ -322,13 +298,23 @@ pub fn handle_http_mcp_request_with_runtime(
             }),
         );
     }
-    if let Err(response) = authorize_remote_request_with_verifier(
+    let auth = match authorize_remote_request_with_verifier(
         config,
         &runtime.auth_verifier,
         &request.headers,
         &tool.scope,
     ) {
-        return response;
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    // Adapters may pass the tools/call envelope, params or the arguments alone.
+    let args = request
+        .body
+        .pointer("/params/arguments")
+        .or_else(|| request.body.get("arguments"))
+        .unwrap_or(&request.body);
+    if let Err(error) = super::insights::enforce_extra_scopes(&tool.name, args, &auth.scopes) {
+        return auth_error_response(config, error);
     }
 
     HttpMcpResponse::json(
@@ -353,21 +339,6 @@ pub fn protected_resource_metadata_response(config: &RemoteMcpConfig) -> HttpMcp
     HttpMcpResponse::json(200, protected_resource_metadata(config))
 }
 
-fn has_structurally_valid_bearer_jwt(headers: &BTreeMap<String, String>) -> bool {
-    bearer_token(headers).is_none_or(|token| token.split('.').count() == 3)
-}
-
-fn bearer_token_invalid_response(config: &RemoteMcpConfig) -> HttpMcpResponse {
-    let response = HttpMcpResponse::json(
-        401,
-        json!({
-            "error": "AUTH_TOKEN_INVALID",
-            "message": "Authentication failed"
-        }),
-    );
-    with_resource_metadata_challenge(config, response)
-}
-
 fn rate_limit_allows(rate_limiter: &Arc<Mutex<RateLimiter>>, key: String) -> bool {
     let now_unix = OffsetDateTime::now_utc().unix_timestamp();
     let mut limiter = rate_limiter
@@ -379,6 +350,20 @@ fn rate_limit_allows(rate_limiter: &Arc<Mutex<RateLimiter>>, key: String) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quota_resets_at_the_window_boundary_even_between_prunes() {
+        assert!(HttpMcpRateLimiter::default().allows(&BTreeMap::new()));
+        let mut state = RateLimiter::from_config(&RemoteMcpConfig {
+            rate_limit_window_seconds: 60,
+            rate_limit_max_requests: 1,
+            ..Default::default()
+        });
+        assert!(state.allow("first".into(), 100));
+        assert!(!state.allow("first".into(), 159));
+        assert!(state.allow("first".into(), 160));
+        assert!(!state.allow("first".into(), 161));
+    }
+
     #[test]
     fn bounded_quotas_ignore_forwarding_headers_and_expire() {
         let config = RemoteMcpConfig {

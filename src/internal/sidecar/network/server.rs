@@ -1,9 +1,11 @@
 //! Bounded authenticated rendezvous service for one explicitly paired sidecar.
 use super::{config::RelaySettings, http::MAX_BODY, protocol::*, store::PairingStore};
 use crate::internal::{
-    audit::{AuditEventType, AuditHmacKey, AuditResultStatus, SqliteAuditWriter},
+    audit::{AuditHmacKey, AuditResultStatus, SqliteAuditWriter},
     domain::GatewayError,
-    sidecar::{build_forwarded_broker_request, build_sidecar_relay_audit_event},
+    sidecar::{
+        ForwardedBrokerRequest, build_forwarded_broker_request, build_sidecar_relay_audit_event,
+    },
 };
 use axum::{
     Json, Router,
@@ -212,13 +214,7 @@ impl RelayHub {
         let safe = reply
             .outcome
             .map(|v| crate::internal::audit::redaction::scrub_json(v).0)
-            .map_err(|mut e| {
-                e.message = crate::internal::audit::redaction::scrub_text(&e.message);
-                e.user_action = e
-                    .user_action
-                    .map(|v| crate::internal::audit::redaction::scrub_text(&v));
-                e
-            });
+            .map_err(super::redact_error);
         pending.sender.send(safe).map_err(|_| super::unavailable())
     }
     /// Accepts only typed reads after durable audit; bounded callers cannot build an unlimited queue.
@@ -232,16 +228,24 @@ impl RelayHub {
         let payload = serde_json::to_value(&request).map_err(|_| super::invalid())?;
         let forwarded =
             build_forwarded_broker_request("sidecar_read", "ibkr:sidecar:relay", &payload)?;
-        let mut event = build_sidecar_relay_audit_event(
+        let event = build_sidecar_relay_audit_event(
             &forwarded,
             &self.settings.remote_instance_id,
-            AuditResultStatus::Completed,
+            AuditResultStatus::Called,
             None,
         );
-        event.event_type = AuditEventType::ToolCalled;
         self.audit.append(&event).await?;
-        let (sender, receiver) = oneshot::channel();
         let id = forwarded.request_id.as_uuid().to_string();
+        let outcome = self.dispatch_bound(id, request).await;
+        self.record_outcome(&forwarded, outcome).await
+    }
+
+    async fn dispatch_bound(
+        &self,
+        id: String,
+        request: ReadRequest,
+    ) -> Result<Value, GatewayError> {
+        let (sender, receiver) = oneshot::channel();
         let binding = {
             let mut state = self.state.lock().await;
             let binding = SessionProof {
@@ -287,8 +291,16 @@ impl RelayHub {
             let mut state = self.state.lock().await;
             self.available(&mut state, Some(&binding))?;
         }
+        outcome
+    }
+
+    async fn record_outcome(
+        &self,
+        forwarded: &ForwardedBrokerRequest,
+        outcome: Result<Value, GatewayError>,
+    ) -> Result<Value, GatewayError> {
         let event = build_sidecar_relay_audit_event(
-            &forwarded,
+            forwarded,
             &self.settings.remote_instance_id,
             if outcome.is_ok() {
                 AuditResultStatus::Completed
@@ -322,13 +334,13 @@ fn response<T: Serialize>(result: Result<T, GatewayError>) -> Response {
         .into_response()
 }
 async fn decode<T: DeserializeOwned>(request: Request) -> Result<T, GatewayError> {
-    if request.headers().contains_key("origin")
-        || request
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_none_or(|v| !v.starts_with("application/json"))
-    {
+    let mut types = request.headers().get_all("content-type").iter();
+    let json = types
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
+    if request.headers().contains_key("origin") || !json || types.next().is_some() {
         return Err(super::invalid());
     }
     let body = tokio::time::timeout(
@@ -401,31 +413,28 @@ async fn endpoint(State(hub): State<Arc<RelayHub>>, request: Request) -> Respons
         }
         return (StatusCode::UNAUTHORIZED, "authentication denied").into_response();
     }
-    let mut event = build_sidecar_relay_audit_event(
-        &forwarded,
-        &hub.settings.remote_instance_id,
-        AuditResultStatus::Completed,
-        None,
-    );
-    event.event_type = AuditEventType::ToolCalled;
-    if let Err(error) = hub.audit.append(&event).await {
-        return response::<Value>(Err(error));
+    // Routine liveness traffic has no durable effect. A queued broker read is
+    // already audited by dispatch before a poll can deliver it.
+    let heartbeat = path == "/v1/renew";
+    let poll = path == "/v1/poll";
+    if !heartbeat && !poll {
+        let event = build_sidecar_relay_audit_event(
+            &forwarded,
+            &hub.settings.remote_instance_id,
+            AuditResultStatus::Called,
+            None,
+        );
+        if let Err(error) = hub.audit.append(&event).await {
+            return response::<Value>(Err(error));
+        }
     }
     let outcome = execute_endpoint(&hub, &path, request).await;
-    let event = build_sidecar_relay_audit_event(
-        &forwarded,
-        &hub.settings.remote_instance_id,
-        if outcome.is_ok() {
-            AuditResultStatus::Completed
-        } else {
-            AuditResultStatus::Failed
-        },
-        outcome.as_ref().err().map(|e| e.code),
-    );
-    if let Err(error) = hub.audit.append(&event).await {
-        return response::<Value>(Err(error));
+    if let Ok(value) = &outcome
+        && (heartbeat || (poll && value.is_null()))
+    {
+        return response(outcome);
     }
-    response(outcome)
+    response(hub.record_outcome(&forwarded, outcome).await)
 }
 /// Builds the private relay router; TLS termination must expose it only over HTTPS.
 pub fn router(hub: Arc<RelayHub>) -> Router {
@@ -454,6 +463,7 @@ pub async fn serve(
     let gateway = super::config::secret(&settings.gateway_token_env)?;
     let address = settings.bind_address;
     let hub = RelayHub::new(settings, &sidecar, &gateway, audit).await?;
+    hub.store.require_file_backing().await?;
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(|_| super::unavailable())?;

@@ -48,9 +48,9 @@ impl FakeFixtureStore {
         serde_json::from_value((*value).clone()).map_err(|_| {
             GatewayError::new(
                 ErrorCode::BrokerResponseInvalid,
-                format!("Invalid fake backend fixture JSON shape: {relative_path}"),
+                "Invalid fake backend fixture JSON shape",
                 true,
-                Some("Fix the fake backend fixture JSON".to_string()),
+                Some("Check the fixture JSON structure under broker.fixture_root".into()),
             )
         })
     }
@@ -67,33 +67,30 @@ impl FakeFixtureStore {
         let raw = tokio::fs::read_to_string(&path).await.map_err(|err| {
             tracing::error!(
                 target: "backend.fake",
-                path = %path.display(),
-                error = %err,
                 error_kind = ?err.kind(),
                 "fake backend fixture is missing or unreadable"
             );
             GatewayError::new(
                 ErrorCode::BrokerBackendUnavailable,
-                format!("Missing fake backend fixture: {}", path.display()),
+                "Missing or unreadable fake backend fixture",
                 true,
-                Some("Create the requested fake backend fixture".to_string()),
+                Some("Check broker.fixture_root and the fixture file permissions".into()),
             )
         })?;
 
         let value = serde_json::from_str::<serde_json::Value>(&raw).map_err(|err| {
             tracing::error!(
                 target: "backend.fake",
-                path = %path.display(),
-                error = %err,
+                category = ?err.classify(),
                 line = err.line(),
                 column = err.column(),
                 "fake backend fixture JSON is invalid"
             );
             GatewayError::new(
                 ErrorCode::BrokerResponseInvalid,
-                format!("Invalid fake backend fixture JSON: {}", path.display()),
+                "Invalid fake backend fixture JSON",
                 true,
-                Some("Fix the fake backend fixture JSON".to_string()),
+                Some("Correct the fixture JSON syntax under broker.fixture_root".into()),
             )
         })?;
         let value = Arc::new(value);
@@ -126,56 +123,108 @@ impl PartialEq for FakeFixtureStore {
 
 impl Eq for FakeFixtureStore {}
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FixtureSource {
+    Embedded,
+    Directory(FakeFixtureStore),
+}
+
 /// Fake backend for offline validation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FakeBackend {
-    fixtures: FakeFixtureStore,
+    fixtures: FixtureSource,
 }
 
 impl FakeBackend {
     /// Creates a fake backend rooted at `fixtures`.
     #[must_use]
     pub const fn new(fixtures: FakeFixtureStore) -> Self {
-        Self { fixtures }
+        Self {
+            fixtures: FixtureSource::Directory(fixtures),
+        }
     }
+
+    /// The CLI demo has no filesystem dependency on a source checkout.
+    pub(super) const fn embedded() -> Self {
+        Self {
+            fixtures: FixtureSource::Embedded,
+        }
+    }
+
+    async fn load<T: DeserializeOwned>(
+        &self,
+        filename: &'static str,
+        embedded: &'static str,
+    ) -> BackendResult<T> {
+        match &self.fixtures {
+            FixtureSource::Directory(store) => {
+                store.load_json(filename).await.map_err(|mut error| {
+                    // Only this compile-time filename is safe to show to clients.
+                    error.message = format!("{}: {filename}", error.message);
+                    error
+                })
+            }
+            FixtureSource::Embedded => serde_json::from_str(embedded).map_err(|_| {
+                GatewayError::new(
+                    ErrorCode::BrokerResponseInvalid,
+                    format!("Invalid embedded demo fixture: {filename}"),
+                    false,
+                    None,
+                )
+            }),
+        }
+    }
+}
+
+// One literal selects both the configured file and its compile-time demo copy.
+macro_rules! fixture {
+    ($backend:expr, $filename:literal) => {
+        $backend
+            .load(
+                $filename,
+                include_str!(concat!("../../../tests/fixtures/cpapi/", $filename)),
+            )
+            .await
+    };
 }
 
 #[async_trait]
 impl IbkrBackend for FakeBackend {
     async fn session_status(&self) -> BackendResult<BrokerSessionStatus> {
-        self.fixtures.load_json("session_status_usable.json").await
+        fixture!(self, "session_status_usable.json")
     }
 
     async fn keepalive(&self) -> BackendResult<BrokerSessionStatus> {
-        self.fixtures.load_json("tickle_success.json").await
+        fixture!(self, "tickle_success.json")
     }
 
     async fn list_accounts(&self) -> BackendResult<Vec<BrokerAccount>> {
-        self.fixtures.load_json("accounts_success.json").await
+        fixture!(self, "accounts_success.json")
     }
 
     async fn account_summary(&self, account_id: &AccountId) -> BackendResult<serde_json::Value> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("portfolio_snapshot.json").await
+        fixture!(self, "portfolio_snapshot.json")
     }
 
     async fn portfolio_snapshot(&self, account_id: &AccountId) -> BackendResult<serde_json::Value> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("portfolio_snapshot.json").await
+        fixture!(self, "portfolio_snapshot.json")
     }
 
     async fn positions(&self, account_id: &AccountId) -> BackendResult<Vec<serde_json::Value>> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("positions_list.json").await
+        fixture!(self, "positions_list.json")
     }
 
     async fn search_contracts(&self, query: &str) -> BackendResult<Vec<ContractCandidate>> {
-        if query.eq_ignore_ascii_case("AMBIG") {
-            return self.fixtures.load_json("contracts_ambiguous.json").await;
+        if query == "8314" || query.eq_ignore_ascii_case("IBM") {
+            return fixture!(self, "contract_ibm.json");
         }
-        self.fixtures
-            .load_json("contracts_search_stock_etf.json")
-            .await
+        if query.eq_ignore_ascii_case("AMBIG") {
+            return fixture!(self, "contracts_ambiguous.json");
+        }
+        fixture!(self, "contracts_search_stock_etf.json")
     }
 
     async fn resolve_contract(&self, query: &str) -> BackendResult<ContractCandidate> {
@@ -183,20 +232,30 @@ impl IbkrBackend for FakeBackend {
         super::resolve_unique_contract(candidates)
     }
 
-    async fn market_snapshot(&self, _contract_id: &ContractId) -> BackendResult<MarketSnapshot> {
-        self.fixtures.load_json("market_snapshot_live.json").await
+    async fn market_snapshot(&self, contract_id: &ContractId) -> BackendResult<MarketSnapshot> {
+        if contract_id.as_str() == "8314" {
+            return fixture!(self, "market_snapshot_ibm.json");
+        }
+        fixture!(self, "market_snapshot_live.json")
     }
 
     async fn historical_bars(
         &self,
-        _request: &HistoricalBarsRequest,
+        request: &HistoricalBarsRequest,
     ) -> BackendResult<Vec<HistoricalBar>> {
-        self.fixtures.load_json("historical_bars.json").await
+        if matches!(request.duration.as_str(), "1m" | "3m" | "2y") && request.bar_size == "1d" {
+            match request.contract_id.as_str() {
+                "265598" => return fixture!(self, "history_aapl_daily.json"),
+                "8314" => return fixture!(self, "history_ibm_daily.json"),
+                _ => {}
+            }
+        }
+        fixture!(self, "historical_bars.json")
     }
 
     async fn orders(&self, account_id: &AccountId) -> BackendResult<Vec<ReadOnlyOrderRecord>> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("orders_list.json").await
+        fixture!(self, "orders_list.json")
     }
 
     async fn order_status(
@@ -205,27 +264,27 @@ impl IbkrBackend for FakeBackend {
         _order_lookup_id: &str,
     ) -> BackendResult<ReadOnlyOrderRecord> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("order_status.json").await
+        fixture!(self, "order_status.json")
     }
 
     async fn executions(&self, account_id: &AccountId) -> BackendResult<Vec<serde_json::Value>> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("executions_list.json").await
+        fixture!(self, "executions_list.json")
     }
 
     async fn pnl_daily(&self, account_id: &AccountId) -> BackendResult<PnlSnapshot> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("pnl_daily.json").await
+        fixture!(self, "pnl_daily.json")
     }
 
     async fn pnl_realtime(&self, account_id: &AccountId) -> BackendResult<PnlRealtime> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("pnl_realtime.json").await
+        fixture!(self, "pnl_realtime.json")
     }
 
     async fn orders_history(&self, request: &OrdersHistoryRequest) -> BackendResult<OrdersHistory> {
         validate_account_id(&request.account_id)?;
-        self.fixtures.load_json("orders_history.json").await
+        fixture!(self, "orders_history.json")
     }
 
     async fn account_metadata(
@@ -233,61 +292,64 @@ impl IbkrBackend for FakeBackend {
         account_id: &AccountId,
     ) -> BackendResult<AccountCapabilityProfile> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("account_metadata.json").await
+        fixture!(self, "account_metadata.json")
     }
 
     async fn options_chain(&self, symbol: &str) -> BackendResult<OptionChain> {
         validate_text("symbol", symbol)?;
-        self.fixtures.load_json("options_chain.json").await
+        fixture!(self, "options_chain.json")
     }
 
-    async fn option_greeks(&self, _contract_id: &ContractId) -> BackendResult<OptionGreeks> {
-        self.fixtures.load_json("option_greeks.json").await
+    async fn option_greeks(&self, contract_id: &ContractId) -> BackendResult<OptionGreeks> {
+        if contract_id.as_str() == "700002" {
+            return fixture!(self, "option_greeks_put.json");
+        }
+        fixture!(self, "option_greeks.json")
     }
 
     async fn market_depth(&self, _contract_id: &ContractId) -> BackendResult<MarketDepth> {
-        self.fixtures.load_json("market_depth.json").await
+        fixture!(self, "market_depth.json")
     }
 
     async fn scanner_run(&self, scanner_code: &str) -> BackendResult<ScannerRun> {
         validate_text("scanner_code", scanner_code)?;
-        self.fixtures.load_json("scanner_run.json").await
+        fixture!(self, "scanner_run.json")
     }
 
     async fn news_list(&self, symbol: &str) -> BackendResult<NewsList> {
         validate_text("symbol", symbol)?;
-        self.fixtures.load_json("news_list.json").await
+        fixture!(self, "news_list.json")
     }
 
     async fn news_article(&self, article_id: &str) -> BackendResult<NewsArticle> {
         validate_text("article_id", article_id)?;
-        self.fixtures.load_json("news_article.json").await
+        fixture!(self, "news_article.json")
     }
 
     async fn fundamentals_get(&self, symbol: &str) -> BackendResult<FundamentalsReport> {
         validate_text("symbol", symbol)?;
-        self.fixtures.load_json("fundamentals_get.json").await
+        fixture!(self, "fundamentals_get.json")
     }
 
     async fn market_session(&self, exchange: &str) -> BackendResult<MarketSession> {
         validate_text("exchange", exchange)?;
-        self.fixtures.load_json("market_session.json").await
+        fixture!(self, "market_session.json")
     }
 
     async fn market_holidays(&self, exchange: &str) -> BackendResult<MarketHolidays> {
         validate_text("exchange", exchange)?;
-        self.fixtures.load_json("market_holidays.json").await
+        fixture!(self, "market_holidays.json")
     }
 
     async fn currency_rate(&self, base: &str, quote: &str) -> BackendResult<CurrencyRate> {
         validate_text("base", base)?;
         validate_text("quote", quote)?;
-        self.fixtures.load_json("currency_rate.json").await
+        fixture!(self, "currency_rate.json")
     }
 
     async fn transfer_history(&self, account_id: &AccountId) -> BackendResult<TransferHistory> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("transfer_history.json").await
+        fixture!(self, "transfer_history.json")
     }
 }
 
@@ -346,24 +408,67 @@ fn safe_join(root: &Path, relative_path: &str) -> Result<PathBuf, GatewayError> 
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn demo_distinguishes_contracts_while_preserving_the_default_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{ContractId, FakeBackend, HistoricalBarsRequest, IbkrBackend};
+        let demo = FakeBackend::embedded();
+        let ibm = ContractId::from_static("8314");
+        assert_eq!(demo.resolve_contract("IBM").await?.contract_id, ibm);
+        assert_eq!(demo.market_snapshot(&ibm).await?.contract_id, ibm);
+        let option = ContractId::from_static("700002");
+        assert_eq!(demo.option_greeks(&option).await?.contract_id, option);
+        let mut request = HistoricalBarsRequest {
+            contract_id: ibm,
+            duration: "1m".into(),
+            bar_size: "1d".into(),
+            outside_regular_trading_hours: false,
+        };
+        let ibm_bars = demo.historical_bars(&request).await?;
+        request.contract_id = ContractId::from_static("265598");
+        assert_ne!(demo.historical_bars(&request).await?, ibm_bars);
+        request.bar_size = "1min".into();
+        assert_eq!(demo.historical_bars(&request).await?.len(), 1);
+        Ok(())
+    }
+
     use super::safe_join;
     use crate::internal::domain::ErrorCode;
     use std::path::Path;
 
+    #[tokio::test]
+    async fn malformed_embedded_fixtures_do_not_leak_input_and_ambiguous_searches_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{FakeBackend, IbkrBackend};
+        let demo = FakeBackend::embedded();
+        assert!(demo.market_policy().is_none());
+        let err = demo
+            .load::<u32>("sample.json", "private-bad-json")
+            .await
+            .err()
+            .ok_or("invalid fixture accepted")?;
+        assert_eq!(err.code, ErrorCode::BrokerResponseInvalid);
+        assert!(err.message.contains("sample.json"));
+        assert!(!format!("{err:?}").contains("private-"));
+        let first = demo.resolve_contract("AAPL").await?;
+        let second = demo.resolve_contract("IBM").await?;
+        let result = crate::internal::backend::resolve_unique_contract([first, second]);
+        assert!(matches!(result,Err(error) if error.code == ErrorCode::InputAmbiguousContract));
+        Ok(())
+    }
+
     #[test]
     fn rejects_parent_dir_components() {
-        let Err(error) = safe_join(Path::new("/srv/fixtures"), "../../etc/passwd") else {
-            unreachable!("parent-dir traversal must be rejected");
-        };
-        assert_eq!(error.code, ErrorCode::BrokerResponseInvalid);
+        assert!(
+            matches!(safe_join(Path::new("/srv/fixtures"), "../../etc/passwd"), Err(e) if e.code == ErrorCode::BrokerResponseInvalid)
+        );
     }
 
     #[test]
     fn rejects_absolute_relative_path() {
-        let Err(error) = safe_join(Path::new("/srv/fixtures"), "/etc/passwd") else {
-            unreachable!("absolute relative path must be rejected");
-        };
-        assert_eq!(error.code, ErrorCode::BrokerResponseInvalid);
+        assert!(
+            matches!(safe_join(Path::new("/srv/fixtures"), "/etc/passwd"), Err(e) if e.code == ErrorCode::BrokerResponseInvalid)
+        );
     }
 
     #[test]
@@ -380,10 +485,9 @@ mod tests {
 
     #[test]
     fn rejects_embedded_parent_segment() {
-        let Err(error) = safe_join(Path::new("/srv/fixtures"), "v1/../../../etc/passwd") else {
-            unreachable!("embedded traversal must be rejected");
-        };
-        assert_eq!(error.code, ErrorCode::BrokerResponseInvalid);
+        assert!(
+            matches!(safe_join(Path::new("/srv/fixtures"), "v1/../../../etc/passwd"), Err(e) if e.code == ErrorCode::BrokerResponseInvalid)
+        );
     }
 
     #[test]

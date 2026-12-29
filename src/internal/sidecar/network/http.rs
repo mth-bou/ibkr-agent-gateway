@@ -1,5 +1,6 @@
 //! Pooled, redirect-free authenticated transport with bounded streaming bodies.
 use crate::internal::domain::{ErrorCode, GatewayError};
+use crate::internal::http_body::{BodyError, read_complete};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
@@ -47,7 +48,7 @@ impl WireClient {
             return Err(super::invalid());
         }
         let url = self.base.join(path).map_err(|_| super::invalid())?;
-        let mut response = self
+        let response = self
             .client
             .post(url)
             .header("content-type", "application/json")
@@ -63,31 +64,27 @@ impl WireClient {
                 None,
             ));
         }
-        let successful_status = response.status().is_success();
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_BODY as u64)
+        let status = response.status();
+        // Admission limits and transient upstream failures have no protocol envelope.
+        if status.is_server_error()
+            || matches!(
+                status,
+                reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::REQUEST_TIMEOUT
+            )
         {
-            return Err(super::invalid());
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| super::unavailable())? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
-                return Err(super::invalid());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let result: Result<R, GatewayError> =
-            serde_json::from_slice(&bytes).map_err(|_| super::invalid())?;
-        if !successful_status && result.is_ok() {
             return Err(super::unavailable());
         }
-        result.map_err(|mut error| {
-            error.message = crate::internal::audit::redaction::scrub_text(&error.message);
-            error.user_action = error
-                .user_action
-                .map(|text| crate::internal::audit::redaction::scrub_text(&text));
-            error
-        })
+        let bytes = read_complete(response, MAX_BODY)
+            .await
+            .map_err(|error| match error {
+                BodyError::Transport(_) => super::unavailable(),
+                BodyError::TooLarge | BodyError::Partial => super::invalid(),
+            })?;
+        let result: Result<R, GatewayError> =
+            serde_json::from_slice(&bytes).map_err(|_| super::invalid())?;
+        if status != reqwest::StatusCode::OK && result.is_ok() {
+            return Err(super::unavailable());
+        }
+        result.map_err(super::redact_error)
     }
 }

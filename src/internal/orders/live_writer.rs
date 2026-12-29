@@ -7,9 +7,8 @@
 //! deployments wire any broker adapter — Client Portal Gateway, OAuth Web API,
 //! a local candidate stub for offline smoke tests, or a refusing default.
 //!
-//! The trait returns broker-provided order ids, so live submit lifecycle
-//! records carry a real broker-generated identifier rather than a synthetic
-//! local placeholder.
+//! Local candidate receipts explicitly identify simulations. In particular,
+//! a cancellation echoes its target ID even when no broker call was made.
 //!
 //! See [`crate::internal::cpapi::ClientPortalLiveWriter`] for the bundled
 //! Client Portal Gateway implementation.
@@ -74,6 +73,11 @@ pub struct LiveModifyReceipt {
 /// Broker live-order writer boundary.
 #[async_trait]
 pub trait LiveOrderWriter: Send + Sync {
+    /// True for adapters that simulate writes without submitting requests to the broker.
+    fn is_simulation(&self) -> bool {
+        false
+    }
+
     /// Submits a broker-linked bracket as one explicit adapter capability.
     ///
     /// Single-order support does not imply parent/child or OCA semantics.
@@ -131,6 +135,10 @@ pub struct LocalCandidateLiveWriter;
 
 #[async_trait]
 impl LiveOrderWriter for LocalCandidateLiveWriter {
+    fn is_simulation(&self) -> bool {
+        true
+    }
+
     async fn submit_live_group(
         &self,
         group: &ValidatedOrderGroup,
@@ -147,9 +155,7 @@ impl LiveOrderWriter for LocalCandidateLiveWriter {
         idempotency_key: &IdempotencyKey,
     ) -> Result<LiveSubmitReceipt, GatewayError> {
         let raw = format!("local-candidate-{}", idempotency_key.as_str());
-        let Some(broker_order_id) = BrokerOrderId::new(raw) else {
-            return Err(local_candidate_error());
-        };
+        let broker_order_id = local_candidate_id(raw)?;
         Ok(LiveSubmitReceipt {
             broker_order_id,
             broker_status: Some("LocalCandidate".to_string()),
@@ -228,25 +234,31 @@ fn refusing_error(operation: &str) -> GatewayError {
     )
 }
 
-fn local_candidate_error() -> GatewayError {
-    GatewayError::new(
-        ErrorCode::OrderValidationFailed,
-        "Local candidate live writer could not synthesize a broker order id",
-        false,
-        Some("Use a non-empty idempotency key".to_string()),
-    )
+pub(super) fn local_candidate_id(raw: String) -> Result<BrokerOrderId, GatewayError> {
+    BrokerOrderId::new(raw).ok_or_else(|| {
+        GatewayError::new(
+            ErrorCode::OrderValidationFailed,
+            "Local candidate writer could not synthesize a broker order id",
+            false,
+            Some("Use a non-empty idempotency key".to_string()),
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{LiveOrderWriter, LocalCandidateLiveWriter, RefusingLiveWriter};
-    use crate::internal::domain::{
-        AccountId, BrokerOrderId, ContractId, CurrencyCode, ErrorCode, Money, OrderIntentId,
-        OrderSide, PreviewOrderType, Quantity, TimeInForce, ValidatedOrder, ValidatedOrderId,
-    };
-    use crate::internal::orders::IdempotencyKey;
-    use rust_decimal::Decimal;
-    use time::{Duration, OffsetDateTime};
+    use crate::internal::domain::{AccountId, BrokerOrderId, ErrorCode};
+    use crate::internal::orders::{IdempotencyKey, fixtures::limit_order};
+
+    #[test]
+    fn empty_simulated_receipt_identifiers_cannot_enter_the_order_log() {
+        for raw in ["", "  ", "\t"] {
+            assert!(
+                matches!(super::local_candidate_id(raw.into()),Err(e) if e.code==ErrorCode::OrderValidationFailed && !e.retryable)
+            );
+        }
+    }
 
     #[test]
     fn foreign_live_receipts_cannot_complete_a_cancel_or_modification() {
@@ -260,83 +272,48 @@ mod tests {
         );
     }
 
-    fn order() -> ValidatedOrder {
-        let Some(currency) = CurrencyCode::new("USD") else {
-            unreachable!("USD is a valid currency code");
-        };
-        ValidatedOrder {
-            validated_order_id: ValidatedOrderId::new(),
-            preview_id: crate::internal::domain::OrderPreviewId::new(),
-            intent_id: OrderIntentId::new(),
-            account_id: AccountId::from_static("U1234567"),
-            contract_id: ContractId::from_static("265598"),
-            symbol: Some("AAPL".to_string()),
-            asset_class: Some(crate::internal::domain::AssetClass::Stock),
-            side: OrderSide::Buy,
-            quantity: Quantity::new(Decimal::ONE),
-            order_type: PreviewOrderType::Limit,
-            limit_price: Some(Money {
-                amount: Decimal::new(100, 0),
-                currency,
-            }),
-            stop_price: None,
-            trailing_amount: None,
-            trailing_percent: None,
-            time_in_force: TimeInForce::Day,
-            expires_at: OffsetDateTime::now_utc() + Duration::minutes(5),
-            warnings: Vec::new(),
-        }
-    }
-
     #[tokio::test]
-    async fn local_candidate_submit_returns_deterministic_id() {
+    async fn local_candidate_submit_returns_deterministic_id()
+    -> Result<(), Box<dyn std::error::Error>> {
         let writer = LocalCandidateLiveWriter;
-        let Ok(key) = IdempotencyKey::new("test-key") else {
-            unreachable!("non-empty key");
-        };
-        let Ok(receipt) = writer.submit_live(&order(), &key).await else {
-            unreachable!("local candidate writer must succeed");
-        };
+        let key = IdempotencyKey::new("test-key")?;
+        let receipt = writer.submit_live(&limit_order()?, &key).await?;
         assert_eq!(receipt.broker_order_id.as_str(), "local-candidate-test-key");
         assert_eq!(receipt.broker_status.as_deref(), Some("LocalCandidate"));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn local_candidate_cancel_echoes_broker_id() {
+    async fn local_candidate_cancel_echoes_broker_id() -> Result<(), Box<dyn std::error::Error>> {
         let writer = LocalCandidateLiveWriter;
-        let Ok(key) = IdempotencyKey::new("test-key") else {
-            unreachable!("non-empty key");
-        };
+        let key = IdempotencyKey::new("test-key")?;
         let order_id = BrokerOrderId::from_static("known-broker-id");
-        let Ok(receipt) = writer
+        let receipt = writer
             .cancel_live(&AccountId::from_static("U1234567"), &order_id, &key)
-            .await
-        else {
-            unreachable!("local candidate writer must succeed");
-        };
+            .await?;
         assert_eq!(receipt.broker_order_id, order_id);
         assert!(receipt.accepted);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn refusing_writer_refuses_submit_and_cancel() {
+    async fn refusing_writer_refuses_submit_and_cancel() -> Result<(), Box<dyn std::error::Error>> {
         let writer = RefusingLiveWriter;
-        let Ok(key) = IdempotencyKey::new("k") else {
-            unreachable!("non-empty key");
-        };
+        let key = IdempotencyKey::new("k")?;
         let order_id = BrokerOrderId::from_static("any");
-        let submit_error = writer.submit_live(&order(), &key).await;
-        let Err(submit_error) = submit_error else {
-            unreachable!("RefusingLiveWriter must refuse submit");
-        };
-        assert_eq!(submit_error.code, ErrorCode::LiveTradingDisabled);
+        let submit_error = writer.submit_live(&limit_order()?, &key).await;
+        assert_eq!(
+            submit_error.err().map(|error| error.code),
+            Some(ErrorCode::LiveTradingDisabled)
+        );
 
         let cancel_error = writer
             .cancel_live(&AccountId::from_static("U1234567"), &order_id, &key)
             .await;
-        let Err(cancel_error) = cancel_error else {
-            unreachable!("RefusingLiveWriter must refuse cancel");
-        };
-        assert_eq!(cancel_error.code, ErrorCode::LiveTradingDisabled);
+        assert_eq!(
+            cancel_error.err().map(|error| error.code),
+            Some(ErrorCode::LiveTradingDisabled)
+        );
+        Ok(())
     }
 }

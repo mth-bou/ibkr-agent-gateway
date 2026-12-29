@@ -1,10 +1,11 @@
 # Package Operations
 
-The package supports embedded SDK, local CLI/stdio and optional HTTP/OAuth or
-sidecar integration. SDK/local use requires no hosted OAuth service. Package
-tests and reference configurations do not certify individual installations.
+Use these procedures for the bundled SQLite workflow store. The
+[audit export](audit-retention.md#backup) covers recent events only.
+For orders, pending reservations, receipts and controls, take a complete
+snapshot of the active database.
 
-## Persistent Runtime State
+## Persistent runtime state
 
 The bundled runtime uses SQLite WAL with FULL commit synchronization on every
 pooled connection. Audit appends hold their transaction connection until commit
@@ -16,52 +17,75 @@ These guarantees depend on the filesystem and hardware honoring synchronization.
 In-memory databases are ephemeral and cannot use the full-state backup API.
 Custom SDK persistence and writers require application-owned coordination.
 
-## Complete-State Backup
+## Profile key files
 
-JSONL audit exports contain audit evidence; they cannot restore workflow state.
-Use a complete-state backup for approvals, reservations, receipts, pending
-operations, broker tickets and controls in the selected workflow database:
+`init` creates a private directory containing `gateway.json`, `audit.key`
+and client fragments. Run `doctor` with that configuration to initialize
+the database, `audit.sqlite3`, and check its chain. Remote initialization
+adds an independent `token.key`. On Unix the directory and files are created
+with modes 0700 and 0600. On Windows choose a parent directory with private
+inherited permissions. Keep configuration and key files outside version control.
+
+For each secret choose one source. Use `audit.hmac_secret_file` or
+`audit.hmac_secret_env` for audit, and `remote_mcp.token_id_hmac_secret_file`
+or `remote_mcp.token_id_hmac_secret_env` for token identifiers. Use independent
+keys generated from at least 32 random bytes. Files must contain one UTF-8
+line of at most 4,096 bytes. Symlinks are refused. On Unix a secret file
+must have one hard link and no group or other permissions. Keep the original
+audit key for verification and restoration. Plan key rotation before changing
+the configuration.
+
+## Complete-state backup
+
+Both state commands run offline, skip order recovery and reject `--config`.
+Check the profile's database and key paths first. For the default generated
+profile, choose an unused filename in a private backup directory.
 
 ```bash
 ibkr-agent state backup \
-  --database /private/runtime.sqlite \
+  --database "$HOME/.ibkr-agent/audit.sqlite3" \
   --output /private/runtime-backup.ibkr \
-  --hmac-secret-env IBKR_AUDIT_HMAC_SECRET \
+  --hmac-secret-file "$HOME/.ibkr-agent/audit.key" \
   --json
 ```
 
-The command uses explicit files and does not accept `--config`. It opens no
-broker backend and performs no startup broker recovery. Keep the original HMAC
-key in separate secure storage; the backup does not contain it. Separate sidecar
-pairing databases, configuration, credentials and external broker sessions are
-not included. Back up those resources separately when applicable.
+For an environment-backed key, replace `--hmac-secret-file` and its path with
+`--hmac-secret-env IBKR_AUDIT_HMAC_SECRET` in both commands. Use the actual
+variable name from the selected profile.
+
+Keep the original HMAC key in separate protected storage. Back up configuration,
+credentials and sidecar pairing databases independently. A workflow backup
+excludes those resources and external broker sessions.
 
 The version-1 envelope contains a consistent SQLite snapshot and HMAC-SHA256
-authentication of the complete payload. It is **not encrypted**: complete state
-can contain account identifiers and order information. Use private storage and
-external encryption where required. Reports contain only version, byte length,
-payload SHA-256 and verified audit-event count.
+authentication of the complete payload. **The archive is unencrypted** and can
+contain account identifiers and order tickets. Use private storage and external
+encryption where required. Retain the report's `format_version`, `bytes`,
+`sha256` and verified `audit_events` count for comparison during recovery.
 
 Creation uses private staging and atomic hard-link publication to a new name.
 Existing files and symlinks are never replaced. The destination filesystem must
 support hard links and have sufficient space for the snapshot and envelope.
-Unix staging/files use modes 0700/0600; on Windows use a parent directory with
-appropriate private ACLs. Interrupted staging files may require private cleanup.
+Unix staging directories and files use modes 0700 and 0600. On Windows use
+a parent directory with private ACLs. Interrupted staging files may require
+private cleanup.
 
-## Guarded Restoration
+## Guarded restoration
 
 ```bash
 ibkr-agent state restore \
   --input /private/runtime-backup.ibkr \
   --output /private/restored.sqlite \
-  --hmac-secret-env IBKR_AUDIT_HMAC_SECRET \
+  --hmac-secret-file "$HOME/.ibkr-agent/audit.key" \
   --json
 ```
 
 The destination must be new and free of SQLite `-wal`, `-shm` and `-journal`
 siblings. Use an exclusive directory during restoration. Authentication
-precedes SQLite payload opening. SQLite integrity and the audit chain are checked before publication. A damaged
-backup, wrong key or failed verification produces no published database.
+precedes SQLite payload opening. SQLite integrity and the audit chain are
+checked before publication. A damaged backup, wrong key or failed verification
+produces no published database. Compare the returned `backup` fields with the
+original report and confirm `writes_blocked: true`.
 
 Restoration preserves workflow evidence, closes the live kill switch and
 persistently quarantines new broker writes, including paper operations. A valid
@@ -90,13 +114,19 @@ responsibility.
 ## Storage upgrades
 
 Back up the database before upgrading. The schema update takes a SQLite writer
-lock. Avoid mixed-version writers. The first recovery pass removes tracking
-entries backed exclusively by typed paper receipts and imports identifiable
+lock. Avoid mixed-version writers. Recreate [previews](order-preview.md#account-mode)
+that lack a saved account mode before estimating impact, requesting approval
+or submitting a new order. Existing receipts remain available for replay.
+
+The first recovery pass removes tracking entries backed exclusively by
+typed paper receipts and imports identifiable
 legacy live receipts in batches. Review ambiguous historical entries manually.
-The first limits query indexes completed receipts in batches of 256. Allow
+The upgrade also indexes bracket previews by parent ID and adds a revision
+to each tracked live order. The first limits query indexes completed
+receipts in batches of 256. Allow
 extra time and disk space on long histories. See [session limits](live-runbook.md#session-budgets).
 
-## Resources and Distribution
+## Resources and distribution
 
 Backup payload transfer uses fixed 64 KiB buffers on blocking worker threads.
 Audit verification reads a consistent transaction snapshot in indexed batches
@@ -105,16 +135,12 @@ time remains proportional to retained data. Backups need
 maintenance time and disk space. Prefer the independent file-maintenance API
 when the application's writer connection must remain available.
 
-HTTP and sidecar transports have connection, frame/body, queue and deadline
-bounds. Keep those limits appropriate to the application. Local contention
-tests exercise eight CLI processes sharing one approval; they are not a broker
-throughput benchmark or an internet-facing load qualification.
+Follow the [packaging checks](testing.md#packaging) and verify the installed
+CLI and public SDK contracts on the target operating system. Size the
+[HTTP](remote-mcp-oauth.md) and [sidecar](sidecar-relay.md) connection and
+queue limits against representative load.
 
-CI is configured to test packaged public SDK contracts and an installed CLI
-on Linux and Windows. Configured jobs are distinct from successful remote runs
-and platform qualification. Dated results belong in validation records.
-
-## Installation Qualification
+## Installation qualification
 
 | Mode | Application/operator evidence |
 |------|-------------------------------|

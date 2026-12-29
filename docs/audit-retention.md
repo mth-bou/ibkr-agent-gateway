@@ -1,37 +1,30 @@
 # Audit Retention and Backup
 
-Audit data is operational evidence. It must remain redacted, immutable for live
-write workflows, and exportable without raw broker secrets.
-
 ## Retention
 
-- Read-only, preview, remote-auth, sidecar, provider, and paper events should be
-  retained according to operator policy and storage capacity.
-- Live write events must be retained for at least 2555 days.
-- Live write events must be immutable after append.
-- Purge jobs must require a prior export.
-- Exports must include event ids, request/session correlation, tool names,
-  scopes, decisions, result status, stable error codes, input/output hashes, and
-  redaction metadata.
+For live writes, configure at least 2,555 days of retention, immutable events
+and mandatory export before purge. Define retention for other event types
+according to operational needs. The gateway validates these settings at live
+startup. Archival, storage monitoring and purge scheduling remain operator
+responsibilities.
 
 ## Backup
 
-JSONL export is audit evidence, not a workflow database backup. Use the
-authenticated [complete-state backup](package-operations.md) for the bundled
-SQLite runtime. Restoration preserves receipts, reservations and tickets and
-quarantines broker writes; it does not automatically resume trading.
+[Audit export](audit-log.md#review-and-export) returns **at most the latest
+500 events** from the selected database. Increasing `--limit` cannot retrieve
+older pages. A complete archive requires a separate retention process that
+accounts for every sequence ID.
 
-For SQLite deployments:
+1. Verify the intended database and chain with the original key.
+2. Run the configured export. With `--json`, retain the envelope containing
+   `range.exported_count`, `file_hash` and `payload_jsonl`. The SHA-256 hash
+   covers the exact decoded JSONL payload. Omit `--json` for raw JSONL.
+3. Check redaction and sequence continuity against previous exports. Resolve
+   gaps before purging anything. Keep evidence in restricted archival storage.
 
-1. Stop writers or use a consistent SQLite backup mechanism.
-2. Export recent or full audit records with `ibkr-agent audit export --json`.
-3. Store the JSONL payload and file hash together.
-4. Verify the export contains no raw tokens, cookies, credentials, local paths,
-   broker session material, or raw account ids.
-5. Store backups in access-controlled storage separate from application logs.
+## Restore and replay
 
-## Restore and Replay
-
-Replay must use redacted fixtures only. Restored audit exports are evidence for
-debugging and regression tests; they are not a broker data cache and must not
-recreate live broker sessions.
+Use [complete-state backup and restoration](package-operations.md#complete-state-backup)
+for workflow recovery. An audit export cannot recreate approvals, tickets or
+broker sessions. Restored workflow databases block broker writes. Use only
+redacted fixtures for incident replay.

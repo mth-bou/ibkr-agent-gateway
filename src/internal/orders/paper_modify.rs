@@ -40,26 +40,7 @@ pub async fn modify_paper_order(
     writer: &dyn PaperOrderWriter,
     idempotency_store: &mut IdempotencyStore,
 ) -> Result<PaperModifyResult, GatewayError> {
-    if !request.paper_config.enabled {
-        return Err(GatewayError::new(
-            ErrorCode::PaperTradingDisabled,
-            "Paper trading is disabled",
-            false,
-            Some("Enable paper trading explicitly".to_string()),
-        ));
-    }
-    if !request
-        .paper_config
-        .allowed_accounts
-        .contains(&request.account_id)
-    {
-        return Err(GatewayError::new(
-            ErrorCode::PaperTradingDisabled,
-            "Account is not in the paper trading allowlist",
-            false,
-            Some("Use an allowlisted paper account".to_string()),
-        ));
-    }
+    super::approval_gate::validate_paper_account(&request.paper_config, &request.account_id)?;
     request.changes.validate()?;
     if !request.changes.has_changes() {
         return Err(GatewayError::new(
@@ -84,14 +65,16 @@ pub async fn modify_paper_order(
     {
         return Ok(result);
     }
-    let receipt = writer
+    let response = writer
         .modify_paper(
             &request.account_id,
             &request.broker_order_id,
             &request.changes,
             &idempotency_key,
         )
-        .await?;
+        .await;
+    let receipt =
+        IdempotencyStore::writer_result(Some(idempotency_store), &idempotency_key, response)?;
 
     if receipt.broker_order_id != request.broker_order_id {
         return Err(GatewayError::new(

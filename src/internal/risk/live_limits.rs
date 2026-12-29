@@ -167,7 +167,10 @@ pub fn evaluate_live_limits(
         ));
     }
 
-    if policy.allowed_symbols.is_empty() || !policy.allowed_symbols.contains(&context.symbol) {
+    if order.symbol.as_deref().map(str::trim) != Some(context.symbol.as_str())
+        || context.symbol.is_empty()
+        || !policy.allowed_symbols.contains(&context.symbol)
+    {
         refusals.push(refusal(
             "LIVE_SYMBOL_REFUSED",
             "Symbol is not allowed by live policy",
@@ -175,7 +178,7 @@ pub fn evaluate_live_limits(
         ));
     }
 
-    if policy.allowed_asset_classes.is_empty()
+    if order.asset_class != Some(context.asset_class)
         || !policy.allowed_asset_classes.contains(&context.asset_class)
     {
         refusals.push(refusal(
@@ -235,6 +238,14 @@ pub fn evaluate_live_limits(
             "LIVE_PRICE_INVALID",
             "Trailing percent must be greater than zero and less than 100",
             "Correct the trailing offset",
+        ));
+    }
+    // Also cover tickets persisted before preview validation rejected this combination.
+    if order.order_type.is_unbounded_stop() && order.limit_price.is_some() {
+        refusals.push(refusal(
+            "LIVE_LIMIT_PRICE_INCOMPATIBLE",
+            "The broker ignores limit prices on stop and trailing stop orders",
+            "Create a fresh preview with a compatible order type",
         ));
     }
     let candidate_notional = order.limit_price.as_ref().and_then(|price| {
@@ -450,7 +461,8 @@ fn evaluate_market_snapshot_limits(
     let Some(limit_price) = &order.limit_price else {
         return;
     };
-    let Some(reference_price) = reference_price(snapshot) else {
+    let Some(reference_price) = reference_price(snapshot).filter(|price| *price > Decimal::ZERO)
+    else {
         refusals.push(refusal(
             "LIVE_MARKET_SNAPSHOT_MISSING",
             "Live price guard requires bid/ask or last price",
@@ -458,15 +470,6 @@ fn evaluate_market_snapshot_limits(
         ));
         return;
     };
-    if limit_price.currency != snapshot.currency || reference_price <= Decimal::ZERO {
-        refusals.push(refusal(
-            "LIVE_MARKET_SNAPSHOT_MISSING",
-            "Live price guard requires a valid market reference price",
-            "Refresh market data before live submit",
-        ));
-        return;
-    }
-
     let Some(deviation_bps) = limit_price
         .amount
         .checked_sub(reference_price)
@@ -489,17 +492,14 @@ fn evaluate_market_snapshot_limits(
     }
 }
 
+// Every available quote and order price has already passed currency checks.
 fn reference_price(snapshot: &MarketSnapshot) -> Option<Decimal> {
-    match (&snapshot.bid, &snapshot.ask, &snapshot.last) {
-        (Some(bid), Some(ask), _)
-            if bid.currency == snapshot.currency && ask.currency == snapshot.currency =>
-        {
-            bid.amount
-                .checked_add(ask.amount)?
-                .checked_div(Decimal::from(2_u32))
-        }
-        (_, _, Some(last)) if last.currency == snapshot.currency => Some(last.amount),
-        _ => None,
+    match (&snapshot.bid, &snapshot.ask) {
+        (Some(bid), Some(ask)) => bid
+            .amount
+            .checked_add(ask.amount)?
+            .checked_div(Decimal::from(2_u32)),
+        _ => snapshot.last.as_ref().map(|price| price.amount),
     }
 }
 

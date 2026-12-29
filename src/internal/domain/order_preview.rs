@@ -2,6 +2,7 @@
 
 use super::account::AccountMode;
 use super::contract::AssetClass;
+use super::error::{ErrorCode, GatewayError};
 use super::identifiers::{AccountId, AuditEventId, ContractId, LocalUserId};
 use super::money::{CurrencyCode, Money, Quantity};
 use super::order::OrderSide;
@@ -75,7 +76,7 @@ pub enum OrderContractInput {
     },
     /// Resolve from explicit instrument context.
     Query {
-        /// Symbol or query.
+        /// Exact symbol or matching broker contract ID. Use contract search for free text.
         symbol: String,
         /// Asset class.
         asset_class: AssetClass,
@@ -102,6 +103,13 @@ pub enum PreviewOrderType {
     TrailingStop,
 }
 
+impl PreviewOrderType {
+    /// These broker tickets execute without a limit even if an input supplies one.
+    pub(crate) const fn is_unbounded_stop(self) -> bool {
+        matches!(self, Self::Stop | Self::TrailingStop)
+    }
+}
+
 /// Time in force for preview-only order candidates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -110,6 +118,23 @@ pub enum TimeInForce {
     Day,
     /// Good-till-cancelled candidate.
     GoodTillCancelled,
+}
+
+impl std::str::FromStr for TimeInForce {
+    type Err = GatewayError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            value if value.eq_ignore_ascii_case("day") => Ok(Self::Day),
+            "gtc" | "good_till_cancelled" | "good-till-cancelled" => Ok(Self::GoodTillCancelled),
+            _ => Err(GatewayError::new(
+                ErrorCode::OrderValidationFailed,
+                "Unsupported time-in-force",
+                false,
+                Some("Use day or gtc".to_string()),
+            )),
+        }
+    }
 }
 
 /// Non-executable order proposal.
@@ -196,13 +221,13 @@ pub struct ValidatedOrder {
 
 /// Non-executable order preview result.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct OrderPreview {
+pub struct OrderPreview<Estimate = Money> {
     /// Preview id.
     pub preview_id: OrderPreviewId,
     /// Source validated order id.
     pub validated_order_id: ValidatedOrderId,
-    /// Estimated cost.
-    pub estimated_cost: Money,
+    /// An optional estimate can represent orders with no fixed reference price.
+    pub estimated_cost: Estimate,
     /// Estimated commission.
     pub estimated_commission: Option<Money>,
     /// Estimated margin impact.

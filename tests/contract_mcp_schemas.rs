@@ -1,6 +1,24 @@
 use ibkr_agent_gateway::testing::mcp::{broker_tool_schemas, local_tool_schemas};
 
 #[test]
+fn conditional_schema_errors_identify_the_field_and_allowed_resolutions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let args = serde_json::json!({
+        "contract_ids": ["265598", "8314"], "duration": "1y", "bar_size": "1min"
+    });
+    let error = ibkr_agent_gateway::testing::mcp::registry::validate_tool_arguments(
+        "ibkr_market_correlation",
+        &args,
+    )
+    .err()
+    .ok_or("unsupported interval accepted")?;
+    assert!(error.message.contains("bar_size"), "{}", error.message);
+    assert!(error.message.contains("1d"));
+    assert!(!error.message.contains("265598"));
+    Ok(())
+}
+
+#[test]
 fn every_mcp_tool_has_scope_and_valid_schemas() {
     for tool in broker_tool_schemas() {
         assert!(!tool.scope.is_empty());
@@ -249,6 +267,21 @@ fn mcp_local_write_schemas_match_current_contract() {
 fn sample_argument(key: &str) -> serde_json::Value {
     use serde_json::json;
     match key {
+        "contract_id" | "benchmark_contract_id" => json!("265598"),
+        "period" => json!("1M"),
+        "include_series" => json!(true),
+        "days" => json!(30),
+        "alert_above_pct" => json!("10"),
+        "contract_ids" => json!(["265598", "8314"]),
+        "shock_pct" => json!("-10"),
+        "previous" => json!({"account_id":"example","positions":[]}),
+        "targets" => json!([{"contract_id":"265598","currency":"USD","target_pct":"100"}]),
+        "positions" => {
+            json!([{"contract_id":"700001","quantity":"1","multiplier":"100","currency":"USD"}])
+        }
+        "items" => json!([{"contract_id":"265598","above":"210"}]),
+        "duration" => json!("1m"),
+        "bar_size" => json!("1d"),
         "side" => json!("buy"),
         "quantity" => json!("1.5"),
         "order_type" => json!("limit"),
@@ -397,13 +430,16 @@ fn decimal_strings_enums_and_bounded_integers_are_validated()
         ("quantity", json!(2)),
         ("side", json!("hold")),
         ("order_type", json!("unsupported")),
-        ("time_in_force", json!("gtc")),
+        ("time_in_force", json!("ioc")),
         ("currency", json!("US")),
     ] {
         let mut invalid = base.clone();
         invalid[key] = value;
         assert!(!validator.is_valid(&invalid), "accepts invalid {key}");
     }
+    let mut gtc = base;
+    gtc["time_in_force"] = json!("gtc");
+    assert!(validator.is_valid(&gtc));
     let audit = tools
         .iter()
         .find(|tool| tool.name == "ibkr_audit_tail")
@@ -460,7 +496,12 @@ fn all_declared_properties_validate_their_wire_types() -> Result<(), Box<dyn std
                 "{}: invalid example for {key}",
                 tool.name
             );
-            for wrong in [json!(null), json!([]), json!({}), json!(true)] {
+            let wrong_scalar = if schema["type"] == "boolean" {
+                json!("true")
+            } else {
+                json!(true)
+            };
+            for wrong in [json!(null), json!([]), json!({}), wrong_scalar] {
                 assert!(
                     !validator.is_valid(&wrong),
                     "{}: accepts malformed {key}",

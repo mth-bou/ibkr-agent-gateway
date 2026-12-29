@@ -38,6 +38,13 @@ pub async fn reconcile_live_orders_once(
     audit_writer: &SqliteAuditWriter,
     backend: &dyn IbkrBackend,
 ) -> Result<LiveOrderReconciliationReport, GatewayError> {
+    reconcile(audit_writer, backend).await
+}
+
+async fn reconcile(
+    audit_writer: &SqliteAuditWriter,
+    backend: &(impl super::snapshot::OrderSource + ?Sized),
+) -> Result<LiveOrderReconciliationReport, GatewayError> {
     if audit_writer.workflow_writes_blocked().await? {
         return Ok(Default::default());
     }
@@ -61,7 +68,6 @@ pub async fn reconcile_live_orders_once(
                 warn!(
                     target: "orders.reconciler",
                     error_code = ?error.code,
-                    broker_order_id = %pending_order.broker_order_id.as_str(),
                     "live order reconciliation left order unresolved"
                 );
                 report.unresolved += 1;
@@ -74,7 +80,6 @@ pub async fn reconcile_live_orders_once(
         {
             warn!(
                 target: "orders.reconciler",
-                broker_order_id = %pending_order.broker_order_id.as_str(),
                 "live order reconciliation received an unrelated broker order"
             );
             report.unresolved += 1;
@@ -149,19 +154,13 @@ fn build_live_lifecycle_event(
 
 #[cfg(test)]
 mod tests {
-    use super::reconcile_live_orders_once;
+    use super::reconcile;
     use crate::internal::audit::{
         AuditEventType, AuditHmacKey, AuditTailRequest, SqliteAuditWriter,
     };
-    use crate::internal::backend::{BackendResult, IbkrBackend};
-    use crate::internal::domain::{
-        AccountCapabilityProfile, AccountId, BrokerAccount, BrokerOrderId, BrokerSessionStatus,
-        ContractCandidate, ContractId, GatewayError, HistoricalBar, HistoricalBarsRequest,
-        MarketSnapshot, OrdersHistory, OrdersHistoryRequest, PnlRealtime, PnlSnapshot,
-        ReadOnlyOrderRecord, ReadOnlyOrderStatus,
-    };
+    use crate::internal::domain::{AccountId, BrokerOrderId, ReadOnlyOrderStatus};
+    use crate::internal::orders::snapshot::fixtures::{OrderFixture, broker_order};
     use crate::internal::orders::{LiveOrderLifecycleRecord, LiveOrderLifecycleStatus};
-    use async_trait::async_trait;
     use std::sync::Arc;
     use time::OffsetDateTime;
 
@@ -187,8 +186,11 @@ mod tests {
         };
         writer.upsert_live_order_pending(&second).await?;
         let stale = writer.pending_live_orders().await?.remove(0);
-        let backend = StaticOrderBackend::new(ReadOnlyOrderStatus::Filled);
-        let report = reconcile_live_orders_once(&writer, &backend).await?;
+        let backend = OrderFixture::snapshot(vec![
+            response("broker-1", ReadOnlyOrderStatus::Filled),
+            response("broker-2", ReadOnlyOrderStatus::Filled),
+        ]);
+        let report = reconcile(&writer, &backend).await?;
 
         assert_eq!(report.scanned, 2);
         assert_eq!(report.transitions, 2);
@@ -227,8 +229,9 @@ mod tests {
         };
         writer.upsert_live_order_pending(&lifecycle).await?;
 
-        let backend = StaticOrderBackend::new(ReadOnlyOrderStatus::Open);
-        let report = reconcile_live_orders_once(&writer, &backend).await?;
+        let backend =
+            OrderFixture::found("broker-1", response("broker-1", ReadOnlyOrderStatus::Open));
+        let report = reconcile(&writer, &backend).await?;
 
         assert_eq!(report.scanned, 1);
         assert_eq!(report.unchanged, 1);
@@ -252,14 +255,12 @@ mod tests {
                 updated_at: OffsetDateTime::now_utc(),
             };
             writer.upsert_live_order_pending(&pending).await?;
-            let report = reconcile_live_orders_once(
+            let report = reconcile(
                 &writer,
-                &StaticOrderBackend {
-                    status: ReadOnlyOrderStatus::Filled,
-                    response_account: Some(AccountId::from_static("DU1234567")),
-                    response_order: Some(BrokerOrderId::from_static("broker-1")),
-                    reads: Default::default(),
-                },
+                &OrderFixture::found(
+                    broker_order,
+                    response("broker-1", ReadOnlyOrderStatus::Filled),
+                ),
             )
             .await?;
             assert_eq!(report.unresolved, 1);
@@ -281,155 +282,46 @@ mod tests {
         Ok(())
     }
 
-    struct StaticOrderBackend {
+    fn response(
+        id: &'static str,
         status: ReadOnlyOrderStatus,
-        response_account: Option<AccountId>,
-        response_order: Option<BrokerOrderId>,
-        reads: std::sync::atomic::AtomicU32,
+    ) -> crate::internal::domain::ReadOnlyOrderRecord {
+        let mut order = broker_order("DU1234567", "client-id", status);
+        order.broker_order_id = BrokerOrderId::from_static(id);
+        order
     }
 
-    impl StaticOrderBackend {
-        fn new(status: ReadOnlyOrderStatus) -> Self {
-            Self {
-                status,
-                response_account: None,
-                response_order: None,
-                reads: Default::default(),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl IbkrBackend for StaticOrderBackend {
-        async fn session_status(&self) -> BackendResult<BrokerSessionStatus> {
-            unimplemented!()
-        }
-
-        async fn keepalive(&self) -> BackendResult<BrokerSessionStatus> {
-            unimplemented!()
-        }
-
-        async fn list_accounts(&self) -> BackendResult<Vec<BrokerAccount>> {
-            unimplemented!()
-        }
-
-        async fn account_summary(
-            &self,
-            _account_id: &AccountId,
-        ) -> BackendResult<serde_json::Value> {
-            unimplemented!()
-        }
-
-        async fn portfolio_snapshot(
-            &self,
-            _account_id: &AccountId,
-        ) -> BackendResult<serde_json::Value> {
-            unimplemented!()
-        }
-
-        async fn positions(
-            &self,
-            _account_id: &AccountId,
-        ) -> BackendResult<Vec<serde_json::Value>> {
-            unimplemented!()
-        }
-
-        async fn search_contracts(&self, _query: &str) -> BackendResult<Vec<ContractCandidate>> {
-            unimplemented!()
-        }
-
-        async fn resolve_contract(&self, _query: &str) -> BackendResult<ContractCandidate> {
-            unimplemented!()
-        }
-
-        async fn market_snapshot(
-            &self,
-            _contract_id: &ContractId,
-        ) -> BackendResult<MarketSnapshot> {
-            unimplemented!()
-        }
-
-        async fn historical_bars(
-            &self,
-            _request: &HistoricalBarsRequest,
-        ) -> BackendResult<Vec<HistoricalBar>> {
-            unimplemented!()
-        }
-
-        fn prefers_order_snapshot(&self) -> bool {
-            self.response_account.is_none() && self.status == ReadOnlyOrderStatus::Filled
-        }
-        async fn orders(&self, account_id: &AccountId) -> BackendResult<Vec<ReadOnlyOrderRecord>> {
-            self.reads
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(vec![
-                self.order_status(account_id, "broker-1").await?,
-                self.order_status(account_id, "broker-2").await?,
-            ])
-        }
-
-        async fn order_status(
-            &self,
-            account_id: &AccountId,
-            order_lookup_id: &str,
-        ) -> BackendResult<ReadOnlyOrderRecord> {
-            Ok(ReadOnlyOrderRecord {
-                account_id: self
-                    .response_account
-                    .clone()
-                    .unwrap_or_else(|| account_id.clone()),
-                broker_order_id: self
-                    .response_order
-                    .clone()
-                    .or_else(|| BrokerOrderId::new(order_lookup_id))
-                    .ok_or_else(|| {
-                        GatewayError::new(
-                            crate::internal::domain::ErrorCode::OrderValidationFailed,
-                            "Order lookup id is required",
-                            false,
-                            Some("Provide a broker or client order id".to_string()),
-                        )
-                    })?,
-                client_order_id: None,
-                status: self.status,
-                side: None,
-                quantity: None,
-                filled_quantity: None,
-                contract_id: None,
-                limit_price: None,
-                currency: None,
-                created_at: None,
-                updated_at: Some(OffsetDateTime::now_utc()),
+    #[tokio::test]
+    async fn concurrent_polls_commit_one_transition_and_report_the_stale_result()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let writer =
+            SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                .await?;
+        let filled = response("broker-1", ReadOnlyOrderStatus::Filled);
+        writer
+            .upsert_live_order_pending(&LiveOrderLifecycleRecord {
+                account_id: filled.account_id.clone(),
+                broker_order_id: filled.broker_order_id.clone(),
+                status: LiveOrderLifecycleStatus::Open,
+                notional: None,
+                execution_correlation: None,
+                updated_at: OffsetDateTime::now_utc(),
             })
-        }
-
-        async fn executions(
-            &self,
-            _account_id: &AccountId,
-        ) -> BackendResult<Vec<serde_json::Value>> {
-            unimplemented!()
-        }
-
-        async fn pnl_daily(&self, _account_id: &AccountId) -> BackendResult<PnlSnapshot> {
-            unimplemented!()
-        }
-
-        async fn pnl_realtime(&self, _account_id: &AccountId) -> BackendResult<PnlRealtime> {
-            unimplemented!()
-        }
-
-        async fn orders_history(
-            &self,
-            _request: &OrdersHistoryRequest,
-        ) -> BackendResult<OrdersHistory> {
-            unimplemented!()
-        }
-
-        async fn account_metadata(
-            &self,
-            _account_id: &AccountId,
-        ) -> BackendResult<AccountCapabilityProfile> {
-            unimplemented!()
-        }
+            .await?;
+        let mut backend = OrderFixture::snapshot(vec![filled]);
+        // Both readers must see the pending row before either can report a fill.
+        backend.before_snapshot = Some(tokio::sync::Barrier::new(2));
+        let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(reconcile(&writer, &backend), reconcile(&writer, &backend))
+        })
+        .await?;
+        let (first, second) = (first?, second?);
+        assert_eq!((first.scanned, second.scanned), (1, 1));
+        assert_eq!(first.completed + second.completed, 1);
+        assert_eq!(first.unresolved + second.unresolved, 1);
+        assert_eq!(first.transitions + second.transitions, 1);
+        assert_eq!(writer.verify_chain().await?.events_scanned, 1);
+        assert!(writer.pending_live_orders().await?.is_empty());
+        Ok(())
     }
 }

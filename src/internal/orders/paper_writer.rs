@@ -45,6 +45,11 @@ pub struct PaperModifyReceipt {
 /// Broker paper-order writer boundary.
 #[async_trait]
 pub trait PaperOrderWriter: Send + Sync {
+    /// True for adapters that simulate writes without submitting requests to the broker.
+    fn is_simulation(&self) -> bool {
+        false
+    }
+
     /// Submits a validated paper order to the broker.
     async fn submit_paper(
         &self,
@@ -76,6 +81,10 @@ pub struct LocalCandidatePaperWriter;
 
 #[async_trait]
 impl PaperOrderWriter for LocalCandidatePaperWriter {
+    fn is_simulation(&self) -> bool {
+        true
+    }
+
     async fn submit_paper(
         &self,
         _order: &ValidatedOrder,
@@ -165,28 +174,22 @@ mod tests {
     use crate::internal::orders::IdempotencyKey;
 
     #[tokio::test]
-    async fn local_candidate_cancel_echoes_broker_id() {
+    async fn local_candidate_cancel_echoes_broker_id() -> Result<(), Box<dyn std::error::Error>> {
         let writer = LocalCandidatePaperWriter;
-        let Ok(key) = IdempotencyKey::new("paper-key") else {
-            unreachable!("non-empty key");
-        };
+        let key = IdempotencyKey::new("paper-key")?;
         let order_id = BrokerOrderId::from_static("paper-order-local");
-        let Ok(receipt) = writer
+        let receipt = writer
             .cancel_paper(&AccountId::from_static("DU1234567"), &order_id, &key)
-            .await
-        else {
-            unreachable!("local candidate writer must succeed");
-        };
+            .await?;
         assert_eq!(receipt.broker_order_id, order_id);
         assert!(receipt.accepted);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn refusing_writer_refuses_cancel() {
+    async fn refusing_writer_refuses_cancel() -> Result<(), Box<dyn std::error::Error>> {
         let writer = RefusingPaperWriter;
-        let Ok(key) = IdempotencyKey::new("paper-key") else {
-            unreachable!("non-empty key");
-        };
+        let key = IdempotencyKey::new("paper-key")?;
         let error = writer
             .cancel_paper(
                 &AccountId::from_static("DU1234567"),
@@ -194,9 +197,10 @@ mod tests {
                 &key,
             )
             .await;
-        let Err(error) = error else {
-            unreachable!("RefusingPaperWriter must refuse cancel");
-        };
-        assert_eq!(error.code, ErrorCode::PaperTradingDisabled);
+        assert_eq!(
+            error.err().map(|error| error.code),
+            Some(ErrorCode::PaperTradingDisabled)
+        );
+        Ok(())
     }
 }

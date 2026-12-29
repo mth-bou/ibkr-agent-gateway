@@ -1,6 +1,6 @@
 //! Audit review commands.
 
-use crate::cli::output::print_output;
+use crate::cli::output::{print_output, write_stdout};
 use crate::internal::audit::{AuditHmacKey, AuditTailRequest, SqliteAuditWriter};
 use crate::internal::domain::{ErrorCode, GatewayError};
 use std::sync::Arc;
@@ -23,6 +23,20 @@ pub async fn tail(
     print_output(json, "audit tail loaded", &output)
 }
 
+/// Bounded monitoring for the configured database. The result labels the verification scope.
+pub(crate) async fn tail_recent(
+    writer: &SqliteAuditWriter,
+    limit: u32,
+    json: bool,
+) -> Result<(), GatewayError> {
+    let output = writer.tail_recent(AuditTailRequest::new(limit)).await?;
+    print_output(
+        json,
+        "Only recent audit records verified. Earlier history was skipped.",
+        &serde_json::json!({"verification":"recent_only","events":output.events}),
+    )
+}
+
 /// Exports recent audit events as JSONL.
 pub async fn export(
     runtime_writer: &SqliteAuditWriter,
@@ -41,8 +55,7 @@ pub async fn export(
     if json {
         print_output(true, "audit export loaded", &output)
     } else {
-        print!("{}", output.payload_jsonl);
-        Ok(())
+        write_stdout(format_args!("{}", output.payload_jsonl))
     }
 }
 
@@ -81,24 +94,13 @@ pub async fn verify(
     }
 }
 
-/// CLI audit commands only read existing rows; verification requires the
-/// original write-time key, which is operator-supplied configuration not yet
-/// wired into the CLI. Use an ephemeral key so the writer can still load and
-/// surface stored events even though it cannot itself verify chain integrity.
+/// External tail and export read existing rows without verifying their HMAC.
+/// External verification always loads the original key separately.
 fn cli_audit_key() -> Result<Arc<AuditHmacKey>, GatewayError> {
     Ok(Arc::new(AuditHmacKey::ephemeral()?))
 }
 
-fn audit_key_from_env(env_name: &str) -> Result<Arc<AuditHmacKey>, GatewayError> {
-    let value = std::env::var(env_name).map_err(|_| {
-        GatewayError::new(
-            ErrorCode::ConfigInvalid,
-            format!("Required audit HMAC env var is not set: {env_name}"),
-            false,
-            Some(format!(
-                "Set {env_name} before verifying this audit database"
-            )),
-        )
-    })?;
+pub(super) fn audit_key_from_env(env_name: &str) -> Result<Arc<AuditHmacKey>, GatewayError> {
+    let value = crate::cli::runtime::secret_from_env(env_name, "--hmac-secret-env")?;
     Ok(Arc::new(AuditHmacKey::new(value.into_bytes())?))
 }

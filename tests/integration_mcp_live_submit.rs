@@ -5,13 +5,13 @@ mod live;
 
 use async_trait::async_trait;
 use ibkr_agent_gateway::testing::{
-    approval::ApprovalService,
+    approval::{ApprovalPurpose, ApprovalService},
     audit::{AuditHmacKey, AuditTailRequest, SqliteAuditWriter},
     auth::{ORDERS_LIVE_CANCEL, ORDERS_LIVE_MODIFY, ORDERS_LIVE_SUBMIT, ScopeSet},
     backend::{FakeBackend, FakeFixtureStore},
     domain::{
-        AccountId, AssetClass, AuditEventId, BrokerOrderId, CurrencyCode, ErrorCode, GatewayError,
-        LocalUserId, Money, ValidatedOrder,
+        AccountId, AccountMode, AssetClass, AuditEventId, BrokerOrderId, CurrencyCode, ErrorCode,
+        GatewayError, LocalUserId, Money, ValidatedOrder,
     },
     mcp::live_orders::{
         McpLiveOrderContext, handle_live_cancel, handle_live_modify, handle_live_submit,
@@ -26,6 +26,87 @@ use ibkr_agent_gateway::testing::{
 use rust_decimal::Decimal;
 use std::sync::Arc;
 
+async fn persist_live_preview(
+    audit: &SqliteAuditWriter,
+    order: &ValidatedOrder,
+) -> Result<(), GatewayError> {
+    let preview = create_order_preview(order, AuditEventId::new(), None, None)?;
+    audit
+        .append_order_preview_for_mode(&preview, order, AccountMode::Live)
+        .await
+}
+
+#[tokio::test]
+async fn mcp_live_submit_and_modify_reject_paper_previews_before_quotes_and_reservations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let audit =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let account = live::account_id();
+    let order = live::validated_order(account.clone())?;
+    let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
+    audit.append_order_preview(&preview, &order).await?;
+    let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/no-quotes"));
+    let registry = live::live_policy_registry()?;
+    let operator = LocalUserId::from_static("operator");
+    let context = McpLiveOrderContext {
+        backend: &backend,
+        audit_writer: &audit,
+        writer: &LocalCandidateLiveWriter,
+        policy_registry: &registry,
+        live_config: live::live_config(account.clone()),
+        kill_switch: KillSwitch::open(operator.clone(), "test mode"),
+        migration_checklist: PaperToLiveMigrationChecklist::acknowledged(operator.clone()),
+    };
+    let mut service = ApprovalService::default();
+    for (scope, purpose) in [
+        (ORDERS_LIVE_SUBMIT, ApprovalPurpose::LiveSubmit),
+        (
+            ORDERS_LIVE_MODIFY,
+            ApprovalPurpose::LiveModify(BrokerOrderId::from_static("live-order-1")),
+        ),
+    ] {
+        let approval = service.create_for(
+            order.preview_id.clone(),
+            account.clone(),
+            operator.clone(),
+            300,
+            purpose,
+        );
+        audit.append_approval(&approval).await?;
+        let scopes = ScopeSet::local_with_live([scope])?;
+        let key = IdempotencyKey::new(format!("wrong-mode-{scope}"))?;
+        let mut args = serde_json::json!({
+            "account_id": account.as_str(),
+            "approval_id": approval.approval_id.as_uuid().to_string(),
+            "preview_id": order.preview_id.as_uuid().to_string(),
+            "idempotency_key": key.as_str()
+        });
+        let result = if scope == ORDERS_LIVE_SUBMIT {
+            handle_live_submit(&context, &scopes, &args).await
+        } else {
+            args["broker_order_id"] = "live-order-1".into();
+            args["limit_price"] = "100".into();
+            handle_live_modify(&context, &scopes, &args).await
+        };
+        assert_eq!(
+            result.err().map(|e| e.code),
+            Some(ErrorCode::ApprovalPreviewMismatch)
+        );
+        assert!(
+            audit
+                .replay_order_idempotency(&key, "unused")
+                .await?
+                .is_none()
+        );
+        assert!(audit.reserved_approvals(&key).await?.is_empty());
+        assert_eq!(
+            audit.load_approval(&approval.approval_id).await?,
+            Some(approval)
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn mcp_live_submit_uses_server_side_state_and_replays_idempotency()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -33,15 +114,14 @@ async fn mcp_live_submit_uses_server_side_state_and_replays_idempotency()
         SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
     let account = live::account_id();
     let order = live::validated_order(account.clone())?;
-    let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
-    writer.append_order_preview(&preview, &order).await?;
+    persist_live_preview(&writer, &order).await?;
     let mut approval_service = ApprovalService::default();
     let approval = approval_service.create_for(
         order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
-        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveSubmit,
+        ApprovalPurpose::LiveSubmit,
     );
     writer.append_approval(&approval).await?;
     let context = live_context(&writer, account.clone())?;
@@ -59,6 +139,8 @@ async fn mcp_live_submit_uses_server_side_state_and_replays_idempotency()
         first["broker_order_id"],
         "local-candidate-mcp-live-submit-key"
     );
+    assert_eq!(first["simulation"], true);
+    assert_eq!(first["broker_submitted"], false);
     assert_eq!(first, replayed);
     let pending_live_orders = writer.pending_live_orders().await?;
     assert_eq!(pending_live_orders.len(), 1);
@@ -101,15 +183,14 @@ async fn mcp_live_submit_uses_preview_instrument_context_for_policy()
     let mut order = live::validated_order(account.clone())?;
     order.symbol = Some("MSFT".to_string());
     order.asset_class = Some(AssetClass::Etf);
-    let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
-    writer.append_order_preview(&preview, &order).await?;
+    persist_live_preview(&writer, &order).await?;
     let mut approval_service = ApprovalService::default();
     let approval = approval_service.create_for(
         order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
-        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveSubmit,
+        ApprovalPurpose::LiveSubmit,
     );
     writer.append_approval(&approval).await?;
 
@@ -162,6 +243,9 @@ async fn mcp_live_cancel_returns_redacted_lifecycle_payload()
     let payload = handle_live_cancel(&context, &scopes, &args).await?;
     assert_eq!(payload["broker_order_id"], "broker-live-1");
     assert_eq!(payload["status"], "cancelled");
+    assert_eq!(payload["simulation"], true);
+    assert_eq!(payload["broker_submitted"], false);
+    assert_eq!(handle_live_cancel(&context, &scopes, &args).await?, payload);
     assert!(writer.pending_live_orders().await?.is_empty());
     Ok(())
 }
@@ -210,24 +294,39 @@ async fn mcp_live_modify_uses_live_gates_and_replays_idempotency()
     let writer =
         SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
     let account = live::account_id();
-    let mut replacement_order = live::validated_order(account.clone())?;
-    replacement_order.limit_price = Some(Money {
-        amount: Decimal::new(12375, 2),
-        currency: CurrencyCode::new("USD").ok_or("static currency rejected")?,
-    });
-    let preview = create_order_preview(&replacement_order, AuditEventId::new(), None, None)?;
-    writer
-        .append_order_preview(&preview, &replacement_order)
-        .await?;
+    use ibkr_agent_gateway::testing::{
+        auth::ORDERS_PREVIEW,
+        domain::{OrderPreviewId, TimeInForce},
+        mcp::order_workflows::{McpOrderWorkflowContext, handle_order_preview},
+    };
+    let fixtures = live::fresh_live_fixtures()?;
+    let preview = handle_order_preview(
+        &McpOrderWorkflowContext {
+            backend: &fixtures.backend,
+            audit_writer: &writer,
+        },
+        &ScopeSet::local_with_preview([ORDERS_PREVIEW])?,
+        &serde_json::json!({"account_id":account.as_str(), "symbol":"AAPL", "side":"buy",
+            "quantity":"1", "order_type":"limit", "limit_price":"123.75", "time_in_force":"gtc"}),
+    )
+    .await?;
+    let preview_id = OrderPreviewId::parse(preview["preview_id"].as_str().ok_or("preview")?)?;
+    let replacement_order = writer
+        .load_order_preview(&preview_id)
+        .await?
+        .ok_or("saved preview")?
+        .validated_order;
+    assert_eq!(
+        replacement_order.time_in_force,
+        TimeInForce::GoodTillCancelled
+    );
     let mut approval_service = ApprovalService::default();
     let approval = approval_service.create_for(
         replacement_order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
-        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveModify(
-            BrokerOrderId::from_static("live-order-1"),
-        ),
+        ApprovalPurpose::LiveModify(BrokerOrderId::from_static("live-order-1")),
     );
     writer.append_approval(&approval).await?;
     let context = live_context(&writer, account.clone())?;
@@ -238,12 +337,15 @@ async fn mcp_live_modify_uses_live_gates_and_replays_idempotency()
         "approval_id": approval.approval_id.as_uuid().to_string(),
         "preview_id": replacement_order.preview_id.as_uuid().to_string(),
         "idempotency_key": "live-modify-1",
+        "time_in_force": "gtc",
         "limit_price": "123.75"
     });
 
     let first = handle_live_modify(&context, &scopes, &args).await?;
     let replay = handle_live_modify(&context, &scopes, &args).await?;
 
+    assert_eq!(first["simulation"], true);
+    assert_eq!(first["broker_submitted"], false);
     assert_eq!(first, replay);
     assert_eq!(first["account_id"], account.as_str());
     assert_eq!(first["broker_order_id"], "live-order-1");
@@ -266,19 +368,14 @@ async fn mcp_live_modify_invalid_changes_do_not_poison_idempotency_key()
         amount: Decimal::new(12375, 2),
         currency: CurrencyCode::new("USD").ok_or("static currency rejected")?,
     });
-    let preview = create_order_preview(&replacement_order, AuditEventId::new(), None, None)?;
-    writer
-        .append_order_preview(&preview, &replacement_order)
-        .await?;
+    persist_live_preview(&writer, &replacement_order).await?;
     let mut approval_service = ApprovalService::default();
     let approval = approval_service.create_for(
         replacement_order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
-        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveModify(
-            BrokerOrderId::from_static("live-order-validate-first"),
-        ),
+        ApprovalPurpose::LiveModify(BrokerOrderId::from_static("live-order-validate-first")),
     );
     writer.append_approval(&approval).await?;
     let context = live_context(&writer, account.clone())?;
@@ -319,15 +416,14 @@ async fn mcp_live_submit_uses_audit_backed_rate_counters() -> Result<(), Box<dyn
         SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
     let account = live::account_id();
     let order = live::validated_order(account.clone())?;
-    let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
-    writer.append_order_preview(&preview, &order).await?;
+    persist_live_preview(&writer, &order).await?;
     let mut approval_service = ApprovalService::default();
     let approval = approval_service.create_for(
         order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
-        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveSubmit,
+        ApprovalPurpose::LiveSubmit,
     );
     writer.append_approval(&approval).await?;
     let prior_lifecycle = LiveOrderLifecycleRecord {
@@ -386,15 +482,14 @@ async fn mcp_live_submit_uses_audit_backed_session_notional()
         SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
     let account = live::account_id();
     let order = live::validated_order(account.clone())?;
-    let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
-    writer.append_order_preview(&preview, &order).await?;
+    persist_live_preview(&writer, &order).await?;
     let mut approval_service = ApprovalService::default();
     let approval = approval_service.create_for(
         order.preview_id.clone(),
         account.clone(),
         LocalUserId::from_static("operator"),
         300,
-        ibkr_agent_gateway::testing::approval::ApprovalPurpose::LiveSubmit,
+        ApprovalPurpose::LiveSubmit,
     );
     writer.append_approval(&approval).await?;
     let Some(currency) = CurrencyCode::new("USD") else {
@@ -625,8 +720,7 @@ async fn concurrent_submits_cannot_share_one_approval() -> Result<(), Box<dyn st
     let audit =
         SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
     let request = live::live_submit_request()?;
-    let preview = create_order_preview(&request.order, AuditEventId::new(), None, None)?;
-    audit.append_order_preview(&preview, &request.order).await?;
+    persist_live_preview(&audit, &request.order).await?;
     audit.append_approval(&request.approval).await?;
     let writer = BlockingFirstWriter {
         calls: std::sync::atomic::AtomicUsize::new(0),
@@ -662,8 +756,7 @@ async fn concurrent_live_writes_with_distinct_approvals_cannot_race_account_limi
     let audit =
         SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
     let request = live::live_submit_request()?;
-    let preview = create_order_preview(&request.order, AuditEventId::new(), None, None)?;
-    audit.append_order_preview(&preview, &request.order).await?;
+    persist_live_preview(&audit, &request.order).await?;
     audit.append_approval(&request.approval).await?;
     let mut second_approval = request.approval.clone();
     second_approval.approval_id = ibkr_agent_gateway::testing::approval::ApprovalId::new();

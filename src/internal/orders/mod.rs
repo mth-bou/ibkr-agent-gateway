@@ -6,14 +6,18 @@
 
 mod approval_gate;
 pub mod audit;
+#[cfg(test)]
+pub(crate) mod fixtures;
 pub mod group_live_submit;
 pub mod group_paper_submit;
 pub mod group_preview;
 pub mod group_writer;
 pub mod idempotency;
+pub(crate) mod inputs;
 pub mod kill_switch;
 pub mod lifecycle;
 pub mod live_cancel;
+mod live_gate;
 pub mod live_migration;
 pub mod live_modify;
 pub mod live_submit;
@@ -25,6 +29,7 @@ pub mod paper_submit;
 pub mod paper_writer;
 pub mod pending;
 pub mod preview;
+pub(crate) mod receipt;
 pub mod reconciler;
 pub mod recovery;
 mod snapshot;
@@ -67,7 +72,7 @@ pub use paper_writer::{
     PaperSubmitReceipt, RefusingPaperWriter,
 };
 pub(crate) use pending::handle_pending_order_error;
-pub use preview::create_order_preview;
+pub use preview::{create_order_preview, create_order_preview_with_optional_cost};
 pub use reconciler::{LiveOrderReconciliationReport, reconcile_live_orders_once};
 pub use recovery::{OrderIdempotencyRecoveryReport, recover_pending_order_idempotency};
 pub use validated_order::build_validated_order;

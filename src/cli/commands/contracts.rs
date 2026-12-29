@@ -1,8 +1,6 @@
 //! Contract search and resolution commands.
 
-use crate::cli::{audit::build_cli_audit_event, output::print_output};
-use crate::internal::audit::{AuditEventType, AuditResultStatus};
-use crate::internal::auth::MARKETDATA_READ;
+use crate::cli::output::print_output;
 use crate::internal::backend::{IbkrBackend, resolve_unique_contract};
 use crate::internal::domain::{
     AssetClass, ContractCandidate, CurrencyCode, ErrorCode, GatewayError,
@@ -88,12 +86,6 @@ pub async fn search(
     json: bool,
 ) -> Result<(), GatewayError> {
     let value = filters.apply(backend.search_contracts(query).await?);
-    let _event = build_cli_audit_event(
-        "ibkr_contracts_search",
-        MARKETDATA_READ,
-        AuditEventType::ToolCompleted,
-        AuditResultStatus::Completed,
-    );
     print_output(json, "contract candidates returned", &value)
 }
 
@@ -118,11 +110,5 @@ pub async fn resolve(
         }
         resolve_unique_contract(candidates)?
     };
-    let _event = build_cli_audit_event(
-        "ibkr_contract_resolve",
-        MARKETDATA_READ,
-        AuditEventType::ToolCompleted,
-        AuditResultStatus::Completed,
-    );
     print_output(json, "contract resolved", &value)
 }

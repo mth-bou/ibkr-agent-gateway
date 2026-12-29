@@ -1,8 +1,32 @@
-//! Shared approval-to-preview binding checks.
+//! Shared order authorization checks.
 
 use crate::internal::approval::{ApprovalRecord, ApprovalStatus};
-use crate::internal::domain::{ErrorCode, GatewayError, ValidatedOrder};
+use crate::internal::config::PaperTradingConfig;
+use crate::internal::domain::{AccountId, ErrorCode, GatewayError, ValidatedOrder};
 use time::OffsetDateTime;
+
+pub(super) fn validate_paper_account(
+    config: &PaperTradingConfig,
+    account: &AccountId,
+) -> Result<(), GatewayError> {
+    if !config.enabled {
+        return Err(GatewayError::new(
+            ErrorCode::PaperTradingDisabled,
+            "Paper trading is disabled",
+            false,
+            Some("Enable paper trading explicitly".to_string()),
+        ));
+    }
+    if !config.allowed_accounts.contains(account) {
+        return Err(GatewayError::new(
+            ErrorCode::PaperTradingDisabled,
+            "Account is not in the paper trading allowlist",
+            false,
+            Some("Use an allowlisted paper account".to_string()),
+        ));
+    }
+    Ok(())
+}
 
 pub(super) fn validate_approved_preview(
     approval: &ApprovalRecord,

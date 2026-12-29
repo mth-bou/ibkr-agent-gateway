@@ -1,155 +1,91 @@
 # Contributing to ibkr-agent-gateway
 
-Thanks for considering a contribution. This crate is small but it sits between
-agents and broker order workflows, so contributions are reviewed against a
-narrow set of rules:
+Keep local defaults conservative, preserve scoped access and protect broker
+data. Review the [safety model](docs/production-readiness.md) before changing
+an order workflow. Report vulnerabilities privately through [SECURITY.md](SECURITY.md).
 
-- the safety model documented in [README.md](README.md) and
-  [docs/production-readiness.md](docs/production-readiness.md) is
-  non-negotiable;
-- defaults are fail-closed; new features must keep that property;
-- every change runs through the same gates as the maintainer's own work.
+## Project layout
 
-If you only need to file a security report, follow [SECURITY.md](SECURITY.md)
-instead.
+The CLI and Rust library share one Cargo package. Start with the
+[architecture guide](docs/developer-guide.md) and [public API](docs/public-api.md).
 
-## Project Layout
+## Dev environment
 
-The crate is a single Cargo project with two entry points (`ibkr-agent` CLI
-and `ibkr_agent_gateway` library). Code is organized by domain, not by file
-type. A high-level walkthrough is in [docs/developer-guide.md](docs/developer-guide.md).
-Specifications under `specs/` drive feature work and explain why a given
-boundary exists.
+Use the Rust toolchain pinned in `rust-toolchain.toml`, including rustfmt and
+Clippy. The package builds bundled SQLite with a native compiler. Follow
+[install and run](docs/developer-guide.md#install-and-run) to check the embedded
+demo without broker credentials.
 
-## Dev Environment
+## Quality gates
 
-Requirements:
+Follow [Testing](docs/testing.md) for the complete commands, prerequisites and
+reports. Run formatting, strict Clippy, both test suites, global line coverage,
+documentation checks and dependency audit before opening a PR. The coverage
+floor is 90% across the workspace with `unstable-internal-test-support`.
+Keep every source path in scope.
 
-- Rust toolchain declared in `rust-toolchain.toml` (currently `1.94.1` stable
-  with `rustfmt` and `clippy`).
-- SQLite available on the host (sqlx-sqlite uses the bundled driver, no
-  separate install needed).
-- Optional: `cargo-audit` for local dependency advisory checks.
+The workspace forbids unsafe code. Use typed errors and explicit control flow.
+Keep `unwrap()`, `expect()`, `panic!()`, `todo!()` and `dbg!()` out of production code.
 
-Smoke-test from a fresh checkout:
+## Testing expectations
 
-```bash
-cargo run --bin ibkr-agent -- health --json
-cargo run --bin ibkr-agent -- accounts list --json
-cargo run --bin ibkr-agent -- mcp serve --transport stdio --describe --json
-```
+Add a regression test for each behavior fix. Use synthetic data only.
 
-These commands hit the offline fake backend under `tests/fixtures/cpapi`, so
-no real broker session is required.
-
-## Quality Gates
-
-Every change must pass the same gates that CI runs. Run them locally before
-opening a PR:
-
-```bash
-cargo fmt --check
-cargo clippy --workspace --all-targets --features unstable-internal-test-support -- -D warnings
-cargo test --workspace --features unstable-internal-test-support
-cargo test --workspace --features unstable-internal-test-support secret
-```
-
-Useful packaging checks before releases:
-
-```bash
-cargo package --allow-dirty --no-verify --list
-cargo publish --dry-run --locked
-```
-
-The workspace lints set `unsafe_code = forbid` and treat
-`clippy::unwrap_used`, `clippy::expect_used`, `clippy::panic`, `clippy::todo`,
-and `clippy::dbg_macro` as `deny`. Tests are the only place where `unwrap()`
-and `expect()` are acceptable, and even there an `else { unreachable!() }`
-pattern is preferred when the failure mode would be confusing.
-
-## Testing Expectations
-
-See [docs/testing.md](docs/testing.md) for the canonical reference. In short:
-
-- New broker write paths require integration tests that exercise the gates
-  (preview, approval, idempotency, risk, kill switch, audit, paper-to-live
-  where applicable).
-- New CPAPI client paths require wiremock or fake-fixture contract tests so
-  the gateway boundary is locked.
-- New MCP tools require schema, scope-filter, and audit tests.
-- Security-sensitive changes should add a regression test under
-  `tests/replay_*.rs` or `tests/contract_*.rs` next to the existing ones.
-- Concurrency-sensitive changes need a `tokio::join!`-style regression test;
-  see `tests/integration_audit_sqlite.rs::concurrent_live_workflow_completion_keeps_transaction_connection`
-  for the pattern.
+| Change | Evidence to include |
+|--------|---------------------|
+| Client Portal adapter | HTTP contract with fixtures or a mock server |
+| MCP tool | Schema, scope and capability filtering, direct calls and audit |
+| Order workflow | Approvals, idempotency, risk and applicable live gates, including refusals |
+| Persistence or concurrency | Restart, contention and failure cases using isolated databases |
+| Security boundary | Redaction or replay regression with synthetic markers |
 
 ## Commits
 
-Follow [Conventional Commits](https://www.conventionalcommits.org/):
+Use a separate signed [Conventional Commit](https://www.conventionalcommits.org/)
+for each correction. Keep the summary lowercase and in the present tense.
 
-```
-type(scope): summary in present tense, lowercase
-
-Optional body explaining the *why*. Wrap at 80 columns. Reference issues
-or PRs with `Fixes #123` / `Refs #456` at the end of the body.
+```text
+fix(orders): bind the approval to its preview
 ```
 
-Types used in this repo: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`,
-`chore`, `ci`, `security`.
+Explain the reason in the body when useful. Wrap at 80 columns. Link related
+issues with `Fixes #123` or `Refs #456`. Omit AI attribution trailers.
 
-Common scopes: `orders`, `mcp`, `cpapi`, `audit`, `oauth`, `risk`, `sidecar`,
-`config`, `cli`, `release`, `spec`.
+## Pull requests
 
-Do **not** add LLM or AI attribution lines to commits (e.g.,
-`Co-Authored-By: <some LLM>`). The maintainer's `git log` is human-only.
+1. Branch from `master`. Keep unrelated changes separate and rebase to
+   preserve linear history. Verify commit signatures after rebasing.
+2. Update [the changelog](CHANGELOG.md) under `[Unreleased]` for user-visible,
+   scope or public API changes. Update affected guides and examples.
+3. Complete the [PR template](.github/pull_request_template.md) with the test
+   plan, safety checklist and related issues. Distinguish local checks from
+   remote CI, broker sessions, provider sessions and deployment tests.
+4. Check the CI, security and applicable documentation workflows before merge.
 
-## Pull Requests
+## Release workflow
 
-1. Fork and create a feature branch off `master`.
-2. Make the change in the smallest reasonable diff. Don't bundle unrelated
-   refactors.
-3. Update `CHANGELOG.md` under `[Unreleased]` for any user-visible behavior,
-   public API surface, or scope change.
-4. Update `docs/` whenever behavior, scopes, error codes, or runbooks change.
-5. Make sure the quality gates above are green locally.
-6. Open the PR using the template (`Description`, `Type of change`,
-   `Test plan`, `Safety checklist`, `Linked issues`).
-7. The maintainer reviews against the safety model first, then the
-   architecture, then the diff itself.
+Maintainers prepare each version through a release PR.
 
-CI runs `ci.yml` (fmt + clippy + test + docs + package smoke) and
-`security.yml` (cargo audit + secret regression). Both must pass.
-
-## Release Workflow
-
-Maintainer-only. Recorded here so contributors know how to verify a
-release without inventing tags.
-
-1. Make sure `[Unreleased]` in `CHANGELOG.md` accurately reflects what is
-   about to ship.
-2. Bump `version` in `Cargo.toml`. Refresh `Cargo.lock` with `cargo check`.
-3. Convert `[Unreleased]` to `[X.Y.Z] - YYYY-MM-DD` and add the
-   `compare/vA...vB` reference line.
-4. Commit as `chore(release): vX.Y.Z`.
-5. Annotated tag: `git tag -a vX.Y.Z -m "vX.Y.Z"`.
-6. `cargo publish --dry-run --locked` to verify the package.
-7. Push the branch then the tag: `git push origin master && git push origin vX.Y.Z`.
-8. The `release.yml` workflow handles `cargo publish --locked` and the
-   GitHub Release. Tags created before `release.yml` was added are published
-   manually with `cargo publish --locked`.
-
-The tag ruleset on the GitHub repository forbids force-update and deletion of
-release tags. Hotfixes always cut a new patch version.
+1. Update `Cargo.toml`, refresh `Cargo.lock` with `cargo check` and move the
+   release notes under `## [X.Y.Z] - YYYY-MM-DD` with the comparison link.
+2. Verify the package with `cargo publish --dry-run --locked`. Commit as
+   `chore(release): vX.Y.Z` and merge the reviewed change into `master`.
+3. Fetch `origin/master`. Create an annotated `vX.Y.Z` tag on the verified
+   release commit and push that tag. Use a new version for corrections.
+4. The [release workflow](.github/workflows/release.yml) runs CI, security
+   and documentation checks. It checks ancestry, version and release notes,
+   performs a dry run and publishes to crates.io. The `crates-io` environment
+   may require approval. GitHub Release creation follows publication.
+5. Verify the crate and GitHub release independently.
 
 ## Documentation
 
-Operator-facing docs live under `docs/`. The developer-facing source of truth
-is `README.md` plus inline rustdoc on the public SDK surface. Spec-level
-records go under `specs/` with a stable numeric prefix; never edit an old
-spec in place once it has shipped — fork a new one.
+Keep usage and operational instructions in [docs](docs/README.md) and API
+contracts in public rustdoc. Separate dated results from general instructions.
+Preserve shipped specifications under `specs/` as historical records. Add a
+new numbered specification when a design changes.
 
 ## License
 
-By contributing you agree that your contribution is licensed under the MIT
-License of this project (see [LICENSE](LICENSE)). You confirm that you have
-the right to license the code you submit.
+Contributors confirm the right to submit their changes under the project's
+[MIT License](LICENSE).

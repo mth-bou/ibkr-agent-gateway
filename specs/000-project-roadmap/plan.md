@@ -1,6 +1,6 @@
 # Implementation Plan: IBKR Agent Gateway Roadmap
 
-**Updated**: 2026-10-23 | **Spec**: [spec.md](spec.md)
+**Updated**: 2026-12-29 | **Spec**: [spec.md](spec.md)
 **Latest local delivery**: [014 package operations](../014-package-operations/tasks.md),
 following [013 broker and paper qualification preparation](../013-broker-paper-qualification/tasks.md),
 following [012 provider qualification preparation](../012-provider-qualification/tasks.md) and [011 sidecar network daemon](../011-sidecar-network-daemon/tasks.md),
@@ -9,7 +9,7 @@ Operational qualification remains open in [tasks.md](tasks.md).
 
 ## Current State
 
-The repository is a single Rust package, `ibkr-agent-gateway`, version 0.5.2,
+The repository is a single Rust package, `ibkr-agent-gateway`, version 0.7.0,
 inside a single-member Cargo workspace. The CLI binary is `ibkr-agent`; the
 stable library facade is `src/public/` re-exported by `src/lib.rs`.
 

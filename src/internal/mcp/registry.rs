@@ -1,5 +1,6 @@
 //! MCP tool registry.
 
+use super::capabilities::Capabilities;
 use super::{
     schemas::{
         ToolSchema, object_schema, object_schema_with_optional, safe_array_output_schema,
@@ -7,6 +8,7 @@ use super::{
     },
     tools::{
         approvals::approvals_create_schema,
+        audit::{audit_export_schema, audit_tail_schema},
         order_groups::{
             bracket_order_preview_schema, live_bracket_order_submit_schema,
             paper_bracket_order_submit_schema,
@@ -16,14 +18,16 @@ use super::{
             live_order_cancel_schema, live_order_modify_schema, live_order_submit_schema,
         },
         orders_paper::{
-            paper_order_cancel_schema, paper_order_modify_schema, paper_order_submit_schema,
+            paper_order_cancel_schema, paper_order_modify_schema, paper_order_simulate_schema,
+            paper_order_submit_schema,
         },
     },
 };
 use crate::internal::auth::{
-    ACCOUNTS_READ, AUDIT_EXPORT, AUDIT_READ, CALENDAR_READ, CURRENCY_READ, FUNDAMENTALS_READ,
-    HEALTH_READ, MARKETDATA_DEPTH_READ, MARKETDATA_READ, NEWS_READ, OPTIONS_READ, ORDERS_READ,
-    PORTFOLIO_READ, POSITIONS_READ, RISK_READ, SCANNER_READ, ScopeSet, TRANSFERS_READ,
+    ACCOUNTS_READ, AUDIT_READ, CALENDAR_READ, CURRENCY_READ, FUNDAMENTALS_READ, HEALTH_READ,
+    MARKETDATA_DEPTH_READ, MARKETDATA_READ, NEWS_READ, OPTIONS_READ, ORDERS_PAPER_SUBMIT,
+    ORDERS_PREVIEW, ORDERS_READ, PORTFOLIO_READ, POSITIONS_READ, RISK_READ, SCANNER_READ, ScopeSet,
+    TRANSFERS_READ,
 };
 use crate::internal::domain::{ErrorCode, GatewayError};
 use std::{collections::BTreeMap, sync::OnceLock};
@@ -31,6 +35,23 @@ use std::{collections::BTreeMap, sync::OnceLock};
 static BASE_BROKER_TOOL_SCHEMAS: OnceLock<Vec<ToolSchema>> = OnceLock::new();
 static INPUT_VALIDATORS: OnceLock<Result<BTreeMap<String, jsonschema::Validator>, GatewayError>> =
     OnceLock::new();
+
+fn compile_input_validator(
+    tool: ToolSchema,
+) -> Result<(String, jsonschema::Validator), GatewayError> {
+    jsonschema::options()
+        .should_validate_formats(true)
+        .build(&tool.input_schema)
+        .map(|validator| (tool.name, validator))
+        .map_err(|_| {
+            GatewayError::new(
+                ErrorCode::ConfigInvalid,
+                "MCP input schema could not be compiled",
+                false,
+                Some("Repair the gateway tool schema before accepting requests".to_string()),
+            )
+        })
+}
 
 /// Validates a tools/call argument object with cached schemas before dispatch.
 /// External HTTP and file reference resolution is disabled in the validator dependency.
@@ -42,39 +63,60 @@ pub fn validate_tool_arguments(
         .get_or_init(|| {
             local_tool_schemas()
                 .into_iter()
-                .map(|tool| {
-                    jsonschema::options()
-                        .should_validate_formats(true)
-                        .build(&tool.input_schema)
-                        .map(|validator| (tool.name, validator))
-                        .map_err(|_| {
-                            GatewayError::new(
-                                ErrorCode::ConfigInvalid,
-                                "MCP input schema could not be compiled",
-                                false,
-                                Some(
-                                    "Repair the gateway tool schema before accepting requests"
-                                        .to_string(),
-                                ),
-                            )
-                        })
-                })
+                .chain([paper_order_simulate_schema()])
+                .map(compile_input_validator)
                 .collect()
         })
         .as_ref()
         .map_err(Clone::clone)?;
-    match validators.get(name) {
-        Some(validator) if validator.is_valid(arguments) => Ok(()),
-        _ => Err(GatewayError::new(
+    let validator = validators.get(name).ok_or_else(|| {
+        GatewayError::new(
             ErrorCode::ConfigInvalid,
-            "MCP tool arguments do not match the declared input schema",
+            "Unknown MCP tool",
             false,
-            Some(
-                "Use the argument names, required fields, and wire types advertised by tools/list"
-                    .to_string(),
-            ),
-        )),
-    }
+            Some("Choose an available tool from tools/list".to_string()),
+        )
+    })?;
+    validator.validate(arguments).map_err(invalid_arguments)
+}
+
+fn invalid_arguments(error: jsonschema::ValidationError<'_>) -> GatewayError {
+    use jsonschema::error::{TypeKind, ValidationErrorKind as Kind};
+
+    // Only the compiled schema is trusted. The instance path, unknown keys and
+    // the validator's Display output can all contain caller-supplied secrets.
+    let field = error
+        .schema_path()
+        .as_str()
+        .rsplit_once("/properties/")
+        .and_then(|(_, path)| path.split_once('/'))
+        .map_or("arguments", |(name, _)| name);
+    let message = match error.kind() {
+        Kind::Required { property } => format!("Missing required MCP argument {property}"),
+        Kind::Type {
+            kind: TypeKind::Single(expected),
+        } => format!("MCP argument {field} must have type {expected}"),
+        Kind::Format { format } => format!("MCP argument {field} must be a valid {format}"),
+        Kind::Enum { options } => format!("MCP argument {field} must be one of {options}"),
+        Kind::Minimum { limit } => format!("MCP argument {field} must be at least {limit}"),
+        Kind::Maximum { limit } => format!("MCP argument {field} must be at most {limit}"),
+        Kind::AdditionalProperties { .. } => {
+            "Remove unexpected MCP arguments and use only fields in tools/list".to_string()
+        }
+        Kind::AnyOf { .. } => {
+            "Provide at least one order change from the fields in tools/list".to_string()
+        }
+        Kind::Not { .. } => {
+            "Use only one of stop_price, trailing_amount or trailing_percent".to_string()
+        }
+        _ => format!("MCP argument {field} has an invalid value. Check its format in tools/list"),
+    };
+    GatewayError::new(
+        ErrorCode::ConfigInvalid,
+        message,
+        false,
+        Some("Check the input schema advertised by tools/list".to_string()),
+    )
 }
 
 /// Forbidden generic write-like MCP tool names.
@@ -133,10 +175,35 @@ pub fn local_tool_schemas() -> Vec<ToolSchema> {
 /// Returns local MCP tool schemas visible to the provided scope set.
 #[must_use]
 pub fn local_tool_schemas_for_scopes(scopes: &ScopeSet) -> Vec<ToolSchema> {
+    transport_tool_schemas(scopes, Capabilities::CATALOG)
+}
+
+/// Filter discovery only. Direct calls still run the writer's capability checks.
+pub(crate) fn transport_tool_schemas(
+    scopes: &ScopeSet,
+    capabilities: Capabilities,
+) -> Vec<ToolSchema> {
     local_tool_schemas()
         .into_iter()
         .filter(|tool| scopes.contains(&tool.scope))
+        .filter(|tool| capabilities.supports(&tool.name))
+        .filter(|tool| tool.name != "ibkr_order_impact" || scopes.contains(MARKETDATA_READ))
+        .map(|mut tool| {
+            if tool.name == "ibkr_portfolio_performance"
+                && !scopes.contains(MARKETDATA_READ)
+                && let Some(properties) = tool.input_schema["properties"].as_object_mut()
+            {
+                properties.remove("benchmark_contract_id");
+            }
+            tool
+        })
+        .chain(paper_simulation_schema(scopes, capabilities.simulation))
         .collect()
+}
+
+pub(crate) fn paper_simulation_schema(scopes: &ScopeSet, enabled: bool) -> Option<ToolSchema> {
+    (enabled && scopes.contains(ORDERS_PREVIEW) && scopes.contains(ORDERS_PAPER_SUBMIT))
+        .then(paper_order_simulate_schema)
 }
 
 /// Returns the number of local broker tools without cloning schema values.
@@ -180,7 +247,7 @@ pub fn find_broker_tool_schema_with_live(name: &str, live_enabled: bool) -> Opti
 
 fn base_broker_tool_schemas() -> &'static [ToolSchema] {
     BASE_BROKER_TOOL_SCHEMAS.get_or_init(|| {
-        vec![
+        let mut tools = vec![
             tool("ibkr_health", HEALTH_READ, &[]),
             tool("ibkr_backend_status", HEALTH_READ, &[]),
             tool("ibkr_session_requirements", HEALTH_READ, &[]),
@@ -221,9 +288,11 @@ fn base_broker_tool_schemas() -> &'static [ToolSchema] {
             ),
             tool("ibkr_executions_list", ORDERS_READ, &["account_id"]),
             tool("ibkr_limits_status", RISK_READ, &["account_id"]),
-            tool("ibkr_audit_tail", AUDIT_READ, &[]),
-            tool("ibkr_audit_export", AUDIT_EXPORT, &[]),
-        ]
+            audit_tail_schema(),
+            audit_export_schema(),
+        ];
+        tools.extend(super::insights::schemas());
+        tools
     })
 }
 
@@ -257,9 +326,6 @@ fn tool(name: &str, scope: &str, required: &[&str]) -> ToolSchema {
             "ibkr_orders_history" => {
                 object_schema_with_optional(required, &["from", "to", "status", "limit"])
             }
-            "ibkr_audit_tail" | "ibkr_audit_export" => {
-                object_schema_with_optional(required, &["limit"])
-            }
             _ => object_schema(required),
         },
         output_schema: match name {
@@ -272,4 +338,17 @@ fn tool(name: &str, scope: &str, required: &[&str]) -> ToolSchema {
             _ => safe_output_schema(),
         },
     }
+}
+
+#[test]
+fn malformed_schema_refuses_compilation_without_echoing_its_contents()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut schema = audit_tail_schema();
+    schema.input_schema["type"] = serde_json::json!("private-schema-marker");
+    let error = compile_input_validator(schema)
+        .err()
+        .ok_or("schema accepted")?;
+    assert_eq!(error.code, ErrorCode::ConfigInvalid);
+    assert!(!serde_json::to_string(&error)?.contains("private-schema-marker"));
+    Ok(())
 }

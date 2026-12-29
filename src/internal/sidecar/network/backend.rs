@@ -21,11 +21,16 @@ impl RelayBackend {
     async fn call<T: DeserializeOwned>(&self, request: ReadRequest) -> BackendResult<T> {
         request.validate()?;
         let value: serde_json::Value = self.client.post("v1/broker", &request).await?;
+        // A remote relay may use a different redaction policy or an older protocol.
+        let (value, _) = crate::internal::audit::redaction::scrub_json(value);
         serde_json::from_value(value).map_err(|_| super::invalid())
     }
 }
 #[async_trait]
 impl IbkrBackend for RelayBackend {
+    fn kind(&self) -> crate::internal::domain::BrokerBackendKind {
+        crate::internal::domain::BrokerBackendKind::SidecarRelay
+    }
     async fn session_status(&self) -> BackendResult<BrokerSessionStatus> {
         self.call(ReadRequest::SessionStatus {}).await
     }

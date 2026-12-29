@@ -57,6 +57,9 @@ pub struct OptionChain {
 pub struct OptionGreeks {
     /// Option contract id.
     pub contract_id: ContractId,
+    /// Contract ID of the underlying when returned by verified contract metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underlying_contract_id: Option<ContractId>,
     /// Delta.
     #[schemars(with = "Option<String>")]
     pub delta: Option<Decimal>,

@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "docs/**"
+      - "scripts/check_book.py"
       - "book.toml"
       - ".github/workflows/docs.yml"
       - ".github/workflows/docs-build.yml"
@@ -13,6 +14,7 @@ on:
       - master
     paths:
       - "docs/**"
+      - "scripts/check_book.py"
       - "book.toml"
       - ".github/workflows/docs.yml"
       - ".github/workflows/docs-build.yml"
@@ -24,6 +26,9 @@ permissions:
 concurrency:
   group: pages
   cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
   build:
@@ -49,4 +54,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

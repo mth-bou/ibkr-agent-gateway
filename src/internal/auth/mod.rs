@@ -12,8 +12,8 @@ pub use scopes::{
     MARKETDATA_READ, NEWS_READ, OPTIONS_READ, ORDERS_LIVE_CANCEL, ORDERS_LIVE_MODIFY,
     ORDERS_LIVE_SUBMIT, ORDERS_PAPER_CANCEL, ORDERS_PAPER_MODIFY, ORDERS_PAPER_SUBMIT,
     ORDERS_PREVIEW, ORDERS_READ, PAPER_SCOPES, PORTFOLIO_READ, POSITIONS_READ, PREVIEW_SCOPES,
-    READ_SCOPES, RISK_READ, SCANNER_READ, ScopeSet, TRANSFERS_READ, is_local_scope, is_read_scope,
-    require_scope,
+    READ_SCOPES, RISK_READ, SCANNER_READ, ScopeSet, TRANSACTIONS_READ, TRANSFERS_READ,
+    is_local_scope, is_read_scope, require_scope,
 };
 
 #[cfg(test)]
@@ -50,12 +50,14 @@ mod tests {
     }
 
     #[test]
-    fn denies_missing_scope() {
-        let scopes = ScopeSet::read_only([HEALTH_READ]);
-        let Ok(scopes) = scopes else {
-            unreachable!("read scope should be accepted");
-        };
-
-        assert!(require_scope(&scopes, "ibkr:accounts:read").is_err());
+    fn denies_missing_scope() -> Result<(), crate::internal::domain::GatewayError> {
+        let scopes = ScopeSet::read_only([HEALTH_READ])?;
+        assert_eq!(
+            require_scope(&scopes, super::ACCOUNTS_READ)
+                .err()
+                .map(|e| e.code),
+            Some(crate::internal::domain::ErrorCode::AuthMissingScope)
+        );
+        Ok(())
     }
 }

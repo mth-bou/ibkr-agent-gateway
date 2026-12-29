@@ -53,3 +53,36 @@ fn gateway_config(
         safety,
     })
 }
+
+#[test]
+fn explicit_settings_cannot_skip_safety_and_retention_checks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut config = gateway_config(SafetyConfig::default())?;
+    config.validate()?;
+    config.safety.write_tools_enabled = true;
+    assert_eq!(
+        config.validate().err().map(|e| e.code),
+        Some(ErrorCode::ConfigWriteToolsForbidden)
+    );
+    config.safety.write_tools_enabled = false;
+    config.sidecar.enabled = true;
+    assert_eq!(
+        config.validate().err().map(|e| e.code),
+        Some(ErrorCode::ConfigSidecarForbidden)
+    );
+    config.sidecar.enabled = false;
+    config.live_trading.enabled = true;
+    let err = config
+        .validate()
+        .err()
+        .ok_or("live enabled without the safety flag")?;
+    assert_eq!(err.code, ErrorCode::ConfigLiveTradingForbidden);
+    assert!(err.message.contains("independent safety flag"));
+    config.safety.live_trading_enabled = true;
+    config.audit_retention.live_write_retention_days = 1;
+    assert_eq!(
+        config.validate().err().map(|e| e.code),
+        Some(ErrorCode::AuditWriteFailed)
+    );
+    Ok(())
+}

@@ -7,6 +7,106 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-29
+
+Before upgrading from v0.6.0, [back up the database and review the new defaults](https://github.com/mth-bou/ibkr-agent-gateway/blob/v0.7.0/docs/getting-started-local.md#upgrading-from-v060).
+Rust callers reading stored previews must handle an optional cost estimate.
+
+### Added
+
+- Retire an independently verified unapplied live operation with
+  [`state resolve-live`](https://github.com/mth-bou/ibkr-agent-gateway/blob/v0.7.0/docs/live-runbook.md#resolve-an-uncertain-write).
+  Monitor [recent audit links](https://github.com/mth-bou/ibkr-agent-gateway/blob/v0.7.0/docs/audit-log.md#review-and-export) with
+  `audit tail --recent-only`. Default verification still covers the full log.
+- Preview trailing percentages and GTC orders from the CLI and MCP.
+  Trailing previews report an unknown cost. SDK callers can use
+  `create_order_preview_with_optional_cost`.
+- Add 17 [MCP analytics tools](https://github.com/mth-bou/ibkr-agent-gateway/blob/v0.7.0/docs/agent-analytics.md) for portfolio
+  performance and risk, positions and scenarios, cash and transactions,
+  market observations, preview impact and order reconciliation.
+- Generate private gateway configurations and MCP client entries with
+  `ibkr-agent init`. Diagnose the active profile with `ibkr-agent doctor`.
+  Local CLI and stdio demos include sample data in the executable.
+- Select read-only, research, paper or live presets. Local fake paper profiles
+  offer explicit preview simulation without broker submission.
+- Support private key files for audit, state maintenance and OAuth token
+  correlation. Configure a trusted loopback CA with `broker.local_ca_file`.
+
+### Changed
+
+- Store unconfigured demo state in `~/.ibkr-agent-demo/audit.sqlite3`.
+  Earlier shared temporary databases are left untouched. Configured profiles
+  keep their existing storage paths and keys.
+- Reorganize the [guides](https://github.com/mth-bou/ibkr-agent-gateway/blob/v0.7.0/docs/README.md) around installation, MCP tool
+  availability, trading, operations and [troubleshooting](https://github.com/mth-bou/ibkr-agent-gateway/blob/v0.7.0/docs/troubleshooting.md).
+- Research, paper and live presets now include option reads and the new
+  `ibkr:transactions:read` scope. Explicit scope lists retain their grants.
+  Discovery filters unsupported backend capabilities and inactive policies.
+- Stdio without `--config` now grants portfolio reads only. Pass a profile or
+  an explicit scope list for additional capabilities. Existing explicit scope
+  lists remain supported.
+- MCP discovery describes effects, filters unavailable simulated paper
+  brackets and reports visible tool names. Invalid arguments and execution
+  failures provide redacted recovery guidance.
+- MCP transport inspection skips order recovery. Outside the fake backend,
+  paper and live writes now default to `refusing`. Receipts record simulation
+  and broker dispatch. Older receipts can have unknown provenance.
+- Legacy sidecar commands identify simulations. Use `sidecar revoke` for a
+  durable revocation. Empty polls and successful renewals skip audit writes.
+- SQLite preview reads now return a nullable `estimated_cost`. Update SDK
+  callers to handle `None` and recreate older trailing previews.
+
+### Security
+
+- Bind contract resolution to the requested instrument, enforce cumulative
+  bracket limits and prevent reuse of an approval under another request key.
+- Reject partial HTTP responses from broker, relay, probe and key discovery
+  endpoints. Redact credentials embedded in JSON keys and relay diagnostics.
+- Enforce analytics scopes at the HTTP boundary and reject malformed OAuth
+  scope separators and conflicting key sources.
+- Reject nonbinding limits on stop and trailing stop orders. Keep cancelled
+  tickets unavailable for modification even after a late broker response.
+- Refresh cached signing keys on an unknown key ID with a bounded retry
+  interval. Avoid logging broker values in JSON decoding errors.
+- Portfolio snapshots omit position reads without `ibkr:positions:read`.
+  Benchmarks and order impact require market data permission.
+- Check order and approval deadlines after asynchronous preparation. Live
+  submissions and modifications require the configured risk policy. Each
+  bracket leg must match the complete order stored with its approved preview.
+- Reject expired JWTs at the exact cutoff, unsupported critical JOSE headers,
+  ambiguous authorization headers and unknown remote scopes. Malformed
+  credentials count toward the HTTP authorization quota.
+- Apply consistent credential checks to audit exports, replay, diagnostics
+  and sidecar requests. Omit raw storage errors, idempotency keys and
+  configuration values from error diagnostics.
+
+### Fixed
+
+- Preserve completed receipts and newer reconciliation state on late replies.
+  Require three distinct broker IDs for a complete bracket. Keep ambiguous
+  groups reserved when only one leg can be matched.
+- Reject contradictory order acknowledgements and incomplete execution
+  records. Preserve `ApiCancelled` as a terminal status.
+- Report CLI output failures without retrying a possibly completed command.
+  Require an existing persistent binding for sidecar revocation.
+- Keep separately authorized cancellations available during uncertain live
+  writes. Distinguish connection failures before dispatch from ambiguous
+  outcomes and recover session exposure from matching approved previews.
+- Use Web API stop and trailing fields for order estimates, placement and
+  modification. Distinguish failed broker reads from missing order matches.
+- Drive stdio maintenance during requests to avoid SQLite starvation.
+  Include the previous benchmark close, retry incomplete quote preflight
+  once and apply the freshness policy to individual option Greeks.
+- Resolve paper or live account mode for CLI and MCP previews, including
+  bracket orders. Verify the saved mode for estimates, approvals and order
+  execution. Recreate older previews that lack an account mode.
+- The in-memory SDK idempotency store retains unresolved writes and protects
+  receipts from eviction until their lifetime expires. Receipt retention starts
+  at completion. New writes fail when all slots are protected.
+- Record early CLI command failures after runtime initialization. CLI and MCP
+  audit events distinguish policy refusals from execution failures.
+- Accept IPv6 loopback addresses in sidecar URL validation.
+
 ## [0.6.0] - 2026-12-29
 
 ### Breaking changes and upgrade steps
@@ -449,7 +549,8 @@ Initial public release.
   test helpers. It is explicitly unstable and not part of the SDK's
   public API surface.
 
-[Unreleased]: https://github.com/mth-bou/ibkr-agent-gateway/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/mth-bou/ibkr-agent-gateway/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/mth-bou/ibkr-agent-gateway/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/mth-bou/ibkr-agent-gateway/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/mth-bou/ibkr-agent-gateway/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/mth-bou/ibkr-agent-gateway/compare/v0.5.0...v0.5.1

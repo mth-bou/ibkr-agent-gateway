@@ -59,6 +59,30 @@ fn assert_error<T>(result: Result<T, GatewayError>, code: ErrorCode) {
     assert!(matches!(result, Err(error) if error.code == code));
 }
 
+fn replay_input(input_event: AuditEvent) -> ReplayCase {
+    ReplayCase {
+        case_id: "audit-fixture".into(),
+        input_event,
+        expected_decision: AuditDecision::Allow,
+        expected_output_shape: "decision::allow".into(),
+        secret_scan_expectation: SecretScanExpectation::Pass,
+    }
+}
+
+fn assert_unsafe_for_replay_and_export(input: AuditEvent) {
+    assert_error(
+        replay_case(&replay_input(input.clone())),
+        ErrorCode::OutputUnsafe,
+    );
+    let tail = AuditTail {
+        events: vec![AuditTailRecord {
+            sequence_id: 1,
+            event: input,
+        }],
+    };
+    assert_error(export_audit_tail_jsonl(&tail, 1), ErrorCode::OutputUnsafe);
+}
+
 #[test]
 fn audit_event_names_are_stable_for_every_workflow_kind() -> TestResult {
     use AuditEventType::*;
@@ -106,13 +130,7 @@ async fn recorder_export_and_replay_preserve_redacted_decisions() -> TestResult 
     assert!(exported.payload_jsonl.ends_with('\n'));
     let record: AuditTailRecord = serde_json::from_str(exported.payload_jsonl.trim())?;
     assert_eq!(record.event.event_id, event.event_id);
-    let mut case = ReplayCase {
-        case_id: "safe-fixture".into(),
-        input_event: event,
-        expected_decision: AuditDecision::Allow,
-        expected_output_shape: "decision::allow".into(),
-        secret_scan_expectation: SecretScanExpectation::Pass,
-    };
+    let mut case = replay_input(event);
     assert!(replay_case(&case)?.matched);
     case.expected_decision = AuditDecision::Deny;
     assert!(!replay_case(&case)?.matched);
@@ -127,10 +145,51 @@ async fn recorder_export_and_replay_preserve_redacted_decisions() -> TestResult 
     Ok(())
 }
 
+#[tokio::test]
+async fn replay_and_export_require_sensitive_fields_to_be_redacted() -> TestResult {
+    let (writer, _) = database().await?;
+    let mut input = event();
+    input
+        .metadata
+        .insert("nested".into(), json!([{"X-Api-Key": "fixture-only"}]));
+    assert_unsafe_for_replay_and_export(input.clone());
+
+    input
+        .metadata
+        .insert("refresh_token".into(), json!("fixture-only"));
+    writer.append(&input).await?;
+    let exported = writer.export_jsonl(AuditTailRequest::new(1)).await?;
+    assert!(!exported.payload_jsonl.contains("fixture-only"));
+    let record: AuditTailRecord = serde_json::from_str(exported.payload_jsonl.trim())?;
+    assert_eq!(
+        record.event.metadata["nested"][0]["X-Api-Key"],
+        "[REDACTED]"
+    );
+    assert_eq!(record.event.metadata["refresh_token"], "[REDACTED]");
+    assert_eq!(record.event.redactions.len(), 2);
+    assert!(replay_case(&replay_input(record.event))?.matched);
+    Ok(())
+}
+
 #[test]
 fn replay_and_export_refuse_secret_like_content_even_in_noncredential_fields() -> TestResult {
+    let mut invalid_timestamp = event();
+    invalid_timestamp.timestamp = OffsetDateTime::UNIX_EPOCH.replace_year(-1)?;
+    assert_unsafe_for_replay_and_export(invalid_timestamp);
+    let mut unsafe_tool = event();
+    unsafe_tool.tool_name = Some("Basic fixture-only".into());
+    assert_unsafe_for_replay_and_export(unsafe_tool);
+    let mut unsafe_case = replay_input(event());
+    unsafe_case.case_id = "Bearer fixture-only".into();
+    assert_error(replay_case(&unsafe_case), ErrorCode::OutputUnsafe);
     for marker in [
         "Bearer fixture-only",
+        "Basic fixture-only",
+        "ACCESS_TOKEN=fixture",
+        "Authorization: fixture",
+        "Password: fixture",
+        "api_key=fixture",
+        "/Users/fixture",
         "client_secret",
         "cookie=fixture",
         "refresh_token",
@@ -140,25 +199,8 @@ fn replay_and_export_refuse_secret_like_content_even_in_noncredential_fields() -
     ] {
         let mut input = event();
         input.metadata.insert("description".into(), json!(marker));
-        let case = ReplayCase {
-            case_id: "unsafe".into(),
-            input_event: input.clone(),
-            expected_decision: AuditDecision::Allow,
-            expected_output_shape: "decision::allow".into(),
-            secret_scan_expectation: SecretScanExpectation::Pass,
-        };
-        assert_error(replay_case(&case), ErrorCode::OutputUnsafe);
-        let tail = AuditTail {
-            events: vec![AuditTailRecord {
-                sequence_id: 1,
-                event: input,
-            }],
-        };
-        assert_error(export_audit_tail_jsonl(&tail, 1), ErrorCode::OutputUnsafe);
+        assert_unsafe_for_replay_and_export(input);
     }
-    let a = AuditHmacKey::new(vec![1; 32])?;
-    assert_ne!(a, AuditHmacKey::new(vec![1; 33])?);
-    assert_eq!(a.clone(), a);
     Ok(())
 }
 
@@ -265,19 +307,22 @@ async fn group_preview_binding_and_corruption_are_checked_before_reuse() -> Test
             .await?
             .is_none()
     );
-    query("UPDATE order_groups SET payload_json='not-json'")
-        .execute(&pool)
-        .await?;
-    assert_error(
-        writer
-            .load_order_group_for_previews(
-                &group.parent.preview_id,
-                &group.take_profit.preview_id,
-                &group.stop_loss.preview_id,
-            )
-            .await,
-        ErrorCode::AuditWriteFailed,
-    );
+    for sql in [
+        "UPDATE order_groups SET payload_json=json_set(payload_json,'$.validated_group.parent.account_id','U7654321')",
+        "UPDATE order_groups SET payload_json='not-json'",
+    ] {
+        query(sql).execute(&pool).await?;
+        assert_error(
+            writer
+                .load_order_group_for_previews(
+                    &group.parent.preview_id,
+                    &group.take_profit.preview_id,
+                    &group.stop_loss.preview_id,
+                )
+                .await,
+            ErrorCode::AuditWriteFailed,
+        );
+    }
     let mut wrong = preview.parent;
     wrong.preview_id = OrderPreviewId::new();
     assert_error(
@@ -329,7 +374,7 @@ async fn damaged_pending_order_identifiers_and_statuses_are_not_polled() -> Test
         query("DELETE FROM live_orders_pending")
             .execute(&pool)
             .await?;
-        query("INSERT INTO live_orders_pending VALUES (?1,?2,?3,0,0)")
+        query("INSERT INTO live_orders_pending (account_id, broker_order_id, last_status, created_at, last_polled_at) VALUES (?1,?2,?3,0,0)")
             .bind(account)
             .bind(broker_id)
             .bind(status)
@@ -651,5 +696,103 @@ async fn concurrent_file_migrations_preserve_the_same_legacy_receipt() -> TestRe
         );
     }
     std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_completion_cannot_replace_the_first_durable_receipt() -> TestResult {
+    let (writer, pool) = database().await?;
+    let key = IdempotencyKey::new("late-recovery")?;
+    let original = json!({"status":"filled", "broker_order_id": "first"});
+    writer.insert_order_pending(&key, "request").await?;
+    writer
+        .complete_order_idempotency(&key, "request", &original)
+        .await?;
+    // A replay must also preserve any already indexed usage projection.
+    query("UPDATE order_idempotency_records SET usage_count=1")
+        .execute(&pool)
+        .await?;
+    writer
+        .complete_order_idempotency(&key, "request", &original)
+        .await?;
+    assert_error(
+        writer
+            .complete_order_idempotency(
+                &key,
+                "request",
+                &json!({"status":"open", "broker_order_id":"second"}),
+            )
+            .await,
+        ErrorCode::PaperIdempotencyConflict,
+    );
+    assert_eq!(
+        writer.replay_order_idempotency(&key, "request").await?,
+        Some(original)
+    );
+    assert_eq!(
+        sqlx_core::query_scalar::query_scalar::<_, i64>(
+            "SELECT usage_count FROM order_idempotency_records"
+        )
+        .fetch_one(&pool)
+        .await?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn completion_requires_all_and_only_the_approvals_held_by_the_workflow() -> TestResult {
+    let (writer, pool) = database().await?;
+    let key = IdempotencyKey::new("one-reservation")?;
+    let own = live::approval(live::account_id());
+    let other = live::approval(live::account_id());
+    writer.append_approval(&own).await?;
+    writer.append_approval(&other).await?;
+    let reserved = std::slice::from_ref(&own);
+    let receipt = json!({});
+    writer
+        .insert_order_pending_with_approvals(&key, "request", None, reserved)
+        .await?;
+    let fresh = IdempotencyKey::new("other-receipt")?;
+    assert_error(
+        writer
+            .complete_order_workflow(&fresh, "request", &receipt, reserved)
+            .await,
+        ErrorCode::ApprovalConsumed,
+    );
+    let replayed = writer.replay_order_idempotency(&fresh, "request").await?;
+    assert!(replayed.is_none());
+    for wrong in [&[][..], std::slice::from_ref(&other)] {
+        assert_error(
+            writer
+                .complete_order_workflow(&key, "request", &receipt, wrong)
+                .await,
+            ErrorCode::ApprovalConsumed,
+        );
+        assert_eq!(writer.reserved_approvals(&key).await?, reserved);
+        assert_error(
+            writer.replay_order_idempotency(&key, "request").await,
+            ErrorCode::PaperIdempotencyConflict,
+        );
+    }
+    query("DELETE FROM approval_records WHERE approval_id=?1")
+        .bind(own.approval_id.as_uuid().to_string())
+        .execute(&pool)
+        .await?;
+    assert_error(
+        writer.reserved_approvals(&key).await,
+        ErrorCode::ApprovalConsumed,
+    );
+    assert_error(
+        writer
+            .complete_order_workflow(&key, "request", &receipt, reserved)
+            .await,
+        ErrorCode::ApprovalConsumed,
+    );
+    assert_eq!(writer.load_approval(&other.approval_id).await?, Some(other));
+    assert_error(
+        writer.replay_order_idempotency(&key, "request").await,
+        ErrorCode::PaperIdempotencyConflict,
+    );
     Ok(())
 }

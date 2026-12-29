@@ -1,5 +1,6 @@
 //! Remote MCP configuration and fail-closed validation.
 
+use crate::internal::auth::is_local_scope;
 use crate::internal::domain::{ErrorCode, GatewayError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -158,6 +159,19 @@ pub fn validate_remote_mcp_config(
         ));
     }
 
+    if config
+        .allowed_scopes
+        .iter()
+        .any(|scope| !is_local_scope(scope))
+    {
+        return Err(GatewayError::new(
+            ErrorCode::AuthScopeNotAllowedInMvp,
+            "Remote MCP configuration contains an unknown scope",
+            false,
+            Some("Remove unknown scopes from remote_mcp.allowed_scopes".to_string()),
+        ));
+    }
+
     if !config.enabled {
         if safety_enabled {
             return Err(GatewayError::new(
@@ -222,7 +236,21 @@ mod tests {
         validate_remote_mcp_config,
     };
     use crate::internal::domain::ErrorCode;
-    use serde_json::json;
+
+    #[test]
+    fn remote_allowlist_rejects_unknown_scopes_without_echoing_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = RemoteMcpConfig {
+            allowed_scopes: vec!["ibkr:health:read".into(), "untrusted-value".into()],
+            ..RemoteMcpConfig::default()
+        };
+        let error = validate_remote_mcp_config(&config, false)
+            .err()
+            .ok_or("accepted an unknown remote scope")?;
+        assert_eq!(error.code, ErrorCode::AuthScopeNotAllowedInMvp);
+        assert!(!format!("{error:?}").contains("untrusted-value"));
+        Ok(())
+    }
 
     #[test]
     fn default_clock_skew_is_within_bound() {
@@ -245,30 +273,15 @@ mod tests {
     }
 
     #[test]
-    fn deserializes_missing_new_limit_fields_with_defaults()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let config: RemoteMcpConfig = serde_json::from_value(json!({
-            "enabled": false,
-            "bind_address": "127.0.0.1:8080",
-            "resource": null,
-            "issuer": null,
-            "jwks_url": null,
-            "metadata_url": null,
-            "audiences": [],
-            "allowed_scopes": [],
-            "clock_skew_seconds": 60
-        }))?;
-
-        assert_eq!(
-            config.rate_limit_max_requests,
-            DEFAULT_RATE_LIMIT_MAX_REQUESTS
-        );
-        assert_eq!(
-            config.rate_limit_window_seconds,
-            DEFAULT_RATE_LIMIT_WINDOW_SECONDS
-        );
-        assert_eq!(config.max_connections, DEFAULT_MAX_CONNECTIONS);
-        Ok(())
+    fn enabled_server_reports_missing_metadata_without_logging_secrets() {
+        let config = RemoteMcpConfig {
+            enabled: true,
+            token_id_hmac_secret: Some("private-fixture-key-never-serialized".into()),
+            ..Default::default()
+        };
+        assert!(!format!("{config:?}").contains("private-fixture"));
+        assert!(matches!(validate_remote_mcp_config(&config,true),
+            Err(error) if error.message.contains("remote_mcp.resource")));
     }
 
     #[test]
@@ -277,10 +290,12 @@ mod tests {
             clock_skew_seconds: MAX_CLOCK_SKEW_SECONDS + 1,
             ..RemoteMcpConfig::default()
         };
-        let Err(error) = validate_remote_mcp_config(&config, false) else {
-            unreachable!("clock skew above cap must be rejected");
-        };
-        assert_eq!(error.code, ErrorCode::ConfigInvalid);
+        assert_eq!(
+            validate_remote_mcp_config(&config, false)
+                .err()
+                .map(|e| e.code),
+            Some(ErrorCode::ConfigInvalid)
+        );
     }
 
     #[test]
@@ -289,10 +304,12 @@ mod tests {
             clock_skew_seconds: u64::MAX,
             ..RemoteMcpConfig::default()
         };
-        let Err(error) = validate_remote_mcp_config(&config, false) else {
-            unreachable!("u64::MAX clock skew must be rejected");
-        };
-        assert_eq!(error.code, ErrorCode::ConfigInvalid);
+        assert_eq!(
+            validate_remote_mcp_config(&config, false)
+                .err()
+                .map(|e| e.code),
+            Some(ErrorCode::ConfigInvalid)
+        );
     }
 
     #[test]
@@ -312,10 +329,12 @@ mod tests {
                 rate_limit_max_requests,
                 ..RemoteMcpConfig::default()
             };
-            let Err(error) = validate_remote_mcp_config(&config, false) else {
-                unreachable!("invalid rate limit max requests must be rejected");
-            };
-            assert_eq!(error.code, ErrorCode::ConfigInvalid);
+            assert_eq!(
+                validate_remote_mcp_config(&config, false)
+                    .err()
+                    .map(|e| e.code),
+                Some(ErrorCode::ConfigInvalid)
+            );
         }
     }
 
@@ -326,10 +345,12 @@ mod tests {
                 rate_limit_window_seconds,
                 ..RemoteMcpConfig::default()
             };
-            let Err(error) = validate_remote_mcp_config(&config, false) else {
-                unreachable!("invalid rate limit window must be rejected");
-            };
-            assert_eq!(error.code, ErrorCode::ConfigInvalid);
+            assert_eq!(
+                validate_remote_mcp_config(&config, false)
+                    .err()
+                    .map(|e| e.code),
+                Some(ErrorCode::ConfigInvalid)
+            );
         }
     }
 
@@ -340,10 +361,12 @@ mod tests {
                 max_connections,
                 ..RemoteMcpConfig::default()
             };
-            let Err(error) = validate_remote_mcp_config(&config, false) else {
-                unreachable!("invalid max connections must be rejected");
-            };
-            assert_eq!(error.code, ErrorCode::ConfigInvalid);
+            assert_eq!(
+                validate_remote_mcp_config(&config, false)
+                    .err()
+                    .map(|e| e.code),
+                Some(ErrorCode::ConfigInvalid)
+            );
         }
     }
 }

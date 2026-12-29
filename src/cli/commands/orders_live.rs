@@ -1,6 +1,6 @@
 //! Live order commands.
 
-use crate::cli::{commands::account::parse_account_id, output::print_output};
+use crate::cli::{commands::account::parse_account_id, output::print_order_receipt};
 use crate::internal::approval::ApprovalId;
 use crate::internal::audit::{
     OrderIdempotencyOperation, OrderIdempotencyRecoveryContext, OrderIdempotencyWorkflow,
@@ -9,8 +9,10 @@ use crate::internal::audit::{
 use crate::internal::backend::IbkrBackend;
 use crate::internal::config::LiveTradingConfig;
 use crate::internal::domain::{
-    BrokerOrderId, ErrorCode, GatewayError, LocalUserId, MarketSnapshot, ValidatedOrder,
+    AccountMode, ErrorCode, GatewayError, LocalUserId, MarketSnapshot, ValidatedOrder,
 };
+use crate::internal::orders::inputs::parse_broker_order_id;
+use crate::internal::orders::receipt::{receipt_payload, replay_payload};
 use crate::internal::orders::{
     IdempotencyKey, IdempotencyStore, LiveCancelRequest, LiveOrderWriter, LiveSubmitRequest,
     PaperToLiveMigrationChecklist, cancel_live_order, handle_pending_order_error,
@@ -69,9 +71,10 @@ pub async fn submit(
         .replay_order_idempotency(&idempotency_key, &request_hash)
         .await?
     {
-        return print_output(json, "live order candidate replayed", &payload);
+        return print_order_receipt(json, "live order result replayed", &replay_payload(payload));
     }
 
+    preview_record.require_mode(AccountMode::Live)?;
     let market_snapshot = runtime
         .backend
         .market_snapshot(&preview_record.validated_order.contract_id)
@@ -132,7 +135,11 @@ pub async fn submit(
             return Err(error);
         }
     };
-    let payload = serde_json::to_value(&result.lifecycle).map_err(|_| output_payload_error())?;
+    let payload = receipt_payload(
+        &result.lifecycle,
+        runtime.writer.is_simulation(),
+        Some(runtime.backend.kind()),
+    )?;
     audit_writer
         .complete_live_order_workflow(
             &idempotency_key,
@@ -142,7 +149,7 @@ pub async fn submit(
             std::slice::from_ref(&result.consumed_approval),
         )
         .await?;
-    print_output(json, LIVE_SUBMIT_HUMAN_OUTPUT, &result.lifecycle)
+    print_order_receipt(json, LIVE_SUBMIT_HUMAN_OUTPUT, &payload)
 }
 
 /// Runs a live cancel command.
@@ -157,14 +164,7 @@ pub async fn cancel(
     validate_live_command_flags(gates)?;
     let audit_writer = runtime.audit_writer;
     let account_id = parse_account_id(account)?;
-    let Some(broker_order_id) = BrokerOrderId::new(broker_order_id) else {
-        return Err(GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Broker order id is required",
-            false,
-            Some("Provide a broker order id".to_string()),
-        ));
-    };
+    let broker_order_id = parse_broker_order_id(broker_order_id)?;
     let idempotency_key = IdempotencyKey::new(idempotency_key)?;
     let request_hash = stable_request_hash(
         "cli.live.cancel",
@@ -178,7 +178,11 @@ pub async fn cancel(
         .replay_order_idempotency(&idempotency_key, &request_hash)
         .await?
     {
-        return print_output(json, "live cancel candidate replayed", &payload);
+        return print_order_receipt(
+            json,
+            "live cancel result replayed",
+            &replay_payload(payload),
+        );
     }
 
     let request = LiveCancelRequest {
@@ -209,7 +213,11 @@ pub async fn cancel(
             return Err(error);
         }
     };
-    let payload = serde_json::to_value(&result.lifecycle).map_err(|_| output_payload_error())?;
+    let payload = receipt_payload(
+        &result.lifecycle,
+        runtime.writer.is_simulation(),
+        Some(runtime.backend.kind()),
+    )?;
     audit_writer
         .complete_live_order_workflow(
             &idempotency_key,
@@ -219,7 +227,7 @@ pub async fn cancel(
             &[],
         )
         .await?;
-    print_output(json, LIVE_CANCEL_HUMAN_OUTPUT, &result.lifecycle)
+    print_order_receipt(json, LIVE_CANCEL_HUMAN_OUTPUT, &payload)
 }
 
 /// Live CLI gate flags.
@@ -468,15 +476,6 @@ fn missing_preview() -> GatewayError {
     )
 }
 
-fn output_payload_error() -> GatewayError {
-    GatewayError::new(
-        ErrorCode::AuditWriteFailed,
-        "Unable to serialize live lifecycle for idempotency",
-        true,
-        Some("Retry the live workflow".to_string()),
-    )
-}
-
 #[cfg(test)]
 mod configured_policy_tests {
     use crate::internal::{
@@ -485,13 +484,13 @@ mod configured_policy_tests {
     };
     use rust_decimal::Decimal;
 
-    fn sample_policy() -> LiveLimitPolicy {
-        LiveLimitPolicy {
+    fn sample_policy() -> Result<LiveLimitPolicy, &'static str> {
+        Ok(LiveLimitPolicy {
             policy_id: "operator-policy".to_string(),
             enabled: true,
             max_notional: Some(Money {
                 amount: Decimal::new(500, 0),
-                currency: CurrencyCode::new("EUR").unwrap_or_else(|| unreachable!()),
+                currency: CurrencyCode::new("EUR").ok_or("invalid fixture currency")?,
             }),
             max_quantity: Some(Quantity::new(Decimal::new(3, 0))),
             allowed_symbols: vec!["MSFT".to_string()],
@@ -507,17 +506,17 @@ mod configured_policy_tests {
             }),
             max_price_deviation_bps: Some(100),
             max_quote_age_seconds: Some(5),
-        }
+        })
     }
 
     #[test]
     fn explicit_live_limits_are_preserved_and_must_match_the_policy_id()
-    -> Result<(), crate::internal::domain::GatewayError> {
+    -> Result<(), Box<dyn std::error::Error>> {
         let config = crate::internal::config::LiveTradingConfig {
             risk_policy_id: Some("operator-policy".to_string()),
             ..Default::default()
         };
-        let policy = sample_policy();
+        let policy = sample_policy()?;
         assert_eq!(
             super::configured_live_limit_policy(&config, Some(&policy))?,
             policy
@@ -531,17 +530,18 @@ mod configured_policy_tests {
     }
 
     #[test]
-    fn zero_or_missing_live_bounds_are_configuration_errors() {
+    fn zero_or_missing_live_bounds_are_configuration_errors() -> Result<(), &'static str> {
         let config = crate::internal::config::LiveTradingConfig {
             risk_policy_id: Some("operator-policy".to_string()),
             ..Default::default()
         };
-        let mut policy = sample_policy();
+        let mut policy = sample_policy()?;
         policy.max_quantity = None;
         assert!(super::configured_live_limit_policy(&config, Some(&policy)).is_err());
-        let mut policy = sample_policy();
+        let mut policy = sample_policy()?;
         policy.max_quote_age_seconds = Some(0);
         assert!(super::configured_live_limit_policy(&config, Some(&policy)).is_err());
+        Ok(())
     }
 
     #[test]

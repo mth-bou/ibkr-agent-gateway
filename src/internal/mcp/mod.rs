@@ -1,8 +1,11 @@
 //! Provider-neutral MCP tool registry and transports.
 
 pub mod audit;
+pub(crate) mod capabilities;
+mod discovery;
 pub mod http_auth;
 pub mod http_server;
+pub(crate) mod insights;
 pub mod keepalive;
 pub mod live_orders;
 pub mod oauth_metadata;
@@ -14,6 +17,7 @@ pub mod scope_guard;
 pub mod server;
 pub mod session;
 pub mod sidecar_relay;
+pub(crate) mod tool_io;
 pub mod tools;
 
 pub use audit::build_mcp_tool_event;

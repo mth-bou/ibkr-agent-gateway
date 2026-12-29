@@ -1,5 +1,8 @@
 #![cfg(feature = "unstable-internal-test-support")]
 
+#[path = "common/live.rs"]
+mod live;
+
 use ibkr_agent_gateway::testing::approval::ApprovalService;
 use ibkr_agent_gateway::testing::audit::{AuditHmacKey, SqliteAuditWriter};
 use ibkr_agent_gateway::testing::domain::{
@@ -247,8 +250,16 @@ async fn cli_paper_client_portal_submit_cancel_and_replay_use_real_selected_writ
         "--paper-broker".to_string(),
         "client-portal".to_string(),
     ];
+    let mut implicit = submit_args.clone();
+    implicit.truncate(implicit.len() - 2);
+    let output = run_configured_cli(&config_path, secret, implicit).await?;
+    assert!(!output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stderr)?["code"],
+        "PAPER_TRADING_DISABLED"
+    );
     for _ in 0..2 {
-        let output = run_paper_cli(&config_path, secret, submit_args.clone()).await?;
+        let output = run_configured_cli(&config_path, secret, submit_args.clone()).await?;
         assert!(
             output.status.success(),
             "{}",
@@ -256,6 +267,8 @@ async fn cli_paper_client_portal_submit_cancel_and_replay_use_real_selected_writ
         );
         let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
         assert_eq!(value["broker_order_id"], "1234567893");
+        assert_eq!(value["simulation"], false);
+        assert_eq!(value["broker_submitted"], true);
     }
     let cancel_args = |key: &str| {
         [
@@ -274,7 +287,7 @@ async fn cli_paper_client_portal_submit_cancel_and_replay_use_real_selected_writ
         .map(str::to_string)
         .to_vec()
     };
-    let output = run_paper_cli(&config_path, secret, cancel_args("cli-real-cancel")).await?;
+    let output = run_configured_cli(&config_path, secret, cancel_args("cli-real-cancel")).await?;
     assert!(
         output.status.success(),
         "{}",
@@ -291,11 +304,12 @@ async fn cli_paper_client_portal_submit_cancel_and_replay_use_real_selected_writ
         ibkr_agent_gateway::testing::orders::PaperOrderLifecycleStatus::PendingCancel
     );
     std::fs::write(&config_path, config(false, "DU1234567"))?;
-    let disabled = run_paper_cli(&config_path, secret, cancel_args("cli-disabled-cancel")).await?;
+    let disabled =
+        run_configured_cli(&config_path, secret, cancel_args("cli-disabled-cancel")).await?;
     assert!(!disabled.status.success());
     assert!(String::from_utf8_lossy(&disabled.stderr).contains("PAPER_TRADING_DISABLED"));
     std::fs::write(&config_path, config(true, "DU9999999"))?;
-    let denied = run_paper_cli(&config_path, secret, cancel_args("cli-other-cancel")).await?;
+    let denied = run_configured_cli(&config_path, secret, cancel_args("cli-other-cancel")).await?;
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("PAPER_TRADING_DISABLED"));
     assert_eq!(server.received_requests().await.ok_or("requests")?.len(), 2);
@@ -303,7 +317,62 @@ async fn cli_paper_client_portal_submit_cancel_and_replay_use_real_selected_writ
     Ok(())
 }
 
-async fn run_paper_cli(
+#[tokio::test]
+async fn early_cli_errors_are_audited_once_and_correlated_with_the_response()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = std::env::temp_dir().join(format!("ibkr-cli-audit-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory)?;
+    let config = directory.join("config.yaml");
+    let secret = "local-test-key-for-cli-audit-errors-0001";
+    std::fs::write(
+        &config,
+        format!(
+            "broker:\n  backend: fake\nauth:\n  enabled_scopes: [ibkr:orders:live:submit, ibkr:orders:paper:submit, ibkr:audit:read]\naudit:\n  sqlite_path: {}\n  hmac_secret_env: IBKR_PAPER_CLI_TEST_SECRET\n",
+            directory.join("audit.db").display()
+        ),
+    )?;
+    let mut errors = Vec::new();
+    for (args, code) in [
+        (
+            "approvals create --account DU1234567 --preview-id unused --live-submit",
+            "LIVE_TRADING_DISABLED",
+        ),
+        (
+            "orders submit --account DU1234567 --approval-id unused --idempotency-key example --enable-paper --paper-broker client-portal",
+            "CONFIG_INVALID",
+        ),
+        ("accounts list", "AUTH_MISSING_SCOPE"),
+    ] {
+        let args = args.split_whitespace().map(str::to_owned).collect();
+        let output = run_configured_cli(&config, secret, args).await?;
+        assert!(!output.status.success());
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(error["code"], code, "{error}");
+        assert!(error["audit_event_id"].is_string(), "{error}");
+        errors.push(error);
+    }
+    let tail = run_configured_cli(&config, secret, vec!["audit".into(), "tail".into()]).await?;
+    assert!(tail.status.success());
+    assert!(!String::from_utf8_lossy(&tail.stdout).contains("DU1234567"));
+    let audit: serde_json::Value = serde_json::from_slice(&tail.stdout)?;
+    let events = audit["events"].as_array().ok_or("missing events")?;
+    assert_eq!(events.len(), errors.len());
+    for (record, expected_type) in
+        events
+            .iter()
+            .zip(["tool_denied_scope", "tool_failed", "tool_refused"])
+    {
+        assert_eq!(record["event"]["event_type"], expected_type);
+    }
+    for (record, error) in events.iter().zip(errors.iter().rev()) {
+        assert_eq!(record["event"]["event_id"], error["audit_event_id"]);
+        assert_eq!(record["event"]["error_code"], error["code"]);
+    }
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+async fn run_configured_cli(
     config: &std::path::Path,
     secret: &str,
     args: Vec<String>,
@@ -411,6 +480,165 @@ async fn stdio_uses_the_selected_real_paper_writer_and_refuses_simulated_bracket
             .contains("BrokerCapabilityUnavailable")
     );
     assert_eq!(server.received_requests().await.ok_or("requests")?.len(), 1);
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_portal_cancels_require_a_writer_and_simulations_keep_their_origin_on_replay()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{
+        domain::BrokerOrderId,
+        orders::{KillSwitch, LiveOrderLifecycleRecord, LiveOrderLifecycleStatus},
+    };
+    use serde_json::{Value, json};
+    use std::process::Stdio;
+    use tokio::{io::AsyncWriteExt, process::Command};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"order_id":"1234567893","order_status":"PendingCancel"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let directory = std::env::temp_dir().join(format!("ibkr-cancel-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory)?;
+    let config = directory.join("config.json");
+    let database = directory.join("audit.sqlite3");
+    let secret = "local-cancel-simulation-writer-tests-key";
+    let db = SqliteAuditWriter::connect(
+        &format!("sqlite://{}?mode=rwc", database.display()),
+        Arc::new(AuditHmacKey::new(secret.as_bytes().to_vec())?),
+    )
+    .await?;
+    db.set_live_kill_switch(&KillSwitch::open(
+        LocalUserId::from_static("operator"),
+        "test",
+    ))
+    .await?;
+    db.upsert_live_order_pending(&LiveOrderLifecycleRecord {
+        account_id: live::account_id(),
+        broker_order_id: BrokerOrderId::from_static("1234567893"),
+        status: LiveOrderLifecycleStatus::Open,
+        notional: None,
+        execution_correlation: None,
+        updated_at: OffsetDateTime::now_utc(),
+    })
+    .await?;
+    std::fs::write(
+        &config,
+        serde_json::to_vec(&json!({
+            "broker":{"backend":"client_portal_gateway","base_url":format!("{}/",server.uri())},
+            "auth":{"enabled_scopes":["ibkr:health:read", "ibkr:orders:live:cancel"]},
+            "audit":{"sqlite_path":database,"hmac_secret_env":"IBKR_PAPER_CLI_TEST_SECRET"},
+            "safety":{"live_trading_enabled":true},
+            "live_trading":{"enabled":true, "allowed_accounts":["U1234567"],
+                "risk_policy_id":live::POLICY_ID, "limit_policy":live::live_limit_policy()?,
+                "paper_to_live_checklist_acknowledged":true}
+        }))?,
+    )?;
+
+    let cancel = |key: &str, writer: Option<&str>| {
+        let mut args = vec![
+            "orders",
+            "live-cancel",
+            "--account",
+            "U1234567",
+            "--broker-order-id",
+            "1234567893",
+            "--idempotency-key",
+            key,
+            "--enable-live",
+            "--live-scope",
+            "--acknowledge-paper-to-live",
+        ];
+        if let Some(writer) = writer {
+            args.extend(["--live-broker", writer]);
+        }
+        run_configured_cli(
+            &config,
+            secret,
+            args.into_iter().map(str::to_owned).collect(),
+        )
+    };
+    let refused = cancel("cli-cancel", None).await?;
+    assert!(!refused.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.stderr)?["code"],
+        "LIVE_TRADING_DISABLED"
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+        .arg("--config")
+        .arg(&config)
+        .args(["mcp", "serve", "--transport", "stdio"])
+        .env("IBKR_PAPER_CLI_TEST_SECRET", secret)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"ibkr_live_order_cancel","arguments":{"account_id":"U1234567",
+        "broker_order_id":"1234567893","idempotency_key":"stdio-cancel"}}});
+    child
+        .stdin
+        .take()
+        .ok_or("stdin")?
+        .write_all(format!("{request}\n").as_bytes())
+        .await?;
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait_with_output())
+        .await??;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("error")?
+            .contains("LiveTradingDisabled"),
+        "{response}"
+    );
+    assert!(db.pending_order_idempotency_records().await?.is_empty());
+
+    for writer in ["local-candidate", "client-portal"] {
+        let output = cancel("cli-cancel", Some(writer)).await?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let receipt: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(receipt["simulation"], true);
+        assert_eq!(receipt["broker_submitted"], false);
+        assert_eq!(db.rebuild_live_order_pending_from_idempotency().await?, 1);
+    }
+    assert!(
+        server
+            .received_requests()
+            .await
+            .ok_or("requests")?
+            .iter()
+            .all(|r| r.method.as_str() != "DELETE")
+    );
+    let sent = cancel("cli-actual-cancel", Some("client-portal")).await?;
+    assert!(
+        sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&sent.stdout)?;
+    assert_eq!(receipt["simulation"], false);
+    assert_eq!(receipt["broker_submitted"], true);
+    assert_eq!(receipt["status"], "pending_cancel");
+    drop(db);
     std::fs::remove_dir_all(directory)?;
     Ok(())
 }

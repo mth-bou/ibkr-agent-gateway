@@ -70,9 +70,13 @@ mod tests {
     #[tokio::test]
     async fn static_registry_refuses_unknown_policy_id() {
         let registry = StaticPolicyRegistry::default();
-        let Err(error) = registry.load_policy("missing").await else {
-            unreachable!("unknown policy id must be refused");
-        };
-        assert_eq!(error.code, ErrorCode::LivePolicyUnknown);
+        assert_eq!(
+            registry
+                .load_policy("missing")
+                .await
+                .err()
+                .map(|error| error.code),
+            Some(ErrorCode::LivePolicyUnknown)
+        );
     }
 }

@@ -1,9 +1,10 @@
 //! Read-only broker backend trait.
 
 use crate::internal::domain::{
-    AccountCapabilityProfile, AccountId, BrokerAccount, BrokerSessionStatus, ContractCandidate,
-    ContractId, ErrorCode, GatewayError, HistoricalBar, HistoricalBarsRequest, MarketSnapshot,
-    OrdersHistory, OrdersHistoryRequest, PnlRealtime, PnlSnapshot, ReadOnlyOrderRecord,
+    AccountCapabilityProfile, AccountId, AccountMode, BrokerAccount, BrokerSessionStatus,
+    ContractCandidate, ContractId, ErrorCode, GatewayError, HistoricalBar, HistoricalBarsRequest,
+    MarketSnapshot, OrdersHistory, OrdersHistoryRequest, PnlRealtime, PnlSnapshot,
+    ReadOnlyOrderRecord,
 };
 use crate::internal::domain::{
     CurrencyRate, FundamentalsReport, MarketHolidays, MarketSession, NewsArticle, NewsList,
@@ -18,6 +19,21 @@ pub type BackendResult<T> = Result<T, GatewayError>;
 /// Typed read-only broker backend boundary.
 #[async_trait]
 pub trait IbkrBackend: Send + Sync {
+    /// Identifies the source for capability-aware MCP discovery.
+    fn kind(&self) -> crate::internal::domain::BrokerBackendKind {
+        crate::internal::domain::BrokerBackendKind::Fake
+    }
+
+    /// Only direct Client Portal backends have a local HTTP client.
+    fn portal_client(&self) -> Option<&crate::internal::cpapi::ClientPortalClient> {
+        None
+    }
+
+    /// The gateway's quote policy also applies to multi-instrument reads.
+    fn market_policy(&self) -> Option<&crate::internal::domain::MarketDataPolicy> {
+        None
+    }
+
     /// Returns broker session status without secrets.
     async fn session_status(&self) -> BackendResult<BrokerSessionStatus>;
 
@@ -26,6 +42,11 @@ pub trait IbkrBackend: Send + Sync {
 
     /// Lists accounts visible to the current session.
     async fn list_accounts(&self) -> BackendResult<Vec<BrokerAccount>>;
+
+    /// Operator-declared environment, independent of write permissions.
+    fn configured_account_mode(&self, _account: &AccountId) -> Option<AccountMode> {
+        None
+    }
 
     /// Returns account summary as a JSON-compatible broker payload.
     async fn account_summary(&self, account_id: &AccountId) -> BackendResult<serde_json::Value>;

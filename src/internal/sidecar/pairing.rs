@@ -83,7 +83,7 @@ pub fn create_pairing(
         sidecar_id,
         user_id,
         created_at,
-        expires_at: created_at + Duration::seconds(ttl_seconds.max(1)),
+        expires_at: created_at.saturating_add(Duration::seconds(ttl_seconds.max(1))),
         status: PairingStatus::Active,
     }
 }

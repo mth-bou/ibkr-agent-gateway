@@ -1,13 +1,15 @@
 //! Paper order commands.
 
-use crate::cli::{commands::account::parse_account_id, output::print_output};
+use crate::cli::{commands::account::parse_account_id, output::print_order_receipt};
 use crate::internal::approval::ApprovalId;
 use crate::internal::audit::{
     OrderIdempotencyOperation, OrderIdempotencyRecoveryContext, OrderIdempotencyWorkflow,
     SqliteAuditWriter,
 };
 use crate::internal::config::PaperTradingConfig;
-use crate::internal::domain::{BrokerOrderId, ErrorCode, GatewayError};
+use crate::internal::domain::{AccountMode, ErrorCode, GatewayError};
+use crate::internal::orders::inputs::parse_broker_order_id;
+use crate::internal::orders::receipt::{receipt_payload, replay_payload};
 use crate::internal::orders::{
     IdempotencyKey, IdempotencyStore, LocalCandidatePaperWriter, PaperCancelRequest,
     PaperOrderWriter, PaperSubmitRequest, cancel_paper_order, handle_pending_order_error,
@@ -93,9 +95,14 @@ pub async fn submit_with_runtime(
         .replay_order_idempotency(&idempotency_key, &request_hash)
         .await?
     {
-        return print_output(json, "paper order candidate replayed", &payload);
+        return print_order_receipt(
+            json,
+            "paper order result replayed",
+            &replay_payload(payload),
+        );
     }
 
+    preview_record.require_mode(AccountMode::Paper)?;
     let request = PaperSubmitRequest {
         order: preview_record.validated_order,
         approval,
@@ -128,7 +135,7 @@ pub async fn submit_with_runtime(
             return Err(error);
         }
     };
-    let payload = serde_json::to_value(&result.lifecycle).map_err(|_| output_payload_error())?;
+    let payload = receipt_payload(&result.lifecycle, runtime.writer.is_simulation(), None)?;
     audit_writer
         .complete_order_workflow(
             &idempotency_key,
@@ -137,7 +144,7 @@ pub async fn submit_with_runtime(
             std::slice::from_ref(&result.consumed_approval),
         )
         .await?;
-    print_output(json, PAPER_SUBMIT_HUMAN_OUTPUT, &result.lifecycle)
+    print_order_receipt(json, PAPER_SUBMIT_HUMAN_OUTPUT, &payload)
 }
 
 /// Compatibility helper for an explicit offline paper cancel simulation.
@@ -176,14 +183,7 @@ pub async fn cancel_with_runtime(
 ) -> Result<(), GatewayError> {
     let audit_writer = runtime.audit_writer;
     let account_id = parse_account_id(account)?;
-    let Some(broker_order_id) = BrokerOrderId::new(broker_order_id) else {
-        return Err(GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Broker order id is required",
-            false,
-            Some("Provide a broker order id".to_string()),
-        ));
-    };
+    let broker_order_id = parse_broker_order_id(broker_order_id)?;
     let idempotency_key = IdempotencyKey::new(idempotency_key)?;
     let request_hash = stable_request_hash(
         "cli.paper.cancel",
@@ -196,7 +196,11 @@ pub async fn cancel_with_runtime(
         .replay_order_idempotency(&idempotency_key, &request_hash)
         .await?
     {
-        return print_output(json, "paper cancel candidate replayed", &payload);
+        return print_order_receipt(
+            json,
+            "paper cancel result replayed",
+            &replay_payload(payload),
+        );
     }
 
     let request = PaperCancelRequest {
@@ -226,11 +230,11 @@ pub async fn cancel_with_runtime(
             return Err(error);
         }
     };
-    let payload = serde_json::to_value(&result.lifecycle).map_err(|_| output_payload_error())?;
+    let payload = receipt_payload(&result.lifecycle, runtime.writer.is_simulation(), None)?;
     audit_writer
         .insert_order_idempotency(&idempotency_key, &request_hash, &payload)
         .await?;
-    print_output(json, PAPER_CANCEL_HUMAN_OUTPUT, &result.lifecycle)
+    print_order_receipt(json, PAPER_CANCEL_HUMAN_OUTPUT, &payload)
 }
 
 fn paper_config(
@@ -270,15 +274,6 @@ fn missing_preview() -> GatewayError {
         "Paper submit requires the approved preview to be present",
         false,
         Some("Create a fresh preview and approval before paper submit".to_string()),
-    )
-}
-
-fn output_payload_error() -> GatewayError {
-    GatewayError::new(
-        ErrorCode::AuditWriteFailed,
-        "Unable to serialize order lifecycle for idempotency",
-        true,
-        Some("Retry the order workflow".to_string()),
     )
 }
 

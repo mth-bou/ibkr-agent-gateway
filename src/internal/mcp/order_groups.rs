@@ -1,9 +1,10 @@
 //! MCP handlers for bracket order groups.
 
+use super::order_workflows::order_currency;
+use super::tool_io::{arg_string, output_error};
 use super::tools::order_groups::{
     BRACKET_ORDER_PREVIEW_TOOL, LIVE_BRACKET_ORDER_SUBMIT_TOOL, PAPER_BRACKET_ORDER_SUBMIT_TOOL,
 };
-use crate::cli::commands::account::parse_account_id;
 use crate::internal::{
     approval::{ApprovalId, ApprovalPurpose, ApprovalRecord, ApprovalStatus},
     audit::{
@@ -11,28 +12,28 @@ use crate::internal::{
         SqliteAuditWriter,
     },
     auth::{ORDERS_LIVE_SUBMIT, ORDERS_PAPER_SUBMIT, ORDERS_PREVIEW, ScopeSet},
-    backend::IbkrBackend,
-    config::{LiveTradingConfig, PaperTradingConfig},
+    backend::{IbkrBackend, account_context::preview_account_mode},
+    config::{LiveTradingConfig, OrderPreviewConfig, PaperTradingConfig},
     domain::{
         AccountId, AccountMode, AssetClass, CurrencyCode, ErrorCode, GatewayError, LocalUserId,
-        Money, OrderContractInput, OrderGroupId, OrderIntent, OrderIntentId, OrderSide,
-        PreviewOrderType, Quantity, TimeInForce, ValidatedOrderGroup,
+        MarketSnapshot, Money, OrderContractInput, OrderGroupId, OrderGroupLifecycle, OrderIntent,
+        OrderIntentId, OrderSide, PreviewOrderType, Quantity, TimeInForce, ValidatedOrderGroup,
     },
     mcp::enforce_scope,
     orders::{
         IdempotencyKey, IdempotencyStore, KillSwitch, LiveGroupSubmitRequest, LiveOrderGroupWriter,
         LocalCandidatePaperGroupWriter, PaperGroupSubmitRequest, PaperToLiveMigrationChecklist,
         build_validated_order, create_bracket_order_preview, handle_pending_order_error,
+        inputs::{parse_account_id, parse_decimal, parse_side},
+        preview::{AccountPreview, preview_warnings},
+        receipt::{receipt_payload, replay_payload},
         stable_request_hash, submit_live_group_order, submit_paper_group_order,
     },
     risk::{
-        LiveLimitContext, LiveLimitPolicy, RiskDecision, RiskPolicy, apply_live_rate_counters,
-        live_limit_context_for_order, validate_order_intent,
+        LiveLimitContext, LiveLimitPolicy, apply_live_rate_counters, live_limit_context_for_order,
     },
 };
-use rust_decimal::Decimal;
 use serde_json::Value;
-use std::str::FromStr;
 use time::OffsetDateTime;
 
 /// Server-owned dependencies for group order MCP handlers.
@@ -80,25 +81,27 @@ pub async fn handle_bracket_preview(
     args: &Value,
 ) -> Result<Value, GatewayError> {
     enforce_scope(scopes, ORDERS_PREVIEW)?;
-    let group = build_group_from_args(context.backend, args).await?;
+    let (group, account_mode) = build_group_from_args(context.backend, args).await?;
     let preview = create_bracket_order_preview(&group)?;
-    context
-        .audit_writer
-        .append_order_preview(&preview.parent, &group.parent)
-        .await?;
-    context
-        .audit_writer
-        .append_order_preview(&preview.take_profit, &group.take_profit)
-        .await?;
-    context
-        .audit_writer
-        .append_order_preview(&preview.stop_loss, &group.stop_loss)
-        .await?;
+    for (leg, order) in [
+        (&preview.parent, &group.parent),
+        (&preview.take_profit, &group.take_profit),
+        (&preview.stop_loss, &group.stop_loss),
+    ] {
+        context
+            .audit_writer
+            .append_order_preview_for_mode(leg, order, account_mode)
+            .await?;
+    }
     context
         .audit_writer
         .append_order_group(&preview, &group)
         .await?;
-    serde_json::to_value(preview).map_err(output_error)
+    serde_json::to_value(AccountPreview {
+        account_mode,
+        preview,
+    })
+    .map_err(output_error)
 }
 
 /// Handles `ibkr_paper_bracket_order_submit`.
@@ -107,11 +110,46 @@ pub async fn handle_paper_bracket_submit(
     scopes: &ScopeSet,
     args: &Value,
 ) -> Result<Value, GatewayError> {
-    enforce_scope(scopes, ORDERS_PAPER_SUBMIT)?;
+    submit_bracket(context, scopes, args, OrderIdempotencyWorkflow::Paper).await
+}
+
+/// Handles `ibkr_live_bracket_order_submit`.
+pub async fn handle_live_bracket_submit(
+    context: &McpOrderGroupContext<'_>,
+    scopes: &ScopeSet,
+    args: &Value,
+) -> Result<Value, GatewayError> {
+    submit_bracket(context, scopes, args, OrderIdempotencyWorkflow::Live).await
+}
+
+enum BracketDispatch<'a> {
+    Paper,
+    Live(&'a MarketSnapshot),
+}
+
+async fn submit_bracket(
+    context: &McpOrderGroupContext<'_>,
+    scopes: &ScopeSet,
+    args: &Value,
+    workflow: OrderIdempotencyWorkflow,
+) -> Result<Value, GatewayError> {
+    let (scope, namespace, purpose) = match workflow {
+        OrderIdempotencyWorkflow::Paper => (
+            ORDERS_PAPER_SUBMIT,
+            "mcp.paper.group.submit",
+            ApprovalPurpose::Paper,
+        ),
+        OrderIdempotencyWorkflow::Live => (
+            ORDERS_LIVE_SUBMIT,
+            "mcp.live.group.submit",
+            ApprovalPurpose::LiveBracket,
+        ),
+    };
+    enforce_scope(scopes, scope)?;
     let account_id = parse_account_id(arg_string(args, "account_id")?)?;
     let idempotency_key = IdempotencyKey::new(arg_string(args, "idempotency_key")?)?;
     let request_hash = stable_request_hash(
-        "mcp.paper.group.submit",
+        namespace,
         &GroupSubmitMcpFingerprint {
             account_id: account_id.as_str(),
             parent_approval_id: arg_string(args, "parent_approval_id")?,
@@ -124,27 +162,27 @@ pub async fn handle_paper_bracket_submit(
         .replay_order_idempotency(&idempotency_key, &request_hash)
         .await?
     {
-        return Ok(payload);
+        return Ok(replay_payload(payload));
     }
-    let approved_group = load_group_from_approvals(
-        context.audit_writer,
-        &account_id,
-        args,
-        ApprovalPurpose::Paper,
-    )
-    .await?;
-    let request = PaperGroupSubmitRequest {
-        group: approved_group.group,
-        idempotency_key: idempotency_key.clone(),
-        paper_config: PaperTradingConfig {
-            enabled: true,
-            allowed_accounts: vec![account_id],
-        },
+    let approved_group =
+        load_group_from_approvals(context.audit_writer, &account_id, args, purpose).await?;
+    // A quote failure can carry the same error code as a lost write response.
+    // Read it before reserving, but evaluate exposure under the account lock.
+    let snapshot;
+    let dispatch = match workflow {
+        OrderIdempotencyWorkflow::Paper => BracketDispatch::Paper,
+        OrderIdempotencyWorkflow::Live => {
+            snapshot = context
+                .backend
+                .market_snapshot(&approved_group.group.parent.contract_id)
+                .await?;
+            BracketDispatch::Live(&snapshot)
+        }
     };
     let recovery_context = OrderIdempotencyRecoveryContext {
-        workflow: OrderIdempotencyWorkflow::Paper,
+        workflow,
         operation: OrderIdempotencyOperation::Submit,
-        account_id: request.group.account_id.clone(),
+        account_id,
         broker_order_id: None,
     };
     context
@@ -156,11 +194,12 @@ pub async fn handle_paper_bracket_submit(
             &approved_group.approvals,
         )
         .await?;
-    let mut idempotency_store = IdempotencyStore::default();
-    let lifecycle = match submit_paper_group_order(
-        request,
-        &LocalCandidatePaperGroupWriter,
-        &mut idempotency_store,
+    let lifecycle = match submit_reserved_bracket(
+        context,
+        dispatch,
+        idempotency_key.clone(),
+        approved_group.group,
+        &approved_group.approvals,
     )
     .await
     {
@@ -176,7 +215,11 @@ pub async fn handle_paper_bracket_submit(
             return Err(error);
         }
     };
-    let payload = serde_json::to_value(&lifecycle).map_err(output_error)?;
+    let simulation = match workflow {
+        OrderIdempotencyWorkflow::Paper => true,
+        OrderIdempotencyWorkflow::Live => context.live_group_writer.is_simulation(),
+    };
+    let payload = receipt_payload(&lifecycle, simulation, Some(context.backend.kind()))?;
     context
         .audit_writer
         .complete_order_workflow(
@@ -189,119 +232,78 @@ pub async fn handle_paper_bracket_submit(
     Ok(payload)
 }
 
-/// Handles `ibkr_live_bracket_order_submit`.
-pub async fn handle_live_bracket_submit(
+async fn submit_reserved_bracket(
     context: &McpOrderGroupContext<'_>,
-    scopes: &ScopeSet,
-    args: &Value,
-) -> Result<Value, GatewayError> {
-    enforce_scope(scopes, ORDERS_LIVE_SUBMIT)?;
-    let account_id = parse_account_id(arg_string(args, "account_id")?)?;
-    let idempotency_key = IdempotencyKey::new(arg_string(args, "idempotency_key")?)?;
-    let request_hash = stable_request_hash(
-        "mcp.live.group.submit",
-        &GroupSubmitMcpFingerprint {
-            account_id: account_id.as_str(),
-            parent_approval_id: arg_string(args, "parent_approval_id")?,
-            take_profit_approval_id: arg_string(args, "take_profit_approval_id")?,
-            stop_loss_approval_id: arg_string(args, "stop_loss_approval_id")?,
-        },
-    )?;
-    if let Some(payload) = context
-        .audit_writer
-        .replay_order_idempotency(&idempotency_key, &request_hash)
-        .await?
-    {
-        return Ok(payload);
-    }
-    let approved_group = load_group_from_approvals(
-        context.audit_writer,
-        &account_id,
-        args,
-        ApprovalPurpose::LiveBracket,
-    )
-    .await?;
-    let mut request = LiveGroupSubmitRequest {
-        group: approved_group.group,
-        idempotency_key: idempotency_key.clone(),
-        live_config: context.live_config.clone(),
-        live_scope_granted: true,
-        kill_switch: context.kill_switch.clone(),
-        audit_available: true,
-        live_limit_policy: context.live_limit_policy.clone(),
-        live_limit_contexts: Vec::new(),
-        migration_checklist: context.migration_checklist.clone(),
-    };
-    let recovery_context = OrderIdempotencyRecoveryContext {
-        workflow: OrderIdempotencyWorkflow::Live,
-        operation: OrderIdempotencyOperation::Submit,
-        account_id: account_id.clone(),
-        broker_order_id: None,
-    };
-    context
-        .audit_writer
-        .insert_order_pending_with_approvals(
-            &idempotency_key,
-            &request_hash,
-            Some(&recovery_context),
-            &approved_group.approvals,
-        )
-        .await?;
-    match group_limit_contexts(
-        context.backend,
-        context.audit_writer,
-        &account_id,
-        &context.live_limit_policy,
-        &request.group,
-    )
-    .await
-    {
-        Ok(contexts) => request.live_limit_contexts = contexts,
-        Err(error) => {
-            handle_pending_order_error(
+    dispatch: BracketDispatch<'_>,
+    idempotency_key: IdempotencyKey,
+    group: ValidatedOrderGroup,
+    approvals: &[ApprovalRecord; 3],
+) -> Result<OrderGroupLifecycle, GatewayError> {
+    let mut store = IdempotencyStore::default();
+    match dispatch {
+        BracketDispatch::Paper => {
+            check_bracket_expiry(&group, approvals, OffsetDateTime::now_utc())?;
+            let request = PaperGroupSubmitRequest {
+                paper_config: PaperTradingConfig {
+                    enabled: true,
+                    allowed_accounts: vec![group.account_id.clone()],
+                },
+                group,
+                idempotency_key,
+            };
+            submit_paper_group_order(request, &LocalCandidatePaperGroupWriter, &mut store).await
+        }
+        BracketDispatch::Live(snapshot) => {
+            let live_limit_contexts = group_limit_contexts(
+                snapshot,
                 context.audit_writer,
-                &idempotency_key,
-                &request_hash,
-                &error,
+                &group.account_id,
+                &context.live_limit_policy,
+                &group,
             )
             .await?;
-            return Err(error);
+            // Fetching quotes and building the risk context can outlast an approval.
+            check_bracket_expiry(&group, approvals, OffsetDateTime::now_utc())?;
+            let request = LiveGroupSubmitRequest {
+                group,
+                idempotency_key,
+                live_config: context.live_config.clone(),
+                live_scope_granted: true,
+                kill_switch: context.kill_switch.clone(),
+                audit_available: true,
+                live_limit_policy: context.live_limit_policy.clone(),
+                live_limit_contexts,
+                migration_checklist: context.migration_checklist.clone(),
+            };
+            submit_live_group_order(request, context.live_group_writer, &mut store).await
         }
     }
-    let mut idempotency_store = IdempotencyStore::default();
-    let lifecycle =
-        match submit_live_group_order(request, context.live_group_writer, &mut idempotency_store)
-            .await
-        {
-            Ok(lifecycle) => lifecycle,
-            Err(error) => {
-                handle_pending_order_error(
-                    context.audit_writer,
-                    &idempotency_key,
-                    &request_hash,
-                    &error,
-                )
-                .await?;
-                return Err(error);
-            }
-        };
-    let payload = serde_json::to_value(&lifecycle).map_err(output_error)?;
-    context
-        .audit_writer
-        .complete_order_workflow(
-            &idempotency_key,
-            &request_hash,
-            &payload,
-            &approved_group.approvals,
-        )
-        .await?;
-    Ok(payload)
+}
+
+fn check_bracket_expiry(
+    group: &ValidatedOrderGroup,
+    approvals: &[ApprovalRecord; 3],
+    now: OffsetDateTime,
+) -> Result<(), GatewayError> {
+    if approvals.iter().any(|approval| approval.expires_at <= now)
+        || [&group.parent, &group.take_profit, &group.stop_loss]
+            .iter()
+            .any(|leg| leg.expires_at <= now)
+    {
+        return Err(GatewayError::new(
+            ErrorCode::PaperApprovalRequired,
+            "A bracket approval or preview expired before submission",
+            false,
+            Some("Create fresh previews and approvals for all bracket legs".to_string()),
+        ));
+    }
+    Ok(())
 }
 
 async fn build_group_from_args(
     backend: &dyn IbkrBackend,
     args: &Value,
-) -> Result<ValidatedOrderGroup, GatewayError> {
+) -> Result<(ValidatedOrderGroup, AccountMode), GatewayError> {
     let account_id = parse_account_id(arg_string(args, "account_id")?)?;
     let symbol = arg_string(args, "symbol")?;
     let side = parse_side(arg_string(args, "side")?)?;
@@ -310,111 +312,50 @@ async fn build_group_from_args(
         OrderSide::Sell => OrderSide::Buy,
     };
     let quantity = parse_decimal(arg_string(args, "quantity")?, "quantity")?;
-    let currency = parse_currency(
-        args.get("currency")
-            .and_then(Value::as_str)
-            .unwrap_or("USD"),
-    )?;
+    let currency = order_currency(args)?;
+    let entry = parse_money(args, "entry_limit_price", &currency)?;
+    let target = parse_money(args, "take_profit_limit_price", &currency)?;
+    let stop = parse_money(args, "stop_loss_stop_price", &currency)?;
+    let account_mode = preview_account_mode(backend, &account_id).await?;
     let contract = backend.resolve_contract(symbol).await?;
-    let group_id = OrderGroupId::new();
-    let parent = build_leg(
-        &account_id,
-        symbol,
-        side,
-        quantity,
-        PreviewOrderType::Limit,
-        Some(parse_money(args, "entry_limit_price", &currency)?),
-        None,
-        &currency,
-        &contract,
-    )?;
-    let take_profit = build_leg(
-        &account_id,
-        symbol,
-        exit_side,
-        quantity,
-        PreviewOrderType::Limit,
-        Some(parse_money(args, "take_profit_limit_price", &currency)?),
-        None,
-        &currency,
-        &contract,
-    )?;
-    let stop_loss = build_leg(
-        &account_id,
-        symbol,
-        exit_side,
-        quantity,
-        PreviewOrderType::Stop,
-        None,
-        Some(parse_money(args, "stop_loss_stop_price", &currency)?),
-        &currency,
-        &contract,
-    )?;
-    Ok(ValidatedOrderGroup {
-        group_id,
+    let leg = |side, order_type, limit_price, stop_price| {
+        let intent = OrderIntent {
+            intent_id: OrderIntentId::new(),
+            account_id: account_id.clone(),
+            account_mode,
+            contract: OrderContractInput::Query {
+                symbol: symbol.to_string(),
+                asset_class: AssetClass::Stock,
+                currency: currency.clone(),
+                exchange: Some("SMART".to_string()),
+            },
+            side,
+            quantity: Quantity::new(quantity),
+            order_type,
+            limit_price,
+            stop_price,
+            trailing_amount: None,
+            trailing_percent: None,
+            time_in_force: TimeInForce::Day,
+            rationale: None,
+            created_by: LocalUserId::from_static("mcp-local-user"),
+            created_at: OffsetDateTime::now_utc(),
+        };
+        build_validated_order(
+            &intent,
+            &contract,
+            preview_warnings(&intent)?,
+            OrderPreviewConfig::default().preview_expiration_seconds,
+        )
+    };
+    let group = ValidatedOrderGroup {
+        group_id: OrderGroupId::new(),
+        parent: leg(side, PreviewOrderType::Limit, Some(entry), None)?,
+        take_profit: leg(exit_side, PreviewOrderType::Limit, Some(target), None)?,
+        stop_loss: leg(exit_side, PreviewOrderType::Stop, None, Some(stop))?,
         account_id,
-        parent,
-        take_profit,
-        stop_loss,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_leg(
-    account_id: &AccountId,
-    symbol: &str,
-    side: OrderSide,
-    quantity: Decimal,
-    order_type: PreviewOrderType,
-    limit_price: Option<Money>,
-    stop_price: Option<Money>,
-    currency: &CurrencyCode,
-    contract: &crate::internal::domain::ContractCandidate,
-) -> Result<crate::internal::domain::ValidatedOrder, GatewayError> {
-    let intent = OrderIntent {
-        intent_id: OrderIntentId::new(),
-        account_id: account_id.clone(),
-        account_mode: AccountMode::Paper,
-        contract: OrderContractInput::Query {
-            symbol: symbol.to_string(),
-            asset_class: AssetClass::Stock,
-            currency: currency.clone(),
-            exchange: Some("SMART".to_string()),
-        },
-        side,
-        quantity: Quantity::new(quantity),
-        order_type,
-        limit_price,
-        stop_price,
-        trailing_amount: None,
-        trailing_percent: None,
-        time_in_force: TimeInForce::Day,
-        rationale: None,
-        created_by: LocalUserId::from_static("mcp-local-user"),
-        created_at: OffsetDateTime::now_utc(),
     };
-    let policy = RiskPolicy {
-        enabled: true,
-        ..RiskPolicy::default()
-    };
-    let decision = validate_order_intent(&intent, &policy)?;
-    let RiskDecision::Allow { warnings } = decision else {
-        return Err(GatewayError::new(
-            ErrorCode::OrderPolicyRefused,
-            "Bracket leg was refused by deterministic risk policy",
-            false,
-            Some("Inspect bracket leg risk refusal details".to_string()),
-        ));
-    };
-    build_validated_order(
-        &intent,
-        contract,
-        warnings
-            .into_iter()
-            .map(|warning| warning.message)
-            .collect(),
-        300,
-    )
+    Ok((group, account_mode))
 }
 
 struct ApprovedOrderGroup {
@@ -440,22 +381,16 @@ async fn load_group_from_approvals(
     {
         return Err(missing_approval());
     }
-    let group_record = audit_writer
+    let group = audit_writer
         .load_order_group_for_previews(
             &parent.preview_id,
             &take_profit.preview_id,
             &stop_loss.preview_id,
         )
         .await?
-        .ok_or_else(|| {
-            GatewayError::new(
-                ErrorCode::ApprovalPreviewMismatch,
-                "Bracket approvals do not belong to the same persisted group preview",
-                false,
-                Some("Create approvals from one bracket preview response".to_string()),
-            )
-        })?;
-    if group_record.validated_group.account_id != *account_id {
+        .ok_or_else(mismatched_bracket)?
+        .validated_group;
+    if group.account_id != *account_id {
         return Err(GatewayError::new(
             ErrorCode::InputUnauthorizedAccount,
             "Bracket group account does not match requested account",
@@ -463,10 +398,22 @@ async fn load_group_from_approvals(
             Some("Use the account id from the bracket preview".to_string()),
         ));
     }
+    if group.parent != parent || group.take_profit != take_profit || group.stop_loss != stop_loss {
+        return Err(mismatched_bracket());
+    }
     Ok(ApprovedOrderGroup {
-        group: group_record.validated_group,
+        group,
         approvals: [parent_approval, take_profit_approval, stop_loss_approval],
     })
+}
+
+fn mismatched_bracket() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::ApprovalPreviewMismatch,
+        "Bracket legs must match the approved orders in one persisted group",
+        false,
+        Some("Create approvals from one bracket preview response".to_string()),
+    )
 }
 
 async fn load_approved_order(
@@ -493,6 +440,11 @@ async fn load_approved_order(
         .load_order_preview(&approval.preview_id)
         .await?
         .ok_or_else(missing_preview)?;
+    if preview.validated_order.account_id != *account_id
+        || preview.validated_order.preview_id != approval.preview_id
+    {
+        return Err(mismatched_bracket());
+    }
     if preview.preview.expires_at <= OffsetDateTime::now_utc() {
         return Err(GatewayError::new(
             ErrorCode::PaperApprovalRequired,
@@ -501,21 +453,20 @@ async fn load_approved_order(
             Some("Create fresh bracket previews and approvals".to_string()),
         ));
     }
+    preview.require_mode(approval.purpose.account_mode())?;
     Ok((preview.validated_order, approval))
 }
 
 async fn group_limit_contexts(
-    backend: &dyn IbkrBackend,
+    snapshot: &MarketSnapshot,
     audit_writer: &SqliteAuditWriter,
     account_id: &AccountId,
     policy: &LiveLimitPolicy,
     group: &ValidatedOrderGroup,
 ) -> Result<Vec<LiveLimitContext>, GatewayError> {
     let mut contexts = Vec::with_capacity(3);
-    let mut group_notional: Option<Money> = None;
     let mut baseline = live_limit_context_for_order(&group.parent, None)?;
     apply_live_rate_counters(audit_writer, account_id, policy, &mut baseline).await?;
-    let snapshot = backend.market_snapshot(&group.parent.contract_id).await?;
     for order in [&group.parent, &group.take_profit, &group.stop_loss] {
         if order.contract_id != group.parent.contract_id {
             return Err(missing_approval());
@@ -526,56 +477,9 @@ async fn group_limit_contexts(
         context
             .session_notional
             .clone_from(&baseline.session_notional);
-        context.submitted_in_window = context
-            .submitted_in_window
-            .saturating_add(u32::try_from(contexts.len()).unwrap_or(u32::MAX));
-        context.submitted_in_session = context
-            .submitted_in_session
-            .saturating_add(u32::try_from(contexts.len()).unwrap_or(u32::MAX));
-        // Bracket legs are evaluated sequentially against the same session
-        // budget: each later leg sees prior legs in the order counters, and
-        // only limit-priced legs add notional because live limits use
-        // limit_price as the deterministic exposure estimate.
-        if let (Some(existing), Some(prior)) = (&mut context.session_notional, &group_notional)
-            && existing.currency == prior.currency
-        {
-            existing.amount = existing.amount.checked_add(prior.amount).ok_or_else(|| {
-                GatewayError::new(
-                    ErrorCode::LiveLimitRefused,
-                    "Bracket exposure exceeds decimal range",
-                    false,
-                    None,
-                )
-            })?;
-        }
-        if let Some(notional) = live_order_notional(order) {
-            match &mut group_notional {
-                Some(total) if total.currency == notional.currency => {
-                    total.amount = total.amount.checked_add(notional.amount).ok_or_else(|| {
-                        GatewayError::new(
-                            ErrorCode::LiveLimitRefused,
-                            "Bracket exposure exceeds decimal range",
-                            false,
-                            None,
-                        )
-                    })?;
-                }
-                Some(_) => {}
-                None => group_notional = Some(notional),
-            }
-        }
         contexts.push(context);
     }
     Ok(contexts)
-}
-
-fn live_order_notional(order: &crate::internal::domain::ValidatedOrder) -> Option<Money> {
-    order.limit_price.as_ref().and_then(|limit_price| {
-        Some(Money {
-            amount: limit_price.amount.checked_mul(order.quantity.value)?,
-            currency: limit_price.currency.clone(),
-        })
-    })
 }
 
 fn validate_approval_status(approval: &ApprovalRecord) -> Result<(), GatewayError> {
@@ -616,60 +520,11 @@ struct GroupSubmitMcpFingerprint<'a> {
     stop_loss_approval_id: &'a str,
 }
 
-fn arg_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, GatewayError> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            GatewayError::new(
-                ErrorCode::ConfigInvalid,
-                format!("Missing MCP argument: {key}"),
-                false,
-                Some("Send a valid MCP order group request".to_string()),
-            )
-        })
-}
-
-fn parse_decimal(value: &str, label: &str) -> Result<Decimal, GatewayError> {
-    Decimal::from_str(value).map_err(|_| {
-        GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            format!("Invalid decimal {label}"),
-            false,
-            Some(format!("Provide a valid decimal {label}")),
-        )
-    })
-}
-
 fn parse_money(args: &Value, key: &str, currency: &CurrencyCode) -> Result<Money, GatewayError> {
     Ok(Money {
         amount: parse_decimal(arg_string(args, key)?, key)?,
         currency: currency.clone(),
     })
-}
-
-fn parse_currency(value: &str) -> Result<CurrencyCode, GatewayError> {
-    CurrencyCode::new(value).ok_or_else(|| {
-        GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Currency must be a three-letter code",
-            false,
-            Some("Use a valid ISO currency code".to_string()),
-        )
-    })
-}
-
-fn parse_side(value: &str) -> Result<OrderSide, GatewayError> {
-    match value {
-        "buy" => Ok(OrderSide::Buy),
-        "sell" => Ok(OrderSide::Sell),
-        _ => Err(GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Side must be buy or sell",
-            false,
-            Some("Use side buy or sell".to_string()),
-        )),
-    }
 }
 
 fn missing_approval() -> GatewayError {
@@ -690,11 +545,165 @@ fn missing_preview() -> GatewayError {
     )
 }
 
-fn output_error(_error: serde_json::Error) -> GatewayError {
-    GatewayError::new(
-        ErrorCode::OutputUnsafe,
-        "Failed to serialize MCP order group result",
-        false,
-        Some("Retry the MCP request".to_string()),
-    )
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::internal::approval::ApprovalService;
+    use crate::internal::audit::AuditHmacKey;
+    use crate::internal::backend::{FakeBackend, FakeFixtureStore};
+    use std::sync::Arc;
+
+    async fn fixture() -> Result<(ValidatedOrderGroup, [ApprovalRecord; 3]), GatewayError> {
+        let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi"));
+        let (group, mode) = build_group_from_args(&backend, &serde_json::json!({
+            "account_id": "DU1234567", "symbol": "AAPL", "side": "buy", "quantity": "1",
+            "entry_limit_price": "100", "take_profit_limit_price": "110", "stop_loss_stop_price": "95"
+        })).await?;
+        assert_eq!(mode, AccountMode::Paper);
+        let mut service = ApprovalService::default();
+        let approvals = [&group.parent, &group.take_profit, &group.stop_loss].map(|leg| {
+            service.create_for(
+                leg.preview_id.clone(),
+                leg.account_id.clone(),
+                LocalUserId::from_static("operator"),
+                300,
+                ApprovalPurpose::LiveBracket,
+            )
+        });
+        Ok((group, approvals))
+    }
+
+    #[tokio::test]
+    async fn approval_loading_rejects_missing_cross_account_and_wrong_purpose_legs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let audit =
+            SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                .await?;
+        let (group, approvals) = fixture().await?;
+        let args = serde_json::json!({
+            "parent_approval_id":approvals[0].approval_id,
+            "take_profit_approval_id":approvals[1].approval_id,
+            "stop_loss_approval_id":approvals[2].approval_id,
+        });
+        for approval in &approvals {
+            audit.append_approval(approval).await?;
+        }
+        let missing =
+            load_approved_order(&audit, &group.account_id, "parent_approval_id", &args).await;
+        assert_eq!(
+            missing.err().map(|e| e.code),
+            Some(ErrorCode::PaperApprovalRequired)
+        );
+        let preview = create_bracket_order_preview(&group)?;
+        for (leg, order) in [
+            (&preview.parent, &group.parent),
+            (&preview.take_profit, &group.take_profit),
+            (&preview.stop_loss, &group.stop_loss),
+        ] {
+            audit
+                .append_order_preview_for_mode(leg, order, AccountMode::Live)
+                .await?;
+        }
+        audit.append_order_group(&preview, &group).await?;
+        let wrong =
+            load_group_from_approvals(&audit, &group.account_id, &args, ApprovalPurpose::Paper)
+                .await;
+        assert_eq!(
+            wrong.err().map(|e| e.code),
+            Some(ErrorCode::PaperApprovalRequired)
+        );
+        let approved = load_group_from_approvals(
+            &audit,
+            &group.account_id,
+            &args,
+            ApprovalPurpose::LiveBracket,
+        )
+        .await?;
+        assert_eq!(approved.group, group);
+        let mut orphan = approvals[0].clone();
+        orphan.approval_id = ApprovalId::new();
+        orphan.account_id = AccountId::from_static("other");
+        audit.append_approval(&orphan).await?;
+        let crossed = load_approved_order(
+            &audit,
+            &orphan.account_id,
+            "id",
+            &serde_json::json!({"id":orphan.approval_id}),
+        )
+        .await;
+        assert_eq!(
+            crossed.err().map(|e| e.code),
+            Some(ErrorCode::ApprovalPreviewMismatch)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bracket_counters_include_prior_legs_and_reject_bad_contracts_or_overflow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rust_decimal::Decimal;
+        let audit =
+            SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                .await?;
+        let (mut group, _) = fixture().await?;
+        let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi"));
+        let snapshot = backend.market_snapshot(&group.parent.contract_id).await?;
+        let policy = LiveLimitPolicy::default();
+        use crate::internal::orders::group_live_submit::apply_group_exposure;
+        let mut contexts =
+            group_limit_contexts(&snapshot, &audit, &group.account_id, &policy, &group).await?;
+        apply_group_exposure(&group, &mut contexts)?;
+        for (index, prior) in [0, 100, 210].into_iter().enumerate() {
+            assert_eq!(contexts[index].submitted_in_session, u32::try_from(index)?);
+            assert_eq!(
+                contexts[index].session_notional.as_ref().map(|n| n.amount),
+                Some(Decimal::from(prior))
+            );
+        }
+        group.take_profit.contract_id = crate::internal::domain::ContractId::from_static("wrong");
+        let crossed =
+            group_limit_contexts(&snapshot, &audit, &group.account_id, &policy, &group).await;
+        assert_eq!(
+            crossed.err().map(|e| e.code),
+            Some(ErrorCode::PaperApprovalRequired)
+        );
+        group.take_profit.contract_id = group.parent.contract_id.clone();
+        group
+            .parent
+            .limit_price
+            .as_mut()
+            .ok_or("parent price")?
+            .amount = Decimal::MAX;
+        let mut contexts =
+            group_limit_contexts(&snapshot, &audit, &group.account_id, &policy, &group).await?;
+        let overflow = apply_group_exposure(&group, &mut contexts);
+        assert_eq!(
+            overflow.err().map(|e| e.code),
+            Some(ErrorCode::LiveLimitRefused)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bracket_deadlines_are_exclusive_at_dispatch() -> Result<(), GatewayError> {
+        let (mut group, mut approvals) = fixture().await?;
+        let cutoff = OffsetDateTime::now_utc() + time::Duration::SECOND;
+        approvals[2].expires_at = cutoff;
+        check_bracket_expiry(&group, &approvals, cutoff - time::Duration::NANOSECOND)?;
+        assert_eq!(
+            check_bracket_expiry(&group, &approvals, cutoff)
+                .err()
+                .map(|error| error.code),
+            Some(ErrorCode::PaperApprovalRequired)
+        );
+        approvals[2].expires_at = approvals[0].expires_at;
+        group.take_profit.expires_at = cutoff;
+        assert_eq!(
+            check_bracket_expiry(&group, &approvals, cutoff)
+                .err()
+                .map(|error| error.code),
+            Some(ErrorCode::PaperApprovalRequired)
+        );
+        Ok(())
+    }
 }

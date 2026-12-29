@@ -2,35 +2,45 @@
 
 [Overview](README.md)
 
-# Getting Started
+# Getting started
 
-- [Developer Guide](developer-guide.md)
-- [Getting Started Local](getting-started-local.md)
-- [Client Portal Gateway](ibkr-client-portal-gateway.md)
+- [Installation and first connection](getting-started-local.md)
+- [Connect to Interactive Brokers](ibkr-client-portal-gateway.md)
+- [Troubleshooting](troubleshooting.md)
 
-# Gateway Features
+# Using the gateway
 
-- [Read and Tool Commands](tools.md)
-- [Local and Remote MCP](mcp-local.md)
-- [Remote MCP OAuth/OIDC](remote-mcp-oauth.md)
-- [Scopes](scopes.md)
-- [Sidecar Relay](sidecar-relay.md)
-- [Provider Compatibility](provider-compatibility.md)
+- [Permission profiles](scopes.md)
+- [MCP tools and availability](mcp-local.md)
+- [Analytics and examples](agent-analytics.md)
+- [CLI reference](tools.md)
 
-# Order Workflows
+# Trading
 
-- [Order Preview](order-preview.md)
-- [Paper Orders](paper-orders.md)
-- [Provider Approval UX](provider-approval-ux.md)
-- [Paper to Live](paper-to-live.md)
-- [Live Runbook](live-runbook.md)
+- [Order preview and impact](order-preview.md)
+- [Approval decisions](provider-approval-ux.md)
+- [Paper trading](paper-orders.md)
+- [Broker and paper qualification](broker-qualification.md)
+- [Paper-to-live checklist](paper-to-live.md)
+- [Live trading and emergency controls](live-runbook.md)
+- [Bracket orders](bracket-orders.md)
+
+# Integration
+
+- [Rust SDK](public-api.md)
+- [Client compatibility](provider-compatibility.md)
+- [Remote MCP and OAuth](remote-mcp-oauth.md)
+- [Read-only sidecar](sidecar-relay.md)
 
 # Operations
 
-- [Production Readiness](production-readiness.md)
-- [Package Operations](package-operations.md)
-- [Broker and Paper Qualification](broker-qualification.md)
-- [Audit Log](audit-log.md)
-- [Audit Retention](audit-retention.md)
-- [Incident Review](incident-review.md)
-- [Testing](testing.md)
+- [Deployment checklist](production-readiness.md)
+- [Audit log](audit-log.md)
+- [Audit retention](audit-retention.md)
+- [Backup and restore](package-operations.md)
+- [Incident review](incident-review.md)
+
+# Development
+
+- [Architecture and contributing](developer-guide.md)
+- [Testing and packaging](testing.md)

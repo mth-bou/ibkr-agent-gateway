@@ -29,16 +29,7 @@ pub async fn run(
         let connected = tokio::select! { _=&mut shutdown=>return Ok(()), result=client.post::<_,SessionProof>("v1/session",&hello)=>result };
         let proof = match connected {
             Ok(proof) => proof,
-            Err(error)
-                if matches!(
-                    error.code,
-                    ErrorCode::AuthTokenInvalid
-                        | ErrorCode::SidecarPairingRequired
-                        | ErrorCode::ConfigInvalid
-                ) =>
-            {
-                return Err(error);
-            }
+            Err(error) if terminal(error.code) => return Err(error),
             Err(_) => {
                 let delay = reconnect_delay(attempts);
                 attempts = attempts.saturating_add(1);
@@ -49,7 +40,7 @@ pub async fn run(
         let keepalive = keepalive(backend.as_ref());
         tokio::pin!(heartbeat);
         tokio::pin!(keepalive);
-        let mut reads = JoinSet::new();
+        let mut reads = JoinSet::<Result<(), GatewayError>>::new();
         let mut stop = false;
         let mut fatal = None;
         'session: loop {
@@ -60,9 +51,19 @@ pub async fn run(
             loop {
                 tokio::select! {
                     _=&mut shutdown=>{stop=true;break 'session;},
-                    error=&mut heartbeat=>{if matches!(error.code,ErrorCode::AuthTokenInvalid|ErrorCode::SidecarPairingRequired){fatal=Some(error);}break 'session;},
+                    error = &mut heartbeat => {
+                        fatal = terminal(error.code).then_some(error);
+                        break 'session;
+                    }
                     _=&mut keepalive=>break 'session,
-                    done=reads.join_next(),if !reads.is_empty()=>{if !matches!(done,Some(Ok(Ok(())))){break 'session;}},
+                    done = reads.join_next(), if !reads.is_empty() => match done {
+                        Some(Ok(Ok(()))) => {}
+                        Some(Ok(Err(error))) => {
+                            fatal = terminal(error.code).then_some(error);
+                            break 'session;
+                        }
+                        _ => break 'session,
+                    },
                     result=&mut polling,if reads.len()<settings.max_concurrent_reads=>{
                         match result {
                             Ok(Some(job))=>{
@@ -74,7 +75,10 @@ pub async fn run(
                                 });
                             },
                             Ok(None)=>{attempts=0;},
-                            Err(error)=>{if matches!(error.code,ErrorCode::AuthTokenInvalid|ErrorCode::SidecarPairingRequired){fatal=Some(error);}break 'session;}
+                            Err(error) => {
+                                fatal = terminal(error.code).then_some(error);
+                                break 'session;
+                            }
                         }
                         break;
                     }
@@ -98,6 +102,12 @@ pub async fn run(
         tokio::select! { _=&mut shutdown=>return Ok(()), _=tokio::time::sleep(reconnect_delay(attempts))=>{} }
         attempts = attempts.saturating_add(1);
     }
+}
+fn terminal(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::AuthTokenInvalid | ErrorCode::SidecarPairingRequired | ErrorCode::ConfigInvalid
+    )
 }
 async fn heartbeat(client: &WireClient, proof: &SessionProof, seconds: u64) -> GatewayError {
     let mut timer = interval(Duration::from_secs(seconds));

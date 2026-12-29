@@ -1,6 +1,6 @@
 //! Approval record models.
 
-use crate::internal::domain::{AccountId, LocalUserId, OrderPreviewId};
+use crate::internal::domain::{AccountId, AccountMode, LocalUserId, OrderPreviewId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -78,6 +78,17 @@ pub enum ApprovalPurpose {
     LiveModify(crate::internal::domain::BrokerOrderId),
     /// Leg of the persisted live bracket.
     LiveBracket,
+}
+
+impl ApprovalPurpose {
+    /// Account environment required by this approval, independently of write permissions.
+    #[must_use]
+    pub const fn account_mode(&self) -> AccountMode {
+        match self {
+            Self::Paper => AccountMode::Paper,
+            Self::LiveSubmit | Self::LiveModify(_) | Self::LiveBracket => AccountMode::Live,
+        }
+    }
 }
 
 /// Explicit approval record for a preview.

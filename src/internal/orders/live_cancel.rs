@@ -4,7 +4,7 @@ use super::{
     IdempotencyKey, IdempotencyStore, KillSwitch, LiveOrderWriter, PaperToLiveMigrationChecklist,
     idempotency::stable_request_hash,
     lifecycle::{LiveOrderLifecycleRecord, LiveOrderLifecycleStatus},
-    live_migration::validate_paper_to_live_migration,
+    live_gate::LiveAction,
 };
 use crate::internal::config::LiveTradingConfig;
 use crate::internal::domain::{AccountId, BrokerOrderId, ErrorCode, GatewayError};
@@ -63,51 +63,14 @@ async fn cancel_live_order_inner(
     writer: &dyn LiveOrderWriter,
     mut idempotency_store: Option<&mut IdempotencyStore>,
 ) -> Result<LiveCancelResult, GatewayError> {
-    if !request.live_config.enabled {
-        return Err(live_error(
-            ErrorCode::LiveTradingDisabled,
-            "Live trading is disabled",
-            "Enable live trading explicitly in configuration",
-        ));
-    }
-
-    if !request
-        .live_config
-        .allowed_accounts
-        .contains(&request.account_id)
-    {
-        return Err(live_error(
-            ErrorCode::LiveGateMissing,
-            "Account is not in the live trading allowlist",
-            "Use an explicitly allowlisted live account",
-        ));
-    }
-
-    if !request.live_scope_granted {
-        return Err(live_error(
-            ErrorCode::LiveGateMissing,
-            "Live cancel scope is missing",
-            "Grant the live cancel scope",
-        ));
-    }
-
-    if !request.kill_switch.is_open() {
-        return Err(live_error(
-            ErrorCode::LiveKillSwitchClosed,
-            "Live kill switch is closed",
-            "Open the live kill switch only after operator review",
-        ));
-    }
-
-    if !request.audit_available {
-        return Err(live_error(
-            ErrorCode::LiveGateMissing,
-            "Live cancel requires audit storage",
-            "Restore audit storage before live trading",
-        ));
-    }
-
-    validate_paper_to_live_migration(&request.migration_checklist)?;
+    LiveAction::Cancel.validate_access(
+        &request.live_config,
+        &request.account_id,
+        request.live_scope_granted,
+        &request.kill_switch,
+        request.audit_available,
+        &request.migration_checklist,
+    )?;
 
     let request_hash = stable_request_hash(
         "live.cancel",
@@ -123,13 +86,18 @@ async fn cancel_live_order_inner(
         return Ok(result);
     }
 
-    let receipt = writer
+    let response = writer
         .cancel_live(
             &request.account_id,
             &request.broker_order_id,
             &idempotency_key,
         )
-        .await?;
+        .await;
+    let receipt = IdempotencyStore::writer_result(
+        idempotency_store.as_deref_mut(),
+        &idempotency_key,
+        response,
+    )?;
     super::live_writer::verify_target(&request.broker_order_id, &receipt.broker_order_id)?;
     let status = LiveOrderLifecycleStatus::from_cancel_receipt_status(
         receipt.broker_status.as_deref(),
@@ -166,10 +134,6 @@ async fn cancel_live_order_inner(
 struct LiveCancelFingerprint<'a> {
     account_id: &'a AccountId,
     broker_order_id: &'a BrokerOrderId,
-}
-
-fn live_error(code: ErrorCode, message: &str, user_action: &str) -> GatewayError {
-    GatewayError::new(code, message, false, Some(user_action.to_string()))
 }
 
 #[cfg(test)]

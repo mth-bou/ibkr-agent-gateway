@@ -1,6 +1,7 @@
 //! Local Client Portal Gateway forwarding boundary.
 
 use super::ForwardedBrokerRequest;
+use crate::internal::audit::redaction::contains_sensitive_json;
 use crate::internal::domain::{ErrorCode, GatewayError, RequestId};
 use crate::internal::encoding::sha256_hex;
 use schemars::JsonSchema;
@@ -24,7 +25,14 @@ pub fn build_forwarded_broker_request(
     scope: impl Into<String>,
     payload: &serde_json::Value,
 ) -> Result<ForwardedBrokerRequest, GatewayError> {
-    assert_safe_payload(payload)?;
+    if contains_sensitive_json(payload) {
+        return Err(GatewayError::new(
+            ErrorCode::OutputUnsafe,
+            "Forwarded broker request contains sensitive material",
+            false,
+            Some("Remove cookies, credentials, tokens, headers, and local paths".to_string()),
+        ));
+    }
     Ok(ForwardedBrokerRequest {
         request_id: RequestId::new(),
         tool_name: tool_name.into(),
@@ -32,40 +40,4 @@ pub fn build_forwarded_broker_request(
         payload_hash: sha256_hex(payload.to_string().as_bytes()),
         created_at: OffsetDateTime::now_utc(),
     })
-}
-
-fn assert_safe_payload(value: &serde_json::Value) -> Result<(), GatewayError> {
-    match value {
-        serde_json::Value::Object(map) => {
-            for (key, nested) in map {
-                let lowered = key.to_ascii_lowercase();
-                if lowered.contains("cookie")
-                    || lowered.contains("authorization")
-                    || lowered.contains("token")
-                    || lowered.contains("secret")
-                    || lowered.contains("credential")
-                    || lowered.contains("path")
-                {
-                    return Err(GatewayError::new(
-                        ErrorCode::OutputUnsafe,
-                        "Forwarded broker request contains sensitive material",
-                        false,
-                        Some(
-                            "Remove cookies, credentials, tokens, headers, and local paths"
-                                .to_string(),
-                        ),
-                    ));
-                }
-                assert_safe_payload(nested)?;
-            }
-            Ok(())
-        }
-        serde_json::Value::Array(values) => {
-            for nested in values {
-                assert_safe_payload(nested)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
 }

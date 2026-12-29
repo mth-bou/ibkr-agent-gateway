@@ -4,6 +4,7 @@ use ibkr_agent_gateway::{
     cli::{KillSwitchCommand, commands},
     testing::{
         audit::{AuditEventType, AuditHmacKey, AuditResultStatus, SqliteAuditWriter},
+        auth::{PORTFOLIO_READ, POSITIONS_READ, ScopeSet},
         backend::{FakeBackend, FakeFixtureStore, IbkrBackend},
         domain::*,
         orders::create_order_preview,
@@ -23,12 +24,13 @@ async fn writer() -> Result<SqliteAuditWriter, GatewayError> {
 async fn human_and_json_read_commands_preserve_fixture_data_and_validate_identifiers() -> TestResult
 {
     let backend = fake();
+    let scopes = ScopeSet::read_only([PORTFOLIO_READ, POSITIONS_READ])?;
     for json in [false, true] {
         commands::accounts::list(&backend, json).await?;
         commands::backend::status(&backend, json).await?;
         commands::backend::requirements(&backend, json).await?;
         commands::account::summary(&backend, "DU1234567", json).await?;
-        commands::portfolio::snapshot(&backend, "DU1234567", json).await?;
+        commands::portfolio::snapshot(&backend, "DU1234567", &scopes, json).await?;
         commands::positions::list(&backend, "DU1234567", json).await?;
         commands::orders::list(&backend, "DU1234567", json).await?;
         commands::orders::status(&backend, "DU1234567", "123", json).await?;
@@ -170,15 +172,23 @@ async fn preview_parsing_and_approval_expiry_fail_before_creating_approval_recor
     use commands::orders_preview::{PreviewRequest, preview};
     let audit = writer().await?;
     let backend = fake();
-    let request = |side, quantity, limit_price, currency, enable_preview| PreviewRequest {
-        account: "DU1234567",
-        symbol: "AAPL",
-        side,
-        quantity,
-        limit_price,
-        currency,
-        enable_preview,
-    };
+    let request =
+        |side: &str, quantity: &str, limit_price: &str, currency: &str, enable_preview| {
+            PreviewRequest {
+                account: "DU1234567".into(),
+                symbol: "AAPL".into(),
+                side: side.into(),
+                quantity: quantity.into(),
+                order_type: "limit".into(),
+                limit_price: Some(limit_price.into()),
+                stop_price: None,
+                trailing_amount: None,
+                trailing_percent: None,
+                currency: currency.into(),
+                time_in_force: "day".into(),
+                enable_preview,
+            }
+        };
     for args in [
         request("buy", "1", "100", "USD", false),
         request("buy", "NaN", "100", "USD", true),
@@ -187,12 +197,12 @@ async fn preview_parsing_and_approval_expiry_fail_before_creating_approval_recor
         request("hold", "1", "100", "USD", true),
         request("buy", "0", "100", "USD", true),
     ] {
-        assert!(preview(&audit, &backend, args, true).await.is_err());
+        assert!(preview(&audit, &backend, &args, true).await.is_err());
     }
     preview(
         &audit,
         &backend,
-        request("sell", "1", "100", "USD", true),
+        &request("sell", "1", "100", "USD", true),
         false,
     )
     .await?;
@@ -284,8 +294,11 @@ async fn audit_read_export_and_verification_use_runtime_key_and_reject_external_
         ErrorCode::ConfigInvalid
     );
     let child_db = db.clone();
+    let home = root.clone();
     let verified = tokio::task::spawn_blocking(move || {
         std::process::Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
             .args([
                 "audit",
                 "verify",
@@ -387,7 +400,7 @@ fn sidecar_operator_primitives_validate_identity_pairing_session_and_payload_bin
             json,
         )?;
         commands::sidecar::pairing_create("remote-1", "sidecar-fixture", "operator", -1, json)?;
-        commands::sidecar::pairing_revoke("pairing-fixture", json)?;
+        assert!(commands::sidecar::pairing_revoke("pairing-fixture", json).is_err());
         commands::sidecar::session_create("remote-1", "sidecar-fixture", 0, json)?;
         commands::sidecar::relay_accept(
             "remote-1",

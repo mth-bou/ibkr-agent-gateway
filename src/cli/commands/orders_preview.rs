@@ -2,34 +2,55 @@
 
 use crate::cli::{commands::account::parse_account_id, output::print_output};
 use crate::internal::audit::SqliteAuditWriter;
-use crate::internal::backend::IbkrBackend;
-use crate::internal::config::OrderPreviewConfig;
+use crate::internal::backend::{IbkrBackend, account_context::preview_account_mode};
 use crate::internal::domain::{
-    AccountMode, AssetClass, CurrencyCode, ErrorCode, GatewayError, LocalUserId, Money,
-    OrderContractInput, OrderIntent, OrderIntentId, OrderSide, PreviewOrderType, Quantity,
-    TimeInForce,
+    AssetClass, ErrorCode, GatewayError, LocalUserId, Money, OrderContractInput, OrderIntent,
+    OrderIntentId, Quantity,
 };
-use crate::internal::orders::{build_validated_order, create_order_preview};
-use crate::internal::risk::{RiskDecision, RiskPolicy, validate_order_intent};
-use rust_decimal::Decimal;
-use std::str::FromStr;
+use crate::internal::orders::inputs::{
+    parse_currency, parse_decimal, parse_order_type, parse_side,
+};
+use crate::internal::orders::preview::preview_single;
 use time::OffsetDateTime;
 
 /// CLI request for preview.
-pub struct PreviewRequest<'a> {
+#[derive(Debug, clap::Args)]
+pub struct PreviewRequest {
     /// Account id.
-    pub account: &'a str,
+    #[arg(long)]
+    pub account: String,
     /// Symbol.
-    pub symbol: &'a str,
+    #[arg(long)]
+    pub symbol: String,
     /// Side.
-    pub side: &'a str,
+    #[arg(long)]
+    pub side: String,
     /// Quantity.
-    pub quantity: &'a str,
-    /// Limit price.
-    pub limit_price: &'a str,
+    #[arg(long)]
+    pub quantity: String,
+    /// Order type.
+    #[arg(long, default_value = "limit", value_parser = ["limit", "stop", "stop-limit", "trailing-stop"])]
+    pub order_type: String,
+    /// Limit price for limit and stop-limit orders.
+    #[arg(long)]
+    pub limit_price: Option<String>,
+    /// Trigger price for stop and stop-limit orders.
+    #[arg(long)]
+    pub stop_price: Option<String>,
+    /// Trailing distance in the contract currency.
+    #[arg(long, conflicts_with = "trailing_percent")]
+    pub trailing_amount: Option<String>,
+    /// Trailing distance in percent, strictly between 0 and 100.
+    #[arg(long)]
+    pub trailing_percent: Option<String>,
     /// Currency.
-    pub currency: &'a str,
-    /// Explicit preview enablement.
+    #[arg(long, default_value = "USD")]
+    pub currency: String,
+    /// Broker time in force after submission. Preview expiry is unchanged.
+    #[arg(long, default_value = "day", value_parser = ["day", "gtc"])]
+    pub time_in_force: String,
+    /// Explicitly enable preview for this local command.
+    #[arg(long)]
     pub enable_preview: bool,
 }
 
@@ -37,14 +58,10 @@ pub struct PreviewRequest<'a> {
 pub async fn preview(
     audit_writer: &SqliteAuditWriter,
     backend: &dyn IbkrBackend,
-    request: PreviewRequest<'_>,
+    request: &PreviewRequest,
     json: bool,
 ) -> Result<(), GatewayError> {
-    let config = OrderPreviewConfig {
-        enabled: request.enable_preview,
-        ..OrderPreviewConfig::default()
-    };
-    if !config.enabled {
+    if !request.enable_preview {
         return Err(GatewayError::new(
             ErrorCode::OrderPreviewDisabled,
             "Order preview is disabled by default",
@@ -53,101 +70,51 @@ pub async fn preview(
         ));
     }
 
-    let account_id = parse_account_id(request.account)?;
-    let quantity = parse_decimal(request.quantity, "quantity")?;
-    let limit_price = parse_decimal(request.limit_price, "limit price")?;
-    let Some(currency) = CurrencyCode::new(request.currency) else {
-        return Err(GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Currency must be a three-letter code",
-            false,
-            Some("Use a valid ISO currency code".to_string()),
-        ));
+    let account_id = parse_account_id(&request.account)?;
+    let quantity = parse_decimal(&request.quantity, "quantity")?;
+    let currency = parse_currency(&request.currency)?;
+    let side = parse_side(&request.side)?;
+    let time_in_force = request.time_in_force.parse()?;
+    let order_type = parse_order_type(&request.order_type)?;
+    let price = |value: Option<&str>, label: &str| {
+        value
+            .map(|value| {
+                parse_decimal(value, label).map(|amount| Money {
+                    amount,
+                    currency: currency.clone(),
+                })
+            })
+            .transpose()
     };
-
-    let side = parse_side(request.side)?;
+    let trailing_percent = request
+        .trailing_percent
+        .as_deref()
+        .map(|value| parse_decimal(value, "trailing percent"))
+        .transpose()?;
     let intent = OrderIntent {
         intent_id: OrderIntentId::new(),
-        account_id: account_id.clone(),
-        account_mode: AccountMode::Paper,
+        account_mode: preview_account_mode(backend, &account_id).await?,
+        account_id,
         contract: OrderContractInput::Query {
-            symbol: request.symbol.to_string(),
+            symbol: request.symbol.clone(),
             asset_class: AssetClass::Stock,
             currency: currency.clone(),
             exchange: Some("SMART".to_string()),
         },
         side,
         quantity: Quantity::new(quantity),
-        order_type: PreviewOrderType::Limit,
-        limit_price: Some(Money {
-            amount: limit_price,
-            currency,
-        }),
-        stop_price: None,
-        trailing_amount: None,
-        trailing_percent: None,
-        time_in_force: TimeInForce::Day,
+        order_type,
+        limit_price: price(request.limit_price.as_deref(), "limit price")?,
+        stop_price: price(request.stop_price.as_deref(), "stop price")?,
+        trailing_amount: price(request.trailing_amount.as_deref(), "trailing amount")?,
+        trailing_percent,
+        time_in_force,
         rationale: None,
         created_by: LocalUserId::from_static("local-user"),
         created_at: OffsetDateTime::now_utc(),
     };
 
-    let policy = RiskPolicy {
-        enabled: true,
-        ..RiskPolicy::default()
-    };
-    let decision = validate_order_intent(&intent, &policy)?;
-    let RiskDecision::Allow { warnings } = decision else {
-        return Err(GatewayError::new(
-            ErrorCode::OrderPolicyRefused,
-            "Order preview was refused by deterministic risk policy",
-            false,
-            Some("Inspect risk refusal details".to_string()),
-        ));
-    };
-
-    let contract = backend.resolve_contract(request.symbol).await?;
-    let validated = build_validated_order(
-        &intent,
-        &contract,
-        warnings
-            .into_iter()
-            .map(|warning| warning.message)
-            .collect(),
-        config.preview_expiration_seconds,
-    )?;
-    let preview = create_order_preview(
-        &validated,
-        crate::internal::domain::AuditEventId::new(),
-        None,
-        None,
-    )?;
-    audit_writer
-        .append_order_preview(&preview, &validated)
-        .await?;
-    print_output(json, "order preview created", &preview)
-}
-
-fn parse_decimal(value: &str, label: &str) -> Result<Decimal, GatewayError> {
-    Decimal::from_str(value).map_err(|_| {
-        GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            format!("Invalid decimal {label}"),
-            false,
-            Some(format!("Provide a valid decimal {label}")),
-        )
-    })
-}
-
-fn parse_side(value: &str) -> Result<OrderSide, GatewayError> {
-    match value {
-        "buy" => Ok(OrderSide::Buy),
-        "sell" => Ok(OrderSide::Sell),
-        _ => Err(GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Side must be buy or sell",
-            false,
-            Some("Use --side buy or --side sell".to_string()),
-        )),
-    }
+    let preview = preview_single(backend, audit_writer, &intent).await?;
+    let summary = format!("order preview created ({:?})", preview.account_mode);
+    print_output(json, &summary, &preview)
 }

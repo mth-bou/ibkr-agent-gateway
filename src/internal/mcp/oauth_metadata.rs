@@ -25,14 +25,9 @@ pub fn protected_resource_metadata(config: &RemoteMcpConfig) -> serde_json::Valu
 /// Constructs the RFC 9728 metadata URL from the operator-configured resource.
 /// Request Host and forwarding headers never participate in discovery.
 pub fn protected_resource_metadata_url(config: &RemoteMcpConfig) -> Result<Url, GatewayError> {
-    let resource = config.resource.as_ref().filter(|url| {
-        url.scheme() == "https"
-            && url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-    }).ok_or_else(|| GatewayError::new(
+    let resource = config.resource.as_ref()
+        .filter(|url| crate::internal::config::validation::is_https_endpoint(url))
+        .ok_or_else(|| GatewayError::new(
         ErrorCode::ConfigInvalid,
         "Remote MCP resource must be an absolute HTTPS URL without credentials, query or fragment",
         false,

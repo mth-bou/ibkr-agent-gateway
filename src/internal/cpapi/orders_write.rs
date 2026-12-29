@@ -6,11 +6,8 @@
 //! run end-to-end before any live workflow is enabled.
 
 use super::client::ClientPortalClient;
-use super::live_writer::{
-    build_submit_body, interpret_cancel_response, interpret_submit_response,
-    validate_single_order_target,
-};
-use super::ticket_modify::{block_ticket, modify_ticket, remember_submit};
+use super::live_writer::{build_submit_body, interpret_submit_response};
+use super::ticket_modify::{cancel_ticket, modify_ticket, remember_submit};
 use crate::internal::audit::SqliteAuditWriter;
 use crate::internal::config::PaperTradingConfig;
 use crate::internal::domain::{AccountId, BrokerOrderId, ErrorCode, GatewayError, ValidatedOrder};
@@ -120,8 +117,9 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
         self.validate_account(&order.account_id)?;
         let body = build_submit_body(order, idempotency_key)?;
         let path = ["iserver", "account", order.account_id.as_str(), "orders"];
-        let response: Value = self.client.post_json(&path, &body).await?;
-        let (broker_order_id, broker_status) = interpret_submit_response(&response)?;
+        let response: Value = self.client.post_order(&path, &body).await?;
+        let (broker_order_id, broker_status) =
+            interpret_submit_response(&response, &order.account_id)?;
         remember_submit(
             &self.client,
             self.ticket_store.as_ref(),
@@ -147,24 +145,13 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
             store.ensure_workflow_writes_allowed().await?;
         }
         self.validate_account(account_id)?;
-        validate_single_order_target(broker_order_id)?;
-        let path = [
-            "iserver",
-            "account",
-            account_id.as_str(),
-            "order",
-            broker_order_id.as_str(),
-        ];
-        block_ticket(
+        let (accepted, broker_status) = cancel_ticket(
             &self.client,
             self.ticket_store.as_ref(),
             account_id,
             broker_order_id,
         )
         .await?;
-        let response: Value = self.client.delete_json(&path).await?;
-        let (accepted, broker_status) =
-            interpret_cancel_response(&response, account_id, broker_order_id)?;
         Ok(PaperCancelReceipt {
             broker_order_id: broker_order_id.clone(),
             accepted,

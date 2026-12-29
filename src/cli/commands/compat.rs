@@ -1,6 +1,7 @@
 //! Bounded, read-only deployment diagnostics; never a provider attestation.
 use crate::cli::output::print_output;
 use crate::internal::domain::{ErrorCode, GatewayError};
+use crate::internal::http_body::{BodyError, read_complete};
 use reqwest::{
     Client, Response, StatusCode,
     header::{AUTHORIZATION, HeaderValue},
@@ -40,14 +41,7 @@ fn failure(message: &'static str) -> GatewayError {
 fn secure_url(input: &str) -> Result<Url, GatewayError> {
     Url::parse(input)
         .ok()
-        .filter(|url| {
-            url.scheme() == "https"
-                && url.host_str().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-        })
+        .filter(crate::internal::config::validation::is_https_endpoint)
         .ok_or_else(|| failure("Probe URLs must be HTTPS without credentials, query or fragment"))
 }
 
@@ -93,24 +87,14 @@ fn corrupted_signature(token: &HeaderValue) -> Result<HeaderValue, GatewayError>
     bearer(&invalid)
 }
 
-async fn body(mut response: Response) -> Result<Value, GatewayError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_BODY as u64)
-    {
-        return Err(failure("Probe response exceeded the size limit"));
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+async fn body(response: Response) -> Result<Value, GatewayError> {
+    let bytes = read_complete(response, MAX_BODY)
         .await
-        .map_err(|_| failure("Unable to read probe response"))?
-    {
-        if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
-            return Err(failure("Probe response exceeded the size limit"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+        .map_err(|error| match error {
+            BodyError::Transport(_) => failure("Unable to read probe response"),
+            BodyError::Partial => failure("Probe returned a partial response"),
+            BodyError::TooLarge => failure("Probe response exceeded the size limit"),
+        })?;
     serde_json::from_slice(&bytes).map_err(|_| failure("Probe response was not JSON"))
 }
 
@@ -454,7 +438,7 @@ mod tests {
             }
             let result = match id {
                 1 => {
-                    json!({"protocolVersion":if self.fault == "protocol" { "invalid" } else { PROTOCOL },"capabilities":{"tools":{}},"serverInfo":{"name":"ibkr-agent-gateway","version":"remote-test-version"}})
+                    json!({"protocolVersion":if self.fault == "protocol" { "invalid" } else { PROTOCOL },"capabilities":{"tools":{}},"serverInfo":{"name":if self.fault == "identity" {"other-service"} else {"ibkr-agent-gateway"},"version":if self.fault == "version" { "unsafe version" } else {"remote-test-version"}}})
                 }
                 2 if self.fault == "empty_tools" => json!({"tools":[]}),
                 2 if self.fault == "tools" => {
@@ -547,6 +531,8 @@ mod tests {
             "rpc_missing",
             "rpc_id",
             "protocol",
+            "identity",
+            "version",
             "notification",
             "empty_tools",
             "tools",
@@ -615,6 +601,9 @@ mod tests {
         }
         assert!(bearer(&"x".repeat(16_385)).is_err());
         assert!(bearer(SECRET)?.is_sensitive());
+        for malformed in ["no.jwt", "a..b", "a.b.", "a.b.c?", "a.b.c.d"] {
+            assert!(corrupted_signature(&bearer(malformed)?).is_err());
+        }
         Ok(())
     }
 
@@ -626,40 +615,40 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; MAX_BODY + 1]))
             .mount(&server)
             .await;
-        assert!(
-            body(Client::new().get(server.uri()).send().await?)
-                .await
-                .is_err()
+        let client = probe_client().https_only(false).build()?;
+        assert!(body(client.get(server.uri()).send().await?).await.is_err());
+        let fragment = axum::http::Response::builder()
+            .status(200)
+            .header("content-range", "bytes 0-1/200")
+            .body(b"{}".to_vec())?;
+        assert!(body(fragment.into()).await.is_err());
+        let oversized = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            MAX_BODY + 1,
+            "x".repeat(MAX_BODY + 1)
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let task = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await?;
-            if socket.read(&mut [0; 4096]).await? == 0 {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
-            }
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-                )
-                .await?;
-            socket
-                .write_all(format!("{:x}\r\n", MAX_BODY + 1).as_bytes())
-                .await?;
-            socket.write_all(&vec![b'x'; MAX_BODY + 1]).await?;
-            socket.write_all(b"\r\n0\r\n\r\n").await?;
-            Ok::<_, std::io::Error>(())
-        });
-        let response = Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(3))
-            .build()?
-            .get(format!("http://{address}"))
-            .send()
-            .await?;
-        assert!(response.content_length().is_none());
-        assert!(body(response).await.is_err());
-        task.await??;
+        let truncated =
+            "HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: close\r\n\r\nprivate-value";
+        for (frame, message) in [
+            (oversized, "size limit"),
+            (truncated.to_string(), "Unable to read"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let task = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await?;
+                assert_ne!(socket.read(&mut [0; 4096]).await?, 0);
+                socket.write_all(frame.as_bytes()).await
+            });
+            let response = client.get(format!("http://{address}")).send().await?;
+            let error = body(response)
+                .await
+                .err()
+                .ok_or("invalid probe response accepted")?;
+            task.await??;
+            assert!(error.message.contains(message), "{}", error.message);
+            assert!(!error.message.contains("private-value"));
+        }
         Ok(())
     }
 

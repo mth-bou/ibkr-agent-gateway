@@ -1,7 +1,10 @@
 //! Group order writer boundaries.
 
 use super::{IdempotencyKey, LiveOrderWriter};
-use crate::internal::domain::{BrokerOrderId, ErrorCode, GatewayError, ValidatedOrderGroup};
+use crate::internal::domain::{
+    BrokerOrderId, ErrorCode, GatewayError, OrderGroupLifecycle, OrderGroupStatus,
+    ValidatedOrderGroup,
+};
 use async_trait::async_trait;
 
 /// Receipt returned by a grouped order writer.
@@ -9,6 +12,28 @@ use async_trait::async_trait;
 pub struct GroupSubmitReceipt {
     /// Broker order ids, one per bracket leg.
     pub broker_order_ids: Vec<BrokerOrderId>,
+}
+
+impl GroupSubmitReceipt {
+    pub(super) fn into_lifecycle(
+        self,
+        group: ValidatedOrderGroup,
+    ) -> Result<OrderGroupLifecycle, GatewayError> {
+        if !OrderGroupLifecycle::valid_leg_ids(&self.broker_order_ids) {
+            return Err(GatewayError::new(
+                ErrorCode::BrokerResponseInvalid,
+                "Bracket receipt requires three distinct broker order ids",
+                false,
+                Some("Reconcile all three legs before retrying".into()),
+            ));
+        }
+        Ok(OrderGroupLifecycle {
+            group_id: group.group_id,
+            account_id: group.account_id,
+            broker_order_ids: self.broker_order_ids,
+            status: OrderGroupStatus::Submitted,
+        })
+    }
 }
 
 /// Paper group writer boundary.
@@ -25,6 +50,11 @@ pub trait PaperOrderGroupWriter: Send + Sync {
 /// Live group writer boundary.
 #[async_trait]
 pub trait LiveOrderGroupWriter: Send + Sync {
+    /// True for adapters that simulate writes without submitting requests to the broker.
+    fn is_simulation(&self) -> bool {
+        false
+    }
+
     /// Submits a validated live order group.
     async fn submit_live_group(
         &self,
@@ -60,27 +90,25 @@ pub struct LocalCandidateLiveGroupWriter;
 
 #[async_trait]
 impl LiveOrderGroupWriter for LocalCandidateLiveGroupWriter {
+    fn is_simulation(&self) -> bool {
+        true
+    }
+
     async fn submit_live_group(
         &self,
         _group: &ValidatedOrderGroup,
         idempotency_key: &IdempotencyKey,
     ) -> Result<GroupSubmitReceipt, GatewayError> {
-        Ok(GroupSubmitReceipt {
-            broker_order_ids: vec![
-                BrokerOrderId::new(format!("live-bracket-{}-parent", idempotency_key.as_str()))
-                    .ok_or_else(local_candidate_error)?,
-                BrokerOrderId::new(format!(
-                    "live-bracket-{}-take-profit",
+        let broker_order_ids = ["parent", "take-profit", "stop-loss"]
+            .into_iter()
+            .map(|leg| {
+                super::live_writer::local_candidate_id(format!(
+                    "live-bracket-{}-{leg}",
                     idempotency_key.as_str()
                 ))
-                .ok_or_else(local_candidate_error)?,
-                BrokerOrderId::new(format!(
-                    "live-bracket-{}-stop-loss",
-                    idempotency_key.as_str()
-                ))
-                .ok_or_else(local_candidate_error)?,
-            ],
-        })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(GroupSubmitReceipt { broker_order_ids })
     }
 }
 
@@ -103,6 +131,10 @@ impl<'a> SequentialLiveOrderGroupWriter<'a> {
 
 #[async_trait]
 impl LiveOrderGroupWriter for SequentialLiveOrderGroupWriter<'_> {
+    fn is_simulation(&self) -> bool {
+        self.writer.is_simulation()
+    }
+
     async fn submit_live_group(
         &self,
         group: &ValidatedOrderGroup,
@@ -110,13 +142,4 @@ impl LiveOrderGroupWriter for SequentialLiveOrderGroupWriter<'_> {
     ) -> Result<GroupSubmitReceipt, GatewayError> {
         self.writer.submit_live_group(group, idempotency_key).await
     }
-}
-
-fn local_candidate_error() -> GatewayError {
-    GatewayError::new(
-        ErrorCode::OrderValidationFailed,
-        "Local candidate group writer could not synthesize broker ids",
-        false,
-        Some("Use a non-empty idempotency key".to_string()),
-    )
 }
