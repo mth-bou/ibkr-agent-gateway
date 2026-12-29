@@ -2,9 +2,10 @@
 mod changes;
 mod rebalance;
 
+use super::contract_schema;
 use crate::internal::{
     backend::IbkrBackend,
-    cpapi::mapper::wire_id,
+    cpapi::{ClientPortalClient, mapper::wire_id},
     domain::{AccountId, CurrencyCode, ErrorCode, GatewayError},
     mcp::schemas::{object_schema, object_schema_with_optional},
 };
@@ -77,10 +78,6 @@ pub(crate) async fn execute(
         }
         _ => Err(invalid("Unknown portfolio analysis")),
     }
-}
-
-fn contract_schema() -> Value {
-    json!({"type":"string","pattern":"^[1-9][0-9]{0,18}$"})
 }
 
 fn percentage_schema() -> Value {
@@ -170,9 +167,7 @@ fn label(value: &Value) -> Option<String> {
 }
 
 fn contract(value: &Value) -> Option<String> {
-    wire_id(value).filter(|id| {
-        id.len() <= 19 && !id.starts_with('0') && id.bytes().all(|c| c.is_ascii_digit())
-    })
+    wire_id(value).filter(|id| ClientPortalClient::valid_conid(id))
 }
 
 fn decimal(value: &Value) -> Option<Decimal> {

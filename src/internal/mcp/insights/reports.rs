@@ -1,4 +1,5 @@
 //! Bounded, account-bound read reports. Never relay an arbitrary broker response.
+use super::contract_schema;
 use crate::internal::{
     backend::IbkrBackend,
     cpapi::{
@@ -64,10 +65,6 @@ pub(crate) fn schema(name: &str) -> Value {
         }
         _ => Value::Bool(false),
     }
-}
-
-fn contract_schema() -> Value {
-    json!({"type":"string","pattern":"^[1-9][0-9]{0,17}$"})
 }
 
 fn unavailable() -> GatewayError {

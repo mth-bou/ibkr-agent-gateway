@@ -24,7 +24,7 @@ const PARALLEL_READS: usize = 4;
 type Result<T> = std::result::Result<T, GatewayError>;
 
 pub(crate) fn schema(name: &str) -> Value {
-    let contract = json!({"type":"string","pattern":"^[1-9][0-9]{0,17}$"});
+    let contract = super::contract_schema();
     let decimal = json!({"type":"string","maxLength":28,"pattern":r"^[0-9]+(\.[0-9]+)?$"});
     let collection = |key: &str, item: Value| {
         let mut input = object_schema(&[key]);

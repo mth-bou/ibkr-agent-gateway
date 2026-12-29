@@ -160,6 +160,10 @@ pub(crate) fn find(name: &str) -> Option<&'static Insight> {
     TOOLS.iter().find(|t| t.name == name)
 }
 
+fn contract_schema() -> Value {
+    json!({"type":"string","pattern":"^[1-9][0-9]{0,17}$"})
+}
+
 pub(crate) fn schemas() -> impl Iterator<Item = ToolSchema> {
     TOOLS.iter().map(|t| {
         let input_schema = match t.handler {
@@ -168,8 +172,7 @@ pub(crate) fn schemas() -> impl Iterator<Item = ToolSchema> {
             Handler::Market => market::schema(t.name),
             Handler::Calendar => {
                 let mut input = object_schema(&["contract_id"]);
-                input["properties"]["contract_id"] =
-                    json!({"type":"string","pattern":"^[1-9][0-9]{0,17}$"});
+                input["properties"]["contract_id"] = contract_schema();
                 input
             }
             Handler::Impact => object_schema(&["account_id", "preview_id"]),

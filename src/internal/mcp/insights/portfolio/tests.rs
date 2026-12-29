@@ -63,6 +63,7 @@ fn exposure_keeps_currency_buckets_separate_and_counts_shorts_by_magnitude() -> 
 fn never_returns_partial_exposure_for_unknown_or_inconsistent_rows() {
     for (key, value) in [
         ("conid", json!(0)),
+        ("conid", json!("1234567890123456789")),
         ("acctId", json!("different")),
         ("currency", json!("?")),
         ("position", Value::Null),
