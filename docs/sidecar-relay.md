@@ -24,10 +24,10 @@ host. A missing session returns `BROKER_SESSION_REQUIRED`.
 
 Copy the examples under `config/` to private, operator-owned paths.
 
-- [Relay server settings](https://github.com/mth-bou/ibkr-agent-gateway/blob/v0.6.0/config/relay-server.example.yaml)
+- [Relay server settings](https://github.com/mth-bou/ibkr-agent-gateway/blob/v0.7.0/config/relay-server.example.yaml)
   define a persistent SQLite pairing and audit database, loopback listener,
   identity, credential sources and capacity limits.
-- [Local daemon settings](https://github.com/mth-bou/ibkr-agent-gateway/blob/v0.6.0/config/sidecar-daemon.example.yaml)
+- [Local daemon settings](https://github.com/mth-bou/ibkr-agent-gateway/blob/v0.7.0/config/sidecar-daemon.example.yaml)
   define the relay URL, matching identity and local Client Portal endpoint.
   Keep `verify_broker_tls: true`. For a private broker CA, set
   [`IBKR_CPAPI_LOCAL_CA_FILE`](ibkr-client-portal-gateway.md) on the daemon host.

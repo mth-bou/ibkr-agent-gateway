@@ -16,28 +16,24 @@ No IBKR account is required.
 
 ## Quick start
 
-### Offline demo from source
+### Offline demo
 
-Clone or download this revision. From the repository root, use Rust 1.94.1
-and Cargo to install the CLI and create a local profile.
+Use Rust 1.94.1 and Cargo to install the CLI and create a local profile.
+For an existing installation, follow the [v0.6.0 upgrade steps](docs/getting-started-local.md#upgrading-from-v060)
+before running any commands.
 
 ```bash
-cargo install --locked --path .
+cargo install --locked ibkr-agent-gateway --version 0.7.0
 ibkr-agent init --non-interactive
 ibkr-agent doctor
 ```
 
+To build from source, replace the first command with
+`cargo install --locked --path .` from the repository root.
+
 `init` creates `~/.ibkr-agent/` and refuses to overwrite an existing directory.
 `doctor` should report simulated broker data, available accounts and
 **19 local MCP tools**. [Connect your client](#connect-an-agent) to try them.
-
-### Published CLI v0.6.0
-
-The [v0.6.0 release](https://github.com/mth-bou/ibkr-agent-gateway/blob/v0.6.0/docs/getting-started-local.md)
-predates `init`, `doctor` and the embedded demo. To use that version instead,
-run `cargo install --locked ibkr-agent-gateway --version 0.6.0` and check the
-binary with `ibkr-agent health --json`. See [upgrading from v0.6.0](docs/getting-started-local.md#upgrading-from-v060)
-before moving an existing installation to this checkout.
 
 ## Connect an agent
 

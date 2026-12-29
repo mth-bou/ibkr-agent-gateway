@@ -6,16 +6,17 @@ The MCP client handles model selection and provider sign-in. The gateway runs
 as a local process over stdio. The offline demo needs no IBKR account, LLM
 key in the gateway or OAuth service.
 
-Use Rust 1.94.1 and Cargo from the root of this checkout. The published
-[v0.6.0 CLI](https://github.com/mth-bou/ibkr-agent-gateway/blob/v0.6.0/docs/getting-started-local.md)
-predates `init`, `doctor` and the embedded sample data. Existing installations
-should follow the [upgrade steps](#upgrading-from-v060) first.
+Use Rust 1.94.1 and Cargo. For an existing installation, follow the
+[upgrade steps](#upgrading-from-v060) first.
 
 ```bash
-cargo install --locked --path .
+cargo install --locked ibkr-agent-gateway --version 0.7.0
 ibkr-agent init --non-interactive
 ibkr-agent doctor
 ```
+
+To build from source, replace the first command with
+`cargo install --locked --path .` from the repository root.
 
 `init` creates a new private directory at `~/.ibkr-agent/`. It refuses to
 overwrite an existing profile. Expect `doctor` to report simulated data,
@@ -93,7 +94,7 @@ separate setup. The Client Portal paper profile can send paper orders.
 
 1. Stop older writers. [Back up the workflow database](package-operations.md)
    and preserve its original audit key and configuration.
-2. Install this checkout with the command above. Keep the existing profile
+2. Run only the installation command above. Keep the existing profile
    and database together. Running `init` creates independent state.
 3. Review stdio permissions. Without `--config`, stdio now defaults to
    portfolio reads. Existing `auth.enabled_scopes` lists retain their grants.
