@@ -745,3 +745,49 @@ async fn upgrade_removes_only_paper_tracking_and_keeps_replay_evidence()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn standalone_consumption_preserves_metadata_and_cannot_steal_a_reservation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::approval::ApprovalService;
+    let writer =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let mut approval = ApprovalService::default().create_approval(
+        OrderPreviewId::new(),
+        AccountId::from_static("DU1234567"),
+        LocalUserId::from_static("operator"),
+        300,
+    );
+    assert!(writer.mark_approval_consumed(&approval).await.is_err());
+    writer.append_approval(&approval).await?;
+    let mut wrong = approval.clone();
+    wrong.account_id = AccountId::from_static("DU7654321");
+    assert!(writer.mark_approval_consumed(&wrong).await.is_err());
+    wrong = approval.clone();
+    wrong.preview_id = OrderPreviewId::new();
+    assert!(writer.mark_approval_consumed(&wrong).await.is_err());
+    let key = IdempotencyKey::new("standalone")?;
+    writer
+        .insert_order_pending_with_approvals(&key, "request", None, std::slice::from_ref(&approval))
+        .await?;
+    assert_eq!(
+        writer
+            .mark_approval_consumed(&approval)
+            .await
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::ApprovalConsumed)
+    );
+    assert_eq!(writer.reserved_approvals(&key).await?, [approval.clone()]);
+    writer.delete_order_pending(&key, "request").await?;
+    let mut stale = approval.clone();
+    stale.approved_by = LocalUserId::from_static("untrusted");
+    writer.mark_approval_consumed(&stale).await?;
+    writer.mark_approval_consumed(&approval).await?;
+    approval.status = ApprovalStatus::Consumed;
+    assert_eq!(
+        writer.load_approval(&approval.approval_id).await?,
+        Some(approval)
+    );
+    Ok(())
+}

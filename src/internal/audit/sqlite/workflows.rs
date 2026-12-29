@@ -661,7 +661,7 @@ fn retired_key() -> GatewayError {
     )
 }
 
-fn approval_reservation_error() -> GatewayError {
+pub(super) fn approval_reservation_error() -> GatewayError {
     GatewayError::new(
         ErrorCode::ApprovalConsumed,
         "Approval is expired, consumed, or reserved by another workflow",

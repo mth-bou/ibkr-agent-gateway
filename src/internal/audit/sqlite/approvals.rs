@@ -4,7 +4,7 @@ use super::{
     AuditContext, OrderGroupRecord, OrderPreviewRecord, SqliteAuditWriter, approval_status_name,
     deserialize_audit_payload, serialize_audit_payload,
 };
-use crate::internal::approval::{ApprovalRecord, ApprovalStatus};
+use crate::internal::approval::ApprovalRecord;
 use crate::internal::domain::{
     AccountMode, BracketOrderPreview, CurrencyCode, ErrorCode, GatewayError, Money, OrderPreview,
     OrderPreviewId, ValidatedOrder, ValidatedOrderGroup,
@@ -227,21 +227,34 @@ impl SqliteAuditWriter {
         deserialize_audit_payload(&payload_json, "approval record", "approval").map(Some)
     }
 
-    /// Marks an approval as consumed after a successful submit.
+    /// Marks a standalone approval as consumed after a successful submit.
+    ///
+    /// Repeating the same acknowledgement is safe. Reserved approvals must be
+    /// consumed in the workflow transaction that stores the broker receipt.
     pub async fn mark_approval_consumed(
         &self,
         approval: &ApprovalRecord,
     ) -> Result<(), GatewayError> {
-        let mut consumed = approval.clone();
-        consumed.status = ApprovalStatus::Consumed;
-        let payload = serialize_audit_payload(&consumed, "serialize consumed approval record")?;
-        query("UPDATE approval_records SET status = ?1, payload_json = ?2 WHERE approval_id = ?3")
-            .bind(approval_status_name(consumed.status))
-            .bind(payload)
-            .bind(consumed.approval_id.as_uuid().to_string())
-            .execute(&self.pool)
-            .await
-            .audit_context("mark approval consumed")?;
+        let account_hash = self
+            .audit_hmac_key
+            .compute_account_id_hash(approval.account_id.as_str())?;
+        let updated = query(
+            "UPDATE approval_records
+             SET status = 'consumed', payload_json = json_set(payload_json, '$.status', 'consumed')
+             WHERE approval_id = ?1 AND preview_id = ?2 AND account_id_hash = ?3
+               AND (status = 'consumed' OR
+                    (status = 'approved' AND NOT EXISTS
+                       (SELECT 1 FROM approval_reservations WHERE approval_id = ?1)))",
+        )
+        .bind(approval.approval_id.as_uuid().to_string())
+        .bind(approval.preview_id.as_uuid().to_string())
+        .bind(account_hash.as_str())
+        .execute(&self.pool)
+        .await
+        .audit_context("mark approval consumed")?;
+        if updated.rows_affected() != 1 {
+            return Err(super::workflows::approval_reservation_error());
+        }
         Ok(())
     }
 }
