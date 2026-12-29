@@ -56,15 +56,20 @@ impl AuditHmacKey {
 
     /// Computes the HMAC-SHA256 of `account_id` under this key.
     pub fn compute_account_id_hash(&self, account_id: &str) -> Result<AccountIdHash, GatewayError> {
-        let hex = hmac_sha256_hex(&self.0, account_id.as_bytes()).map_err(|_| {
+        self.sign(account_id.as_bytes())
+            .map(AccountIdHash::from_hash)
+    }
+
+    /// The same key authenticates redacted account references and audit links.
+    pub(super) fn sign(&self, value: &[u8]) -> Result<String, GatewayError> {
+        hmac_sha256_hex(&self.0, value).map_err(|_| {
             GatewayError::new(
                 ErrorCode::AuditWriteFailed,
-                "Failed to compute audit HMAC over account identifier",
+                "Failed to compute audit HMAC",
                 true,
-                Some("Retry the operation".to_string()),
+                Some("Check the configured audit key".to_string()),
             )
-        })?;
-        Ok(AccountIdHash::from_hash(hex))
+        })
     }
 
     /// Returns the raw key bytes. Intentionally `pub(crate)`: only the audit
@@ -106,84 +111,67 @@ mod tests {
     use super::{AuditHmacKey, MIN_AUDIT_HMAC_KEY_BYTES};
     use crate::internal::domain::ErrorCode;
 
-    fn sample_key() -> AuditHmacKey {
-        let Ok(key) = AuditHmacKey::new(vec![0x42_u8; MIN_AUDIT_HMAC_KEY_BYTES]) else {
-            unreachable!("32-byte literal key should construct");
-        };
-        key
+    use super::GatewayError;
+
+    fn sample_key() -> Result<AuditHmacKey, GatewayError> {
+        AuditHmacKey::new(vec![0x42_u8; MIN_AUDIT_HMAC_KEY_BYTES])
     }
 
     #[test]
     fn rejects_keys_shorter_than_minimum() {
-        let Err(error) = AuditHmacKey::new(vec![0_u8; MIN_AUDIT_HMAC_KEY_BYTES - 1]) else {
-            unreachable!("31-byte key should be rejected");
-        };
-        assert_eq!(error.code, ErrorCode::ConfigInvalid);
+        for len in [0, 1, MIN_AUDIT_HMAC_KEY_BYTES - 1] {
+            let result = AuditHmacKey::new(vec![0_u8; len]);
+            assert!(matches!(result, Err(error) if error.code == ErrorCode::ConfigInvalid));
+        }
     }
 
     #[test]
-    fn accepts_minimum_length_keys() {
-        let key = AuditHmacKey::new(vec![0_u8; MIN_AUDIT_HMAC_KEY_BYTES]);
-        assert!(key.is_ok());
+    fn accepts_minimum_length_keys() -> Result<(), GatewayError> {
+        assert_eq!(sample_key()?.as_bytes().len(), MIN_AUDIT_HMAC_KEY_BYTES);
+        Ok(())
     }
 
     #[test]
-    fn hash_is_deterministic_for_same_key_and_input() {
-        let key = sample_key();
-        let Ok(first) = key.compute_account_id_hash("DU1234567") else {
-            unreachable!("hash must succeed");
-        };
-        let Ok(second) = key.compute_account_id_hash("DU1234567") else {
-            unreachable!("hash must succeed");
-        };
-        assert_eq!(first.as_str(), second.as_str());
+    fn hash_is_deterministic_for_same_key_and_input() -> Result<(), GatewayError> {
+        let key = sample_key()?;
+        let first = key.compute_account_id_hash("DU1234567")?;
+        assert_eq!(first, key.compute_account_id_hash("DU1234567")?);
+        assert_ne!(first, key.compute_account_id_hash("DU1234568")?);
+        Ok(())
     }
 
     #[test]
-    fn different_keys_produce_different_hashes() {
-        let Ok(key_a) = AuditHmacKey::new(vec![0xAA_u8; MIN_AUDIT_HMAC_KEY_BYTES]) else {
-            unreachable!("key A should construct");
-        };
-        let Ok(key_b) = AuditHmacKey::new(vec![0xBB_u8; MIN_AUDIT_HMAC_KEY_BYTES]) else {
-            unreachable!("key B should construct");
-        };
-        let Ok(hash_a) = key_a.compute_account_id_hash("DU1234567") else {
-            unreachable!("hash A must succeed");
-        };
-        let Ok(hash_b) = key_b.compute_account_id_hash("DU1234567") else {
-            unreachable!("hash B must succeed");
-        };
-        assert_ne!(hash_a.as_str(), hash_b.as_str());
+    fn different_keys_produce_different_hashes() -> Result<(), GatewayError> {
+        let other = AuditHmacKey::new(vec![0xBB_u8; MIN_AUDIT_HMAC_KEY_BYTES])?;
+        assert_ne!(
+            sample_key()?.compute_account_id_hash("DU1234567")?,
+            other.compute_account_id_hash("DU1234567")?
+        );
+        Ok(())
     }
 
     #[test]
-    fn hash_does_not_leak_raw_account_id() {
-        let key = sample_key();
-        let Ok(hash) = key.compute_account_id_hash("DU1234567") else {
-            unreachable!("hash must succeed");
-        };
+    fn hash_does_not_leak_raw_account_id() -> Result<(), GatewayError> {
+        let hash = sample_key()?.compute_account_id_hash("DU1234567")?;
         assert!(!hash.as_str().contains("DU1234567"));
         assert!(!hash.as_str().contains("fixture-hmac"));
         assert_eq!(hash.as_str().len(), 64);
         assert!(hash.as_str().chars().all(|c| c.is_ascii_hexdigit()));
+        Ok(())
     }
 
     #[test]
-    fn ephemeral_keys_are_distinct() {
-        let Ok(first) = AuditHmacKey::ephemeral() else {
-            unreachable!("ephemeral key must generate");
-        };
-        let Ok(second) = AuditHmacKey::ephemeral() else {
-            unreachable!("ephemeral key must generate");
-        };
-        assert_ne!(first, second);
+    fn ephemeral_keys_are_distinct() -> Result<(), GatewayError> {
+        assert_ne!(AuditHmacKey::ephemeral()?, AuditHmacKey::ephemeral()?);
+        Ok(())
     }
 
     #[test]
-    fn debug_does_not_expose_key_material() {
-        let key = sample_key();
+    fn debug_does_not_expose_key_material() -> Result<(), GatewayError> {
+        let key = sample_key()?;
         let rendered = format!("{key:?}");
         assert!(!rendered.contains("66")); // 0x42 = 66 decimal
         assert!(!rendered.contains("42"));
+        Ok(())
     }
 }

@@ -9,7 +9,7 @@ mod workflows;
 
 use super::account_hash::AuditHmacKey;
 use super::query::{AuditChainVerifyReport, AuditTail, AuditTailRecord, AuditTailRequest};
-use super::redaction::{hmac_sha256_hex, scrub_audit_metadata, sha256_hex};
+use super::redaction::{scrub_audit_metadata, sha256_hex};
 use super::{
     event::AuditEvent,
     export::{AuditExport, export_audit_tail_jsonl},
@@ -493,19 +493,7 @@ fn compute_chain_hash(
 ) -> Result<String, GatewayError> {
     let payload_digest = sha256_hex(payload_json.as_bytes());
     let material = format!("{prev_chain_hash}:{event_id}:{payload_digest}");
-    hmac_sha256_hex(key.as_bytes(), material.as_bytes()).map_err(|err| {
-        error!(
-            target: "audit",
-            error = %err,
-            "failed to compute audit chain hash"
-        );
-        GatewayError::new(
-            ErrorCode::AuditWriteFailed,
-            "Failed to compute audit chain hash",
-            true,
-            Some("Retry the audit write".to_string()),
-        )
-    })
+    key.sign(material.as_bytes())
 }
 
 /// Returns a clone of `event` with sensitive metadata keys redacted in place
