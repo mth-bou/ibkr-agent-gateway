@@ -311,3 +311,108 @@ async fn refused_dispatch_releases_local_approval_and_budget_slot() -> TestResul
     assert_eq!(store.len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn explicit_contract_ids_preserve_limits_across_resolution() -> TestResult {
+    use ibkr_agent_gateway::{
+        orders::{
+            LocalUserId, OrderContractInput, OrderIntent, PreviewOrderType, RiskDecision,
+            RiskPolicy, build_validated_order, validate_order_intent,
+        },
+        testing::{
+            backend::{FakeBackend, FakeFixtureStore, IbkrBackend},
+            domain::AccountMode,
+        },
+    };
+    let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi"));
+    let order = live::validated_order(live::account_id())?;
+    let mut intent = OrderIntent {
+        intent_id: order.intent_id,
+        account_id: order.account_id,
+        account_mode: AccountMode::Live,
+        contract: OrderContractInput::ContractId {
+            contract_id: order.contract_id.clone(),
+        },
+        side: order.side,
+        quantity: order.quantity,
+        order_type: PreviewOrderType::Stop,
+        limit_price: None,
+        stop_price: order.limit_price,
+        trailing_amount: None,
+        trailing_percent: None,
+        time_in_force: order.time_in_force,
+        rationale: None,
+        created_by: LocalUserId::from_static("operator"),
+        created_at: time::OffsetDateTime::now_utc(),
+    };
+    let policy = RiskPolicy {
+        enabled: true,
+        allowed_account_modes: vec![AccountMode::Live],
+        max_notional: intent.stop_price.clone(),
+        ..RiskPolicy::default()
+    };
+    assert!(
+        matches!(validate_order_intent(&intent,&policy)?,RiskDecision::Refuse {refusals}
+        if refusals.iter().any(|r| r.code=="ORDER_NOTIONAL_UNAVAILABLE"))
+    );
+    intent.order_type = PreviewOrderType::StopLimit;
+    intent.limit_price = intent.stop_price.clone();
+    assert!(matches!(
+        validate_order_intent(&intent, &policy)?,
+        RiskDecision::Allow { .. }
+    ));
+    let other = backend.resolve_contract("8314").await?;
+    assert_eq!(
+        build_validated_order(&intent, &other, vec![], 60)
+            .err()
+            .map(|error| error.code),
+        Some(ErrorCode::OrderValidationFailed)
+    );
+    let matching = backend.resolve_contract(order.contract_id.as_str()).await?;
+    let verified = build_validated_order(&intent, &matching, vec![], 60)?;
+    assert_eq!(verified.contract_id, order.contract_id);
+    assert_eq!(verified.limit_price, policy.max_notional);
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_capacity_refusals_never_evict_a_usable_approval_receipt() -> TestResult {
+    use ibkr_agent_gateway::orders::{IdempotencyKey, RefusingLiveWriter};
+    let registry = live::live_policy_registry()?;
+    let request = live::live_submit_request()?;
+    let mut store = IdempotencyStore::bounded(0, time::Duration::minutes(1));
+    let refused = submit_live_order(
+        request.clone(),
+        &LocalCandidateLiveWriter,
+        &registry,
+        &mut store,
+    )
+    .await;
+    assert_eq!(
+        refused.err().map(|error| error.code),
+        Some(ErrorCode::PaperIdempotencyConflict)
+    );
+    assert!(store.is_empty());
+
+    let mut store = IdempotencyStore::bounded(1, time::Duration::minutes(1));
+    let marker = IdempotencyKey::new("standalone")?;
+    store.record_or_replay(marker.clone(), "marker")?;
+    let submitted = submit_live_order(
+        request.clone(),
+        &LocalCandidateLiveWriter,
+        &registry,
+        &mut store,
+    )
+    .await?;
+    assert_eq!(store.len(), 1);
+    let late_marker = store.record_or_replay(marker, "marker");
+    assert_eq!(
+        late_marker.err().map(|error| error.code),
+        Some(ErrorCode::PaperIdempotencyConflict)
+    );
+    assert_eq!(
+        submit_live_order(request, &RefusingLiveWriter, &registry, &mut store).await?,
+        submitted
+    );
+    Ok(())
+}

@@ -235,3 +235,96 @@ async fn contradictory_acknowledgements_cannot_confirm_writes() -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn open_order_does_not_confirm_a_modification_or_cancellation() -> TestResult {
+    use ibkr_agent_gateway::testing::{
+        approval::ApprovalPurpose,
+        audit::{AuditHmacKey, SqliteAuditWriter},
+        orders::{
+            IdempotencyStore, LiveCancelRequest, LiveModifyRequest, cancel_live_order,
+            modify_live_order,
+        },
+    };
+    use std::sync::Arc;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/iserver/account/U1234567/orders"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"order_id":"23","order_status":"Submitted"}])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    for verb in ["POST", "DELETE"] {
+        Mock::given(method(verb))
+            .and(path("/iserver/account/U1234567/order/23"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"order_id":"23","order_status":"Open"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let db =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let writer = ClientPortalLiveWriter::new(client(&server)?).with_ticket_store(db);
+    let submit = live::live_submit_request()?;
+    let broker_order_id = writer
+        .submit_live(&submit.order, &submit.idempotency_key)
+        .await?
+        .broker_order_id;
+    let cancel = LiveCancelRequest {
+        account_id: submit.order.account_id.clone(),
+        broker_order_id: broker_order_id.clone(),
+        idempotency_key: IdempotencyKey::new("cancel")?,
+        live_config: submit.live_config.clone(),
+        live_scope_granted: true,
+        kill_switch: submit.kill_switch.clone(),
+        audit_available: true,
+        migration_checklist: submit.migration_checklist.clone(),
+    };
+    let mut replacement = live::live_submit_request()?;
+    replacement.approval.purpose = ApprovalPurpose::LiveModify(broker_order_id.clone());
+    let changes = quantity_change();
+    replacement.order.quantity = changes.quantity.clone().ok_or("quantity")?;
+    let mut modify = LiveModifyRequest {
+        account_id: replacement.order.account_id.clone(),
+        broker_order_id,
+        idempotency_key: IdempotencyKey::new("modify")?,
+        changes,
+        approved_order: replacement.order,
+        approval: replacement.approval,
+        live_config: replacement.live_config,
+        live_scope_granted: true,
+        kill_switch: replacement.kill_switch,
+        audit_available: true,
+        live_limit_context: replacement.live_limit_context,
+        migration_checklist: replacement.migration_checklist,
+    };
+    let registry = live::live_policy_registry()?;
+    let mut store = IdempotencyStore::default();
+    for code in [
+        ErrorCode::BrokerResponseInvalid,
+        ErrorCode::PaperIdempotencyConflict,
+    ] {
+        let result = modify_live_order(modify.clone(), &writer, &registry, &mut store).await;
+        assert_eq!(result.err().map(|error| error.code), Some(code));
+    }
+    modify.idempotency_key = IdempotencyKey::new("another-modify")?;
+    let result = modify_live_order(modify, &writer, &registry, &mut store).await;
+    assert_eq!(
+        result.err().map(|error| error.code),
+        Some(ErrorCode::ApprovalConsumed)
+    );
+    for code in [
+        ErrorCode::BrokerResponseInvalid,
+        ErrorCode::PaperIdempotencyConflict,
+    ] {
+        let result = cancel_live_order(cancel.clone(), &writer, &mut store).await;
+        assert_eq!(result.err().map(|error| error.code), Some(code));
+    }
+    Ok(())
+}
