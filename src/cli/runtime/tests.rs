@@ -267,9 +267,9 @@ fn cli_audit_retention_config_rejects_short_live_retention()
     }
     .audit_retention_config();
 
-    let Err(error) = validate_audit_retention_config(&config, true) else {
-        return Err("short live retention should be rejected".into());
-    };
+    let error = validate_audit_retention_config(&config, true)
+        .err()
+        .ok_or("short live retention should be rejected")?;
 
     assert_eq!(error.code, ErrorCode::AuditWriteFailed);
     Ok(())
@@ -335,7 +335,7 @@ fn configuration_errors_do_not_echo_paths_or_untrusted_values()
 }
 
 #[test]
-fn cli_config_rejects_unknown_safety_fields() -> Result<(), Box<dyn std::error::Error>> {
+fn cli_config_rejects_unknown_safety_fields() {
     let yaml = r#"
 broker:
   backend: fake
@@ -354,19 +354,16 @@ safety:
         .build()
         .and_then(config::Config::try_deserialize::<CliConfigFile>);
 
-    if parsed.is_ok() {
-        return Err("unknown safety fields should be rejected".into());
-    }
-    Ok(())
+    assert!(parsed.is_err());
 }
 
 #[test]
 fn cli_sidecar_config_file_rejects_safety_flag_without_enabled_sidecar()
 -> Result<(), Box<dyn std::error::Error>> {
     let config = SidecarConfigFile::default().into_sidecar_config()?;
-    let Err(error) = validate_sidecar_config(&config, true, true) else {
-        return Err("safety.sidecar_enabled without sidecar.enabled must be rejected".into());
-    };
+    let error = validate_sidecar_config(&config, true, true)
+        .err()
+        .ok_or("safety.sidecar_enabled without sidecar.enabled must be rejected")?;
     assert_eq!(error.code, ErrorCode::ConfigSidecarForbidden);
     Ok(())
 }
@@ -391,9 +388,7 @@ fn cli_sidecar_config_file_accepts_complete_enabled_sidecar()
 fn cli_runtime_rejects_remote_tls_bypass() -> Result<(), Box<dyn std::error::Error>> {
     let remote_url = parse_url(Some("https://broker.example.com"), "broker.base_url")?;
     let error = validate_client_portal_url(&remote_url, false);
-    let Err(error) = error else {
-        return Err("remote TLS bypass must be rejected".into());
-    };
+    let error = error.err().ok_or("remote TLS bypass must be rejected")?;
 
     assert_eq!(error.code, ErrorCode::ConfigTlsBypassNonLocalhost);
     Ok(())

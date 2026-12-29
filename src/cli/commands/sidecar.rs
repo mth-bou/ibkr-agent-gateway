@@ -192,9 +192,7 @@ mod tests {
     #[test]
     fn sidecar_identity_requires_explicit_public_key() -> Result<(), Box<dyn std::error::Error>> {
         let result = identity_create(None, "", true);
-        let Err(error) = result else {
-            return Err("missing sidecar public key must fail".into());
-        };
+        let error = result.err().ok_or("missing sidecar public key must fail")?;
         assert_eq!(error.code, ErrorCode::ConfigInvalid);
         Ok(())
     }
@@ -210,9 +208,7 @@ mod tests {
             r#"{"authorization":"Bearer secret"}"#,
             true,
         );
-        let Err(error) = result else {
-            return Err("sensitive sidecar payload must fail".into());
-        };
+        let error = result.err().ok_or("sensitive sidecar payload must fail")?;
         assert_eq!(error.code, ErrorCode::OutputUnsafe);
         Ok(())
     }

@@ -307,7 +307,7 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn audit_commands_require_audit_read_scope() {
+    fn audit_commands_require_audit_read_scope() -> Result<(), Box<dyn std::error::Error>> {
         let command = Command::Audit {
             command: AuditCommand::Tail {
                 recent_only: false,
@@ -315,12 +315,9 @@ mod tests {
                 database_url: String::new(),
             },
         };
-        let metadata = command_audit_metadata(&command);
-
-        let Some(metadata) = metadata else {
-            unreachable!("audit commands must be guarded by audit metadata");
-        };
+        let metadata = command_audit_metadata(&command).ok_or("unguarded audit command")?;
         assert_eq!(metadata.scope, AUDIT_READ);
+        Ok(())
     }
 
     #[test]
