@@ -45,6 +45,11 @@ pub struct PaperModifyReceipt {
 /// Broker paper-order writer boundary.
 #[async_trait]
 pub trait PaperOrderWriter: Send + Sync {
+    /// True for adapters that simulate writes without submitting requests to the broker.
+    fn is_simulation(&self) -> bool {
+        false
+    }
+
     /// Submits a validated paper order to the broker.
     async fn submit_paper(
         &self,
@@ -76,6 +81,10 @@ pub struct LocalCandidatePaperWriter;
 
 #[async_trait]
 impl PaperOrderWriter for LocalCandidatePaperWriter {
+    fn is_simulation(&self) -> bool {
+        true
+    }
+
     async fn submit_paper(
         &self,
         _order: &ValidatedOrder,

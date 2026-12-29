@@ -139,6 +139,8 @@ async fn mcp_live_submit_uses_server_side_state_and_replays_idempotency()
         first["broker_order_id"],
         "local-candidate-mcp-live-submit-key"
     );
+    assert_eq!(first["simulation"], true);
+    assert_eq!(first["broker_submitted"], false);
     assert_eq!(first, replayed);
     let pending_live_orders = writer.pending_live_orders().await?;
     assert_eq!(pending_live_orders.len(), 1);
@@ -241,6 +243,9 @@ async fn mcp_live_cancel_returns_redacted_lifecycle_payload()
     let payload = handle_live_cancel(&context, &scopes, &args).await?;
     assert_eq!(payload["broker_order_id"], "broker-live-1");
     assert_eq!(payload["status"], "cancelled");
+    assert_eq!(payload["simulation"], true);
+    assert_eq!(payload["broker_submitted"], false);
+    assert_eq!(handle_live_cancel(&context, &scopes, &args).await?, payload);
     assert!(writer.pending_live_orders().await?.is_empty());
     Ok(())
 }
@@ -318,6 +323,8 @@ async fn mcp_live_modify_uses_live_gates_and_replays_idempotency()
     let first = handle_live_modify(&context, &scopes, &args).await?;
     let replay = handle_live_modify(&context, &scopes, &args).await?;
 
+    assert_eq!(first["simulation"], true);
+    assert_eq!(first["broker_submitted"], false);
     assert_eq!(first, replay);
     assert_eq!(first["account_id"], account.as_str());
     assert_eq!(first["broker_order_id"], "live-order-1");

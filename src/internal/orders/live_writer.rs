@@ -7,9 +7,8 @@
 //! deployments wire any broker adapter — Client Portal Gateway, OAuth Web API,
 //! a local candidate stub for offline smoke tests, or a refusing default.
 //!
-//! The trait returns broker-provided order ids, so live submit lifecycle
-//! records carry a real broker-generated identifier rather than a synthetic
-//! local placeholder.
+//! Local candidate receipts explicitly identify simulations. In particular,
+//! a cancellation echoes its target ID even when no broker call was made.
 //!
 //! See [`crate::internal::cpapi::ClientPortalLiveWriter`] for the bundled
 //! Client Portal Gateway implementation.
@@ -74,6 +73,11 @@ pub struct LiveModifyReceipt {
 /// Broker live-order writer boundary.
 #[async_trait]
 pub trait LiveOrderWriter: Send + Sync {
+    /// True for adapters that simulate writes without submitting requests to the broker.
+    fn is_simulation(&self) -> bool {
+        false
+    }
+
     /// Submits a broker-linked bracket as one explicit adapter capability.
     ///
     /// Single-order support does not imply parent/child or OCA semantics.
@@ -131,6 +135,10 @@ pub struct LocalCandidateLiveWriter;
 
 #[async_trait]
 impl LiveOrderWriter for LocalCandidateLiveWriter {
+    fn is_simulation(&self) -> bool {
+        true
+    }
+
     async fn submit_live_group(
         &self,
         group: &ValidatedOrderGroup,

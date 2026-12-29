@@ -12,6 +12,7 @@ use crate::internal::domain::{
     AccountId, AccountMode, BracketOrderPreview, BrokerOrderId, CurrencyCode, ErrorCode,
     GatewayError, Money, OrderPreview, OrderPreviewId, ValidatedOrder, ValidatedOrderGroup,
 };
+use crate::internal::orders::receipt::simulation_outside_demo;
 use crate::internal::orders::{IdempotencyKey, LiveOrderLifecycleRecord, LiveOrderLifecycleStatus};
 use serde::{Deserialize, Serialize};
 use sqlx_core::{Error as SqlxError, query::query, row::Row};
@@ -1155,7 +1156,7 @@ impl SqliteAuditWriter {
             idempotency_key,
             request_hash,
             payload,
-            Some(lifecycle),
+            (!simulation_outside_demo(payload)).then_some(lifecycle),
             approvals,
         )
         .await
@@ -1540,6 +1541,7 @@ impl SqliteAuditWriter {
                     .try_get("created_at")
                     .map_err(|e| map_audit_error(e, "decode legacy time"))?;
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload)
+                    && !simulation_outside_demo(&value)
                     && value.get("execution_correlation").is_some()
                     && let Ok(order) = serde_json::from_value::<LiveOrderLifecycleRecord>(value)
                 {

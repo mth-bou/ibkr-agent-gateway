@@ -26,7 +26,9 @@ use crate::internal::{
         IdempotencyKey, IdempotencyStore, LocalCandidatePaperWriter, OrderModifyFields,
         PaperCancelRequest, PaperModifyRequest, PaperOrderWriter, PaperSubmitRequest,
         cancel_paper_order, handle_pending_order_error, modify_paper_order,
-        preview::preview_single, stable_request_hash, submit_paper_order,
+        preview::preview_single,
+        receipt::{receipt_payload, replay_payload},
+        stable_request_hash, submit_paper_order,
     },
 };
 use rust_decimal::Decimal;
@@ -292,7 +294,7 @@ pub async fn handle_paper_submit_with_runtime(
         .replay_order_idempotency(&idempotency_key, &request_hash)
         .await?
     {
-        return Ok(payload);
+        return Ok(replay_payload(payload));
     }
 
     preview_record.require_mode(AccountMode::Paper)?;
@@ -332,7 +334,7 @@ pub async fn handle_paper_submit_with_runtime(
             return Err(error);
         }
     };
-    let payload = serde_json::to_value(&result.lifecycle).map_err(output_error)?;
+    let payload = receipt_payload(&result.lifecycle, paper.writer.is_simulation(), None)?;
     context
         .audit_writer
         .complete_order_workflow(
@@ -388,7 +390,7 @@ pub async fn handle_paper_cancel_with_runtime(
         .replay_order_idempotency(&idempotency_key, &request_hash)
         .await?
     {
-        return Ok(payload);
+        return Ok(replay_payload(payload));
     }
 
     let request = PaperCancelRequest {
@@ -422,7 +424,7 @@ pub async fn handle_paper_cancel_with_runtime(
             return Err(error);
         }
     };
-    let payload = serde_json::to_value(&result.lifecycle).map_err(output_error)?;
+    let payload = receipt_payload(&result.lifecycle, paper.writer.is_simulation(), None)?;
     context
         .audit_writer
         .insert_order_idempotency(&idempotency_key, &request_hash, &payload)
@@ -475,7 +477,7 @@ pub async fn handle_paper_modify_with_runtime(
         .replay_order_idempotency(&idempotency_key, &request_hash)
         .await?
     {
-        return Ok(payload);
+        return Ok(replay_payload(payload));
     }
 
     let request = PaperModifyRequest {
@@ -510,7 +512,7 @@ pub async fn handle_paper_modify_with_runtime(
             return Err(error);
         }
     };
-    let payload = serde_json::to_value(&result.lifecycle).map_err(output_error)?;
+    let payload = receipt_payload(&result.lifecycle, paper.writer.is_simulation(), None)?;
     context
         .audit_writer
         .insert_order_idempotency(&idempotency_key, &request_hash, &payload)

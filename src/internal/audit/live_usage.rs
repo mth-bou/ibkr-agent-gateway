@@ -2,7 +2,9 @@
 use super::{LiveRateCounts, SqliteAuditWriter, sqlite::map_audit_error};
 use crate::internal::{
     domain::{AccountId, CurrencyCode, ErrorCode, GatewayError, Money, OrderGroupLifecycle},
-    orders::{LiveOrderLifecycleRecord, LiveOrderLifecycleStatus},
+    orders::{
+        LiveOrderLifecycleRecord, LiveOrderLifecycleStatus, receipt::simulation_outside_demo,
+    },
 };
 use rust_decimal::Decimal;
 use sqlx_core::{query::query, row::Row};
@@ -32,7 +34,9 @@ fn project(
         return Ok(Usage::default());
     }
     let value: serde_json::Value = serde_json::from_str(payload).map_err(|_| invalid_usage())?;
-    if kind.is_none() && value.get("execution_correlation").is_none() {
+    if simulation_outside_demo(&value)
+        || (kind.is_none() && value.get("execution_correlation").is_none())
+    {
         return Ok(Usage::default());
     }
     if value.get("broker_order_ids").is_some() {
@@ -189,6 +193,28 @@ const fn counts_as_live_submit(status: LiveOrderLifecycleStatus) -> bool {
 mod tests {
     use super::*;
     use crate::internal::audit::AuditHmacKey;
+
+    #[test]
+    fn simulated_receipts_on_a_broker_backend_do_not_spend_the_live_budget()
+    -> Result<(), GatewayError> {
+        use crate::internal::domain::BrokerBackendKind;
+        use crate::internal::orders::receipt::receipt_payload;
+        let order = serde_json::json!({
+            "account_id":"U1234567","broker_order_id":"123","status":"submitted",
+            "notional":{"amount":"100","currency":"USD"},"updated_at":"2026-01-01T00:00:00Z"
+        });
+        for (simulation, count) in [(true, 0), (false, 1)] {
+            let payload = receipt_payload(
+                &order,
+                simulation,
+                Some(BrokerBackendKind::ClientPortalGateway),
+            )?;
+            let usage = project(Some("live"), Some("submit"), &payload.to_string())?;
+            assert_eq!(usage.count, count);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn usage_is_indexed_once_across_pages_and_scoped_by_account()
     -> Result<(), Box<dyn std::error::Error>> {

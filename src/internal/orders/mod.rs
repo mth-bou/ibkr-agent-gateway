@@ -26,6 +26,7 @@ pub mod paper_submit;
 pub mod paper_writer;
 pub mod pending;
 pub mod preview;
+pub(crate) mod receipt;
 pub mod reconciler;
 pub mod recovery;
 mod snapshot;

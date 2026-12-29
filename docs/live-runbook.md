@@ -32,8 +32,12 @@ ibkr-agent --config "$LIVE_CONFIG" kill-switch status --json
    Restart services to reload configuration and verify the switch again.
 4. Follow [controlled activation](paper-to-live.md#controlled-activation).
    Selecting `--live-broker client-portal` permits broker calls once all checks
-   pass. The CLI default `local-candidate` simulates writes, including cancels,
-   while still using the configured account, market data and durable state.
+   pass. Outside the fake backend, omitting this option selects `refusing`.
+   Explicit `local-candidate` calls simulate writes, including cancellations.
+
+Check `simulation` and `broker_submitted` on each receipt. A simulated
+`cancelled` status has no effect at IBKR. Replays retain the original writer
+information. A null value means the origin could not be established.
 
 ## Session budgets
 

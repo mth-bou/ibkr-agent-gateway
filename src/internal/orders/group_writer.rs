@@ -25,6 +25,11 @@ pub trait PaperOrderGroupWriter: Send + Sync {
 /// Live group writer boundary.
 #[async_trait]
 pub trait LiveOrderGroupWriter: Send + Sync {
+    /// True for adapters that simulate writes without submitting requests to the broker.
+    fn is_simulation(&self) -> bool {
+        false
+    }
+
     /// Submits a validated live order group.
     async fn submit_live_group(
         &self,
@@ -60,6 +65,10 @@ pub struct LocalCandidateLiveGroupWriter;
 
 #[async_trait]
 impl LiveOrderGroupWriter for LocalCandidateLiveGroupWriter {
+    fn is_simulation(&self) -> bool {
+        true
+    }
+
     async fn submit_live_group(
         &self,
         _group: &ValidatedOrderGroup,
@@ -103,6 +112,10 @@ impl<'a> SequentialLiveOrderGroupWriter<'a> {
 
 #[async_trait]
 impl LiveOrderGroupWriter for SequentialLiveOrderGroupWriter<'_> {
+    fn is_simulation(&self) -> bool {
+        self.writer.is_simulation()
+    }
+
     async fn submit_live_group(
         &self,
         group: &ValidatedOrderGroup,

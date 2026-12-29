@@ -86,8 +86,12 @@ ibkr-agent --config "${LIVE_CONFIG:?}" orders live-cancel \
   --acknowledge-paper-to-live --live-broker local-candidate --json
 ```
 
+The receipt shows `simulation: true` and `broker_submitted: false` even if
+the simulated cancellation echoes a real order ID. Replaying a completed
+request preserves these values after a writer change. A `null` value means
+the original writer is unknown. Verify the order with the broker.
 The [live runbook](live-runbook.md) covers writer selection, the kill switch,
-limits and recovery. A local candidate ID gives no evidence of broker acceptance.
+limits and recovery.
 
 ## Services and maintenance
 

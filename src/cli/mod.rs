@@ -39,27 +39,19 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Live broker writer selected by operator CLI smoke commands.
+/// Order writer selected independently for paper and live operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-pub enum LiveBrokerChoice {
-    /// Do not call a broker; return a deterministic local candidate id.
+pub enum OrderBrokerChoice {
+    /// Simulate writes locally without sending orders to the broker.
     LocalCandidate,
-    /// Use the configured Client Portal Gateway live writer.
+    /// Use the configured Client Portal Gateway writer.
     ClientPortal,
-    /// Refuse live writes explicitly.
+    /// Refuse all writes.
     Refusing,
 }
 
-/// Paper writer explicitly selected by the operator.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-pub enum PaperBrokerChoice {
-    /// Simulate paper writes without broker network calls.
-    LocalCandidate,
-    /// Submit to configured, allowlisted Client Portal paper accounts.
-    ClientPortal,
-    /// Refuse all paper writes.
-    Refusing,
-}
+pub use OrderBrokerChoice as LiveBrokerChoice;
+pub use OrderBrokerChoice as PaperBrokerChoice;
 
 /// Top-level commands.
 #[derive(Debug, Subcommand)]
@@ -388,9 +380,9 @@ pub enum OrdersCommand {
         /// Explicitly enable paper submit.
         #[arg(long, default_value_t = false)]
         enable_paper: bool,
-        /// Paper writer backend.
-        #[arg(long, value_enum, default_value_t = PaperBrokerChoice::LocalCandidate)]
-        paper_broker: PaperBrokerChoice,
+        /// Paper writer. Defaults to local-candidate for fake and refusing otherwise.
+        #[arg(long, value_enum)]
+        paper_broker: Option<PaperBrokerChoice>,
     },
     /// Cancel a paper order candidate when explicitly enabled.
     Cancel {
@@ -406,9 +398,9 @@ pub enum OrdersCommand {
         /// Explicitly enable paper cancel.
         #[arg(long, default_value_t = false)]
         enable_paper: bool,
-        /// Paper writer backend.
-        #[arg(long, value_enum, default_value_t = PaperBrokerChoice::LocalCandidate)]
-        paper_broker: PaperBrokerChoice,
+        /// Paper writer. Defaults to local-candidate for fake and refusing otherwise.
+        #[arg(long, value_enum)]
+        paper_broker: Option<PaperBrokerChoice>,
     },
     /// Live order submit gated by explicit live flags.
     LiveSubmit {
@@ -433,9 +425,9 @@ pub enum OrdersCommand {
         /// Acknowledge the paper-to-live checklist.
         #[arg(long, default_value_t = false)]
         acknowledge_paper_to_live: bool,
-        /// Live writer backend.
-        #[arg(long, value_enum, default_value_t = LiveBrokerChoice::LocalCandidate)]
-        live_broker: LiveBrokerChoice,
+        /// Live writer. Defaults to local-candidate for fake and refusing otherwise.
+        #[arg(long, value_enum)]
+        live_broker: Option<LiveBrokerChoice>,
     },
     /// Live order cancel gated by explicit live flags.
     LiveCancel {
@@ -460,9 +452,9 @@ pub enum OrdersCommand {
         /// Acknowledge the paper-to-live checklist.
         #[arg(long, default_value_t = false)]
         acknowledge_paper_to_live: bool,
-        /// Live writer backend.
-        #[arg(long, value_enum, default_value_t = LiveBrokerChoice::LocalCandidate)]
-        live_broker: LiveBrokerChoice,
+        /// Live writer. Defaults to local-candidate for fake and refusing otherwise.
+        #[arg(long, value_enum)]
+        live_broker: Option<LiveBrokerChoice>,
     },
     /// Forbidden order modify.
     Modify,
@@ -569,12 +561,12 @@ pub enum McpCommand {
         /// HTTP bind address for remote MCP.
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: String,
-        /// Live writer backend for explicit live MCP tools.
-        #[arg(long, value_enum, default_value_t = LiveBrokerChoice::LocalCandidate)]
-        live_broker: LiveBrokerChoice,
-        /// Paper writer backend for explicit paper MCP tools.
-        #[arg(long, value_enum, default_value_t = PaperBrokerChoice::LocalCandidate)]
-        paper_broker: PaperBrokerChoice,
+        /// Live writer. Defaults to local-candidate for fake and refusing otherwise.
+        #[arg(long, value_enum)]
+        live_broker: Option<LiveBrokerChoice>,
+        /// Paper writer. Defaults to local-candidate for fake and refusing otherwise.
+        #[arg(long, value_enum)]
+        paper_broker: Option<PaperBrokerChoice>,
         /// Deprecated. Use the authorized kill-switch open command before startup.
         #[arg(long, default_value_t = false)]
         open_live_kill_switch: bool,
@@ -1014,7 +1006,7 @@ async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayE
             idempotency_key.as_deref(),
         ) {
             (Some(account), Some(approval_id), Some(idempotency_key)) => {
-                let writer = runtime.paper_order_writer(*paper_broker)?;
+                let writer = runtime.paper_order_writer(runtime.writer_choice(*paper_broker))?;
                 commands::orders_paper::submit_with_runtime(
                     commands::orders_paper::PaperOrderCommandRuntime {
                         audit_writer: &runtime.audit_writer,
@@ -1052,7 +1044,7 @@ async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayE
             idempotency_key.as_deref(),
         ) {
             (Some(account), Some(broker_order_id), Some(idempotency_key)) => {
-                let writer = runtime.paper_order_writer(*paper_broker)?;
+                let writer = runtime.paper_order_writer(runtime.writer_choice(*paper_broker))?;
                 commands::orders_paper::cancel_with_runtime(
                     commands::orders_paper::PaperOrderCommandRuntime {
                         audit_writer: &runtime.audit_writer,
@@ -1082,7 +1074,7 @@ async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayE
                     live_broker,
                 },
         } => {
-            let writer = runtime.live_order_writer(*live_broker)?;
+            let writer = runtime.live_order_writer(runtime.writer_choice(*live_broker))?;
             commands::orders_live::submit(
                 commands::orders_live::LiveOrderCommandRuntime {
                     audit_writer: &runtime.audit_writer,
@@ -1117,7 +1109,7 @@ async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayE
                     live_broker,
                 },
         } => {
-            let writer = runtime.live_order_writer(*live_broker)?;
+            let writer = runtime.live_order_writer(runtime.writer_choice(*live_broker))?;
             commands::orders_live::cancel(
                 commands::orders_live::LiveOrderCommandRuntime {
                     audit_writer: &runtime.audit_writer,
@@ -1190,13 +1182,15 @@ async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayE
                     open_live_kill_switch,
                 },
         } => {
+            let live_broker = runtime.writer_choice(*live_broker);
+            let paper_broker = runtime.writer_choice(*paper_broker);
             if *enable_paper_simulation
                 && (cli.config.is_none()
                     || runtime.backend_kind != crate::internal::domain::BrokerBackendKind::Fake
                     || transport != "stdio"
                     || *enable_remote_mcp
-                    || *paper_broker != PaperBrokerChoice::LocalCandidate
-                    || *live_broker != LiveBrokerChoice::LocalCandidate
+                    || paper_broker != PaperBrokerChoice::LocalCandidate
+                    || live_broker != LiveBrokerChoice::LocalCandidate
                     || !runtime.paper_trading_config.enabled
                     || !runtime.scopes.contains(ORDERS_PREVIEW)
                     || !runtime.scopes.contains(ORDERS_PAPER_SUBMIT))
@@ -1208,8 +1202,8 @@ async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayE
                     Some("Use the profile generated by init --profile paper --backend fake".into()),
                 ));
             }
-            let live_writer = runtime.live_order_writer(*live_broker)?;
-            let paper_writer = runtime.paper_order_writer(*paper_broker)?;
+            let live_writer = runtime.live_order_writer(live_broker)?;
+            let paper_writer = runtime.paper_order_writer(paper_broker)?;
             commands::mcp::serve(
                 runtime.backend.as_ref(),
                 &runtime.audit_writer,
@@ -1229,7 +1223,7 @@ async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayE
                     live_limit_policy: runtime.live_limit_policy.as_ref(),
                     paper_writer: paper_writer.as_ref(),
                     paper_trading_config: &runtime.paper_trading_config,
-                    simulate_paper_groups: *paper_broker == PaperBrokerChoice::LocalCandidate,
+                    simulate_paper_groups: paper_broker == PaperBrokerChoice::LocalCandidate,
                 },
             )
             .await

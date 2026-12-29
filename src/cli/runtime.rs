@@ -1,6 +1,6 @@
 //! CLI runtime construction from defaults or a config file.
 
-use super::profile::StdioMode;
+use super::{OrderBrokerChoice, profile::StdioMode};
 use crate::internal::audit::{AuditHmacKey, SqliteAuditWriter};
 use crate::internal::auth::{LOCAL_SCOPES, ScopeSet};
 use crate::internal::backend::{
@@ -143,6 +143,13 @@ impl CliRuntime {
             self.verify_tls,
             self.local_ca_file.as_deref(),
         )
+    }
+
+    pub(super) fn writer_choice(&self, choice: Option<OrderBrokerChoice>) -> OrderBrokerChoice {
+        choice.unwrap_or(match self.backend_kind {
+            BrokerBackendKind::Fake => OrderBrokerChoice::LocalCandidate,
+            _ => OrderBrokerChoice::Refusing,
+        })
     }
 
     /// Builds an explicit paper writer; a real writer requires the real read backend.

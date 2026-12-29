@@ -69,9 +69,11 @@ ibkr-agent --config "$PAPER_CONFIG" orders status --account "$PAPER_ACCOUNT" \
   --broker-order-id "$ORDER_ID" --json
 ```
 
-The default CLI writer `local-candidate` simulates both operations.
-`refusing` blocks them. The `--enable-paper` flag cannot grant a missing
-permission or add an account to the allowlist.
+CLI and MCP default to `refusing` outside the fake backend. Selecting
+`--paper-broker local-candidate` simulates writes and returns
+`simulation: true` and `broker_submitted: false`, including on replay.
+The `--enable-paper` flag cannot grant a missing permission or add an
+account to the allowlist.
 
 ## MCP
 

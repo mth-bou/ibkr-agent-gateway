@@ -106,8 +106,10 @@ Market data availability depends on the account and subscriptions.
 - [Paper](docs/paper-orders.md) and [live](docs/live-runbook.md) submissions
   require matching approvals, idempotency keys and audit records. CLI approvals
   default to paper. A new live submission requires `approvals create --live-submit`.
-- Generated live profiles keep trading disabled and reject order submissions.
-  The CLI's default `local-candidate` writer only simulates submission.
+- Generated live profiles keep trading disabled. CLI and MCP default to
+  simulated writes on the fake backend and refuse writes elsewhere.
+  Select `--paper-broker client-portal` or `--live-broker client-portal`
+  explicitly to send orders, changes or cancellations.
   [Live trading](docs/paper-to-live.md) requires a broker connection, account
   limits, risk checks and an open kill switch.
 

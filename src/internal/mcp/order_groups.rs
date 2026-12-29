@@ -24,6 +24,7 @@ use crate::internal::{
         LocalCandidatePaperGroupWriter, PaperGroupSubmitRequest, PaperToLiveMigrationChecklist,
         build_validated_order, create_bracket_order_preview, handle_pending_order_error,
         preview::{AccountPreview, preview_warnings},
+        receipt::{receipt_payload, replay_payload},
         stable_request_hash, submit_live_group_order, submit_paper_group_order,
     },
     risk::{
@@ -156,7 +157,7 @@ async fn submit_bracket(
         .replay_order_idempotency(&idempotency_key, &request_hash)
         .await?
     {
-        return Ok(payload);
+        return Ok(replay_payload(payload));
     }
     let approved_group =
         load_group_from_approvals(context.audit_writer, &account_id, args, purpose).await?;
@@ -196,7 +197,11 @@ async fn submit_bracket(
             return Err(error);
         }
     };
-    let payload = serde_json::to_value(&lifecycle).map_err(output_error)?;
+    let simulation = match workflow {
+        OrderIdempotencyWorkflow::Paper => true,
+        OrderIdempotencyWorkflow::Live => context.live_group_writer.is_simulation(),
+    };
+    let payload = receipt_payload(&lifecycle, simulation, Some(context.backend.kind()))?;
     context
         .audit_writer
         .complete_order_workflow(
