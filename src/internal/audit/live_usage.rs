@@ -25,6 +25,10 @@ fn invalid_usage() -> GatewayError {
     )
 }
 
+fn usage_error<E>(_: E) -> GatewayError {
+    invalid_usage()
+}
+
 fn project(
     kind: Option<&str>,
     operation: Option<&str>,
@@ -33,26 +37,28 @@ fn project(
     if kind == Some("paper") || operation == Some("cancel") {
         return Ok(Usage::default());
     }
-    let value: serde_json::Value = serde_json::from_str(payload).map_err(|_| invalid_usage())?;
+    let value: serde_json::Value = serde_json::from_str(payload).map_err(usage_error)?;
     if simulation_outside_demo(&value)
         || (kind.is_none() && value.get("execution_correlation").is_none())
     {
         return Ok(Usage::default());
     }
     if value.get("broker_order_ids").is_some() {
-        let group: OrderGroupLifecycle =
-            serde_json::from_value(value).map_err(|_| invalid_usage())?;
-        if group.broker_order_ids.is_empty() {
-            return Err(invalid_usage());
-        }
+        let group: OrderGroupLifecycle = serde_json::from_value(value).map_err(usage_error)?;
+        // A partial legacy receipt cannot establish how many legs were sent.
+        // Mark only its own account and window as unknown, never charge one leg.
+        let count = if OrderGroupLifecycle::valid_leg_ids(&group.broker_order_ids) {
+            3
+        } else {
+            -1
+        };
         return Ok(Usage {
             account: Some(group.account_id),
-            count: i64::try_from(group.broker_order_ids.len()).map_err(|_| invalid_usage())?,
+            count,
             notional: None,
         });
     }
-    let order: LiveOrderLifecycleRecord =
-        serde_json::from_value(value).map_err(|_| invalid_usage())?;
+    let order: LiveOrderLifecycleRecord = serde_json::from_value(value).map_err(usage_error)?;
     if !counts_as_live_submit(order.status)
         || (operation.is_none() && order.status == LiveOrderLifecycleStatus::PendingCancel)
     {
@@ -106,11 +112,11 @@ impl SqliteAuditWriter {
 
             for row in rows {
                 let usage = project(
-                    row.try_get("workflow_kind").map_err(|_| invalid_usage())?,
-                    row.try_get("operation").map_err(|_| invalid_usage())?,
-                    row.try_get("payload_json").map_err(|_| invalid_usage())?,
+                    row.try_get("workflow_kind").map_err(usage_error)?,
+                    row.try_get("operation").map_err(usage_error)?,
+                    row.try_get("payload_json").map_err(usage_error)?,
                 )?;
-                let rowid: i64 = row.try_get("rowid").map_err(|_| invalid_usage())?;
+                let rowid: i64 = row.try_get("rowid").map_err(usage_error)?;
                 query("UPDATE order_idempotency_records SET usage_count=?1,usage_account=?2,usage_currency=?3,usage_amount=?4 WHERE rowid=?5")
                     .bind(usage.count).bind(usage.account.as_ref().map(AccountId::as_str))
                     .bind(usage.notional.as_ref().map(|m|m.currency.as_str()))
@@ -119,12 +125,25 @@ impl SqliteAuditWriter {
             }
             tx.commit().await.audit_context("commit usage projection")?;
         };
+        if query(
+            "SELECT 1 FROM order_idempotency_records WHERE status='submitted'
+                    AND usage_count < 0 AND usage_account = ?1 AND created_at >= ?2 LIMIT 1",
+        )
+        .bind(account.as_str())
+        .bind(start.min(window))
+        .fetch_optional(&mut *tx)
+        .await
+        .audit_context("check incomplete bracket receipts")?
+        .is_some()
+        {
+            return Err(invalid_usage());
+        }
         let row=query("SELECT COALESCE(SUM(usage_count) FILTER(WHERE created_at>=?2),0), COALESCE(SUM(usage_count) FILTER(WHERE created_at>=?3),0)
                     FROM order_idempotency_records WHERE status='submitted' AND usage_count>0 AND usage_account=?1 AND created_at>=min(?2,?3)")
             .bind(account.as_str()).bind(window).bind(start).fetch_one(&mut *tx).await.audit_context("read live usage")?;
         let mut counts = LiveRateCounts {
-            submitted_in_window: row.try_get(0).map_err(|_| invalid_usage())?,
-            submitted_in_session: row.try_get(1).map_err(|_| invalid_usage())?,
+            submitted_in_window: row.try_get(0).map_err(usage_error)?,
+            submitted_in_session: row.try_get(1).map_err(usage_error)?,
             session_notional: None,
         };
         if let Some(currency) = currency {
@@ -137,9 +156,9 @@ impl SqliteAuditWriter {
             .bind(start)
             .fetch(&mut *tx);
             while let Some(row) = rows.try_next().await.audit_context("read live amounts")? {
-                let stored: &str = row.try_get(0).map_err(|_| invalid_usage())?;
-                let amount = Decimal::from_str_exact(row.try_get(1).map_err(|_| invalid_usage())?)
-                    .map_err(|_| invalid_usage())?;
+                let stored: &str = row.try_get(0).map_err(usage_error)?;
+                let amount = Decimal::from_str_exact(row.try_get(1).map_err(usage_error)?)
+                    .map_err(usage_error)?;
                 if stored != currency.as_str() || amount < Decimal::ZERO {
                     return Err(invalid_usage());
                 }

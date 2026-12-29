@@ -70,6 +70,18 @@ pub struct OrderGroupLifecycle {
     pub status: OrderGroupStatus,
 }
 
+impl OrderGroupLifecycle {
+    /// A bracket has exactly one distinct acknowledgement per leg.
+    pub(crate) fn valid_leg_ids(ids: &[BrokerOrderId]) -> bool {
+        ids.len() == 3
+            && ids.iter().enumerate().all(|(index, id)| {
+                !id.as_str().trim().is_empty()
+                    && id.as_str().trim() == id.as_str()
+                    && !ids[..index].contains(id)
+            })
+    }
+}
+
 /// Group lifecycle status.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

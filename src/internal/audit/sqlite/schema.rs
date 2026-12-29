@@ -84,6 +84,28 @@ impl SqliteAuditWriter {
                 .await
                 .audit_context("add backlog revision")?;
         }
+        // Older projections counted a partial bracket as a single order.
+        // Revisit only classified group receipts, once per database.
+        if query(
+            "INSERT OR IGNORE INTO gateway_controls(control_name,payload_json)
+                  VALUES ('bracket_usage_v2','true')",
+        )
+        .execute(&mut *schema)
+        .await
+        .audit_context("record bracket projection upgrade")?
+        .rows_affected()
+            == 1
+        {
+            query(
+                "UPDATE order_idempotency_records SET usage_count=NULL
+                   WHERE status='submitted' AND workflow_kind='live' AND usage_count IS NOT NULL
+                     AND CASE WHEN json_valid(payload_json)
+                       THEN json_type(payload_json, '$.broker_order_ids') IS NOT NULL ELSE 0 END",
+            )
+            .execute(&mut *schema)
+            .await
+            .audit_context("invalidate legacy bracket projections")?;
+        }
         // Older versions also locked the account for a pending cancellation.
         // Leave the per-request record intact to prevent a duplicate DELETE.
         query(
@@ -173,6 +195,7 @@ async fn ensure_order_idempotency_columns(
 
     for statement in [
         "CREATE INDEX IF NOT EXISTS unindexed_usage ON order_idempotency_records(usage_count) WHERE status='submitted' AND usage_count IS NULL",
+        "CREATE INDEX IF NOT EXISTS incomplete_brackets ON order_idempotency_records(usage_account,created_at) WHERE status='submitted' AND usage_count<0",
         "CREATE INDEX IF NOT EXISTS live_usage ON order_idempotency_records(usage_account,created_at,usage_count,usage_currency,usage_amount) WHERE status='submitted' AND usage_count>0",
         "CREATE INDEX IF NOT EXISTS legacy_tracking ON order_idempotency_records(created_at,updated_at) WHERE status='submitted' AND workflow_kind IS NULL AND tracking_indexed=0",
         "CREATE INDEX IF NOT EXISTS unresolved_receipts ON order_idempotency_records(status,created_at)",

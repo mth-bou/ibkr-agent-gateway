@@ -19,13 +19,7 @@ impl GroupSubmitReceipt {
         self,
         group: ValidatedOrderGroup,
     ) -> Result<OrderGroupLifecycle, GatewayError> {
-        let ids = &self.broker_order_ids;
-        if ids.len() != 3
-            || ids
-                .iter()
-                .enumerate()
-                .any(|(index, id)| id.as_str().trim().is_empty() || ids[..index].contains(id))
-        {
+        if !OrderGroupLifecycle::valid_leg_ids(&self.broker_order_ids) {
             return Err(GatewayError::new(
                 ErrorCode::BrokerResponseInvalid,
                 "Bracket receipt requires three distinct broker order ids",
