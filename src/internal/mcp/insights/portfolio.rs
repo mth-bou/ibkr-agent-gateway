@@ -1,4 +1,5 @@
 //! Position-only analytics. No cash, FX conversion, order generation or assumed returns.
+mod changes;
 mod rebalance;
 
 use crate::internal::{
@@ -15,6 +16,7 @@ const MAX_POSITIONS: usize = 500;
 const EXPOSURE: &str = "ibkr_portfolio_exposure";
 const STRESS: &str = "ibkr_portfolio_stress_test";
 const REBALANCE: &str = "ibkr_portfolio_rebalance";
+const CHANGES: &str = "ibkr_portfolio_changes";
 type Result<T> = std::result::Result<T, GatewayError>;
 type Holdings = BTreeMap<String, Holding>; // contract id -> holding
 type Book = BTreeMap<String, Holdings>; // currency -> holdings
@@ -22,6 +24,7 @@ type Book = BTreeMap<String, Holdings>; // currency -> holdings
 pub(crate) fn schema(name: &str) -> Value {
     match name {
         EXPOSURE => object_schema(&["account_id"]),
+        CHANGES => changes::schema(),
         REBALANCE => rebalance::schema(),
         STRESS => {
             let mut input = object_schema_with_optional(
@@ -47,6 +50,10 @@ pub(crate) async fn execute(
 ) -> Result<Value> {
     match name {
         EXPOSURE => exposure(account, &positions(backend, account).await?),
+        CHANGES => {
+            let previous = changes::previous(&args["previous"], account)?;
+            changes::compare(&previous, &positions(backend, account).await?)
+        }
         REBALANCE => {
             let targets = rebalance::targets(&args["targets"])?;
             rebalance::compare(&positions(backend, account).await?, &targets)

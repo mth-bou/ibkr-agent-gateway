@@ -178,3 +178,61 @@ fn targets_must_be_unique_and_balanced_within_each_currency() -> Result<()> {
     assert!(rebalance::compare(&parse(&empty[..1], &account())?, &targets).is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn changes_accept_exact_exposure_snapshot_and_reject_wrong_or_partial_baselines()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let demo = create_demo_backend(Default::default())?;
+    let input = jsonschema::validator_for(&schema(CHANGES))?;
+    let current = execute(
+        demo.as_ref(),
+        EXPOSURE,
+        &account(),
+        &json!({"account_id":ACCOUNT}),
+    )
+    .await?;
+    let mut args = json!({"account_id":ACCOUNT,"previous":current["snapshot"]});
+    assert!(input.is_valid(&args));
+    let out = execute(demo.as_ref(), CHANGES, &account(), &args).await?;
+    assert_eq!(out["unchanged_count"], 1);
+    assert_eq!(out["changes"], json!([]));
+    args["previous"]["account_id"] = json!("different");
+    assert!(
+        execute(demo.as_ref(), CHANGES, &account(), &args)
+            .await
+            .is_err()
+    );
+    args["previous"]["account_id"] = json!(ACCOUNT);
+    args["previous"]["positions"][0]["market_value"] = Value::Null;
+    assert!(!input.is_valid(&args));
+    assert!(
+        execute(demo.as_ref(), CHANGES, &account(), &args)
+            .await
+            .is_err()
+    );
+    assert!(!input.is_valid(&json!({"account_id":ACCOUNT})));
+    Ok(())
+}
+
+#[test]
+fn changes_distinguish_quantity_value_and_currency_without_inferring_trades() -> Result<()> {
+    let mut values = rows();
+    let previous = parse(&values, &account())?;
+    values[0]["position"] = json!(1.25);
+    values[0]["mktValue"] = json!(80);
+    values[1]["currency"] = json!("GBP");
+    let current = parse(&values, &account())?;
+    let out = changes::compare(&previous, &current)?;
+    assert_eq!(out["unchanged_count"], 1);
+    assert_eq!(
+        out["changes"],
+        json!([
+            {"status":"added","contract_id":"234","quantity_change":"-1","market_value_change":"-9.75","currency":"GBP"},
+            {"status":"changed","contract_id":"123","quantity_change":"-0.25","market_value_change":"-10.25","currency":"USD"},
+            {"status":"removed","contract_id":"234","quantity_change":"1","market_value_change":"9.75","currency":"USD"},
+        ])
+    );
+    values[0]["mktValue"] = json!(Decimal::MIN);
+    assert!(changes::compare(&previous, &parse(&values, &account())?).is_err());
+    Ok(())
+}
