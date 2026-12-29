@@ -245,12 +245,10 @@ impl IbkrBackend for ClientPortalBackend {
 }
 
 fn map_json_mapping_error(error: serde_json::Error) -> GatewayError {
-    // The serde error carries the JSON path and reason, which is essential for
-    // diagnosing schema drift between the gateway and CPAPI. We surface it via
-    // `tracing` and keep the caller-facing message stable for redaction.
+    // Serde's error text can quote broker data. Only record structured metadata.
     tracing::error!(
         target: "backend.client_portal",
-        error = %error,
+        error_kind = ?error.classify(),
         column = error.column(),
         line = error.line(),
         "client portal gateway response could not be mapped"
@@ -261,4 +259,26 @@ fn map_json_mapping_error(error: serde_json::Error) -> GatewayError {
         true,
         Some("Retry or inspect broker response safely".to_string()),
     )
+}
+
+#[cfg(test)]
+#[path = "../../../tests/common/diagnostics.rs"]
+mod diagnostics;
+
+#[test]
+fn mapping_diagnostics_never_quote_broker_values() -> Result<(), Box<dyn std::error::Error>> {
+    let error = serde_json::from_value::<u64>(serde_json::json!("private-value-fixture"))
+        .err()
+        .ok_or("unexpectedly valid integer")?;
+    assert!(error.to_string().contains("private-"));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mapped = tracing::subscriber::with_default(diagnostics::Diagnostics(sender), || {
+        map_json_mapping_error(error)
+    });
+    let event = receiver.try_recv()?;
+    assert!(event.contains("error_kind"));
+    assert!(!event.contains("private-"));
+    assert_eq!(mapped.code, ErrorCode::BrokerResponseInvalid);
+    assert!(!serde_json::to_string(&mapped)?.contains("private-"));
+    Ok(())
 }

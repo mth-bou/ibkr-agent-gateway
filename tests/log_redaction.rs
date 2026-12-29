@@ -1,3 +1,7 @@
+#[path = "common/diagnostics.rs"]
+mod diagnostics;
+
+use diagnostics::Diagnostics;
 use ibkr_agent_gateway::testing::observability::{MetricEvent, StructuredLogEvent};
 use std::collections::BTreeMap;
 
@@ -54,27 +58,6 @@ fn metric_labels_reject_account_ids_and_tokens() {
         ("result".to_string(), "refused".to_string()),
     ]);
     assert!(MetricEvent::new("ibkr_tool_latency_ms", labels, 42.0).is_ok());
-}
-
-struct Diagnostics(std::sync::mpsc::Sender<String>);
-
-impl tracing::Subscriber for Diagnostics {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        matches!(metadata.target(), "audit" | "backend.fake")
-    }
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        let _ = self.0.send(format!("{event:?}"));
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 #[tokio::test]
