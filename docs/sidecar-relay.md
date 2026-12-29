@@ -121,9 +121,11 @@ abort pending reads. The relay never automatically reissues dispatched reads.
 | Session lifetime | 300 s | Above heartbeat timeout, up to 3,600 s |
 | Daemon heartbeat | 10 s | 1–10 s |
 
-The relay audits requests before forwarding and records outcomes. It
-rejects secret-like request data, scrubs responses and errors, and reports
-unavailability at capacity.
+The relay audits broker reads before forwarding and records their outcomes.
+It logs session starts and disconnects, job deliveries, refusals and failures.
+Successful heartbeats and empty polls add no audit entries. The relay rejects
+secret-like request data, scrubs responses and errors, and reports unavailability
+at capacity.
 
 To revoke a binding, run this command on the relay host with the active
 settings and persistent database.

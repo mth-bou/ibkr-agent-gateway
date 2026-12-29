@@ -401,17 +401,28 @@ async fn endpoint(State(hub): State<Arc<RelayHub>>, request: Request) -> Respons
         }
         return (StatusCode::UNAUTHORIZED, "authentication denied").into_response();
     }
-    let mut event = build_sidecar_relay_audit_event(
-        &forwarded,
-        &hub.settings.remote_instance_id,
-        AuditResultStatus::Completed,
-        None,
-    );
-    event.event_type = AuditEventType::ToolCalled;
-    if let Err(error) = hub.audit.append(&event).await {
-        return response::<Value>(Err(error));
+    // Routine liveness traffic has no durable effect. A queued broker read is
+    // already audited by dispatch before a poll can deliver it.
+    let heartbeat = path == "/v1/renew";
+    let poll = path == "/v1/poll";
+    if !heartbeat && !poll {
+        let mut event = build_sidecar_relay_audit_event(
+            &forwarded,
+            &hub.settings.remote_instance_id,
+            AuditResultStatus::Completed,
+            None,
+        );
+        event.event_type = AuditEventType::ToolCalled;
+        if let Err(error) = hub.audit.append(&event).await {
+            return response::<Value>(Err(error));
+        }
     }
     let outcome = execute_endpoint(&hub, &path, request).await;
+    if let Ok(value) = &outcome
+        && (heartbeat || (poll && value.is_null()))
+    {
+        return response(outcome);
+    }
     let event = build_sidecar_relay_audit_event(
         &forwarded,
         &hub.settings.remote_instance_id,

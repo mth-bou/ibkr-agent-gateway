@@ -146,6 +146,63 @@ async fn relay_is_disconnected_until_bound_and_cannot_authenticate_with_same_rol
     );
     Ok(())
 }
+async fn post(
+    hub: &Arc<RelayHub>,
+    path: &str,
+    token: &str,
+    body: impl serde::Serialize,
+) -> Result<axum::response::Response, Box<dyn std::error::Error>> {
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(serde_json::to_vec(&body)?))?;
+    Ok(super::endpoint(axum::extract::State(hub.clone()), request).await)
+}
+
+async fn success<T: serde::de::DeserializeOwned>(
+    response: axum::response::Response,
+) -> Result<T, Box<dyn std::error::Error>> {
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), super::MAX_BODY).await?;
+    Ok(serde_json::from_slice::<Result<T, super::GatewayError>>(
+        &bytes,
+    )??)
+}
+
+#[tokio::test]
+async fn idle_traffic_omits_only_successful_heartbeats_and_empty_polls_from_audit()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::internal::audit::{AuditResultStatus, AuditTailRequest};
+    use axum::http::StatusCode;
+
+    let h = hub().await?;
+    let proof: SessionProof = success(post(&h, "/v1/session", LOCAL, hello()).await?).await?;
+    let tail = AuditTailRequest::new(16);
+    let opened = h.audit.tail_verified(tail).await?;
+    assert_eq!(opened.events.len(), 2);
+
+    let _: SessionProof = success(post(&h, "/v1/renew", LOCAL, &proof).await?).await?;
+    let job: Option<Job> = success(post(&h, "/v1/poll", LOCAL, &proof).await?).await?;
+    assert!(job.is_none());
+    assert_eq!(h.audit.tail_verified(tail).await?, opened);
+
+    for path in ["/v1/poll", "/v1/renew"] {
+        let denied = post(&h, path, REMOTE, &proof).await?;
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let invalid = post(&h, path, LOCAL, json!({"session_id":"wrong"})).await?;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    }
+    let events = h.audit.tail_verified(tail).await?.events;
+    assert_eq!(events.len(), 6);
+    for pair in events[..4].chunks_exact(2) {
+        assert_eq!(pair[0].event.result_status, AuditResultStatus::Failed);
+        assert_eq!(pair[1].event.result_status, AuditResultStatus::DeniedAuth);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn request_response_is_bound_once_redacted_and_audited()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -153,7 +210,9 @@ async fn request_response_is_bound_once_redacted_and_audited()
     let proof = h.hello(hello()).await?;
     let caller = h.clone();
     let task = tokio::spawn(async move { caller.dispatch(ReadRequest::ListAccounts {}).await });
-    let job = h.poll(proof.clone()).await?.ok_or("job")?;
+    let job = success::<Option<Job>>(post(&h, "/v1/poll", LOCAL, &proof).await?)
+        .await?
+        .ok_or("job")?;
     let reply = JobReply {
         session_id: proof.session_id.clone(),
         request_id: job.request_id,
@@ -165,6 +224,22 @@ async fn request_response_is_bound_once_redacted_and_audited()
     h.reply(reply.clone()).await?;
     assert!(h.reply(reply).await.is_err());
     assert_eq!(task.await??["privateKey"], "[REDACTED]");
+    let events = h
+        .audit
+        .tail_verified(crate::internal::audit::AuditTailRequest::new(16))
+        .await?
+        .events;
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].event.tool_name.as_deref(), Some("sidecar_read"));
+    assert_eq!(
+        events[1].event.tool_name.as_deref(),
+        Some("sidecar_transport")
+    );
+    assert_eq!(
+        events[2].event.event_type,
+        super::AuditEventType::ToolCalled
+    );
+    assert_eq!(events[2].event.request_id, events[0].event.request_id);
     Ok(())
 }
 #[tokio::test]
