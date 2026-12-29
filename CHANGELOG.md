@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reorganize the [guides](docs/README.md) around installation, MCP tool
+  availability, trading and operations. Add [upgrade instructions](docs/getting-started-local.md#upgrading-from-v060)
+  and [troubleshooting](docs/troubleshooting.md).
+
 - Research, paper and live presets now include option reads and the new
   `ibkr:transactions:read` scope. Explicit scope lists retain their grants.
   Discovery filters unsupported backend capabilities and inactive policies.
