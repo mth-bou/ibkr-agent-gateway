@@ -163,3 +163,30 @@ async fn revoke_requires_an_existing_durable_binding_and_never_creates_one() -> 
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn gateway_sanitizes_raw_relay_reads_and_rejects_malformed_typed_replies() -> TestResult {
+    use ibkr_agent_gateway::testing::{
+        backend::IbkrBackend, domain::AccountId, sidecar::network::backend::RelayBackend,
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v1/broker"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Ok":{"ok":"safe","authorization":"Bearer private-token","details":["/home/private-user/file"]}
+        })))
+        .expect(2).mount(&server).await;
+    let backend = RelayBackend::new(server.uri().parse()?, TOKEN)?;
+    let value = backend
+        .account_summary(&AccountId::from_static("DU1234567"))
+        .await?;
+    assert_eq!(value["ok"], "safe");
+    assert!(!value.to_string().contains("private-"));
+    let error = backend
+        .list_accounts()
+        .await
+        .err()
+        .ok_or("malformed typed reply accepted")?;
+    assert_eq!(error.code, ErrorCode::SidecarSessionInvalid);
+    assert!(!error.message.contains("private-"));
+    Ok(())
+}

@@ -21,6 +21,8 @@ impl RelayBackend {
     async fn call<T: DeserializeOwned>(&self, request: ReadRequest) -> BackendResult<T> {
         request.validate()?;
         let value: serde_json::Value = self.client.post("v1/broker", &request).await?;
+        // A remote relay may use a different redaction policy or an older protocol.
+        let (value, _) = crate::internal::audit::redaction::scrub_json(value);
         serde_json::from_value(value).map_err(|_| super::invalid())
     }
 }
