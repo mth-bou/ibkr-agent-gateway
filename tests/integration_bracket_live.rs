@@ -72,18 +72,68 @@ async fn live_bracket_refuses_mismatched_policy_before_reservation()
 }
 
 #[tokio::test]
-async fn live_bracket_submit_refuses_closed_kill_switch() -> Result<(), Box<dyn std::error::Error>>
+async fn live_bracket_access_checks_precede_idempotency() -> Result<(), Box<dyn std::error::Error>>
 {
-    let mut request = bracket_request()?;
-    request.kill_switch = KillSwitch::closed(LocalUserId::from_static("operator"), "test");
-    let mut store = IdempotencyStore::default();
+    async fn refused(
+        disable: fn(&mut LiveGroupSubmitRequest),
+        expected: ErrorCode,
+        reason: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut request = bracket_request()?;
+        disable(&mut request);
+        let mut store = IdempotencyStore::default();
+        let error = submit_live_group_order(request, &LocalCandidateLiveGroupWriter, &mut store)
+            .await
+            .err()
+            .ok_or("incomplete access checks should refuse")?;
+        assert_eq!(error.code, expected);
+        assert!(error.message.contains(reason), "{error}");
+        assert!(store.is_empty(), "unexpected reservation before {reason}");
+        Ok(())
+    }
 
-    let error = submit_live_group_order(request, &LocalCandidateLiveGroupWriter, &mut store)
-        .await
-        .err()
-        .ok_or("closed kill switch should refuse")?;
-
-    assert_eq!(error.code, ErrorCode::LiveKillSwitchClosed);
+    refused(
+        |r| r.live_config.enabled = false,
+        ErrorCode::LiveTradingDisabled,
+        "disabled",
+    )
+    .await?;
+    refused(
+        |r| r.live_config.allowed_accounts.clear(),
+        ErrorCode::LiveGateMissing,
+        "allowlist",
+    )
+    .await?;
+    refused(
+        |r| r.live_scope_granted = false,
+        ErrorCode::LiveGateMissing,
+        "group submit scope",
+    )
+    .await?;
+    refused(
+        |r| r.kill_switch = KillSwitch::closed(LocalUserId::from_static("operator"), "test"),
+        ErrorCode::LiveKillSwitchClosed,
+        "kill switch",
+    )
+    .await?;
+    refused(
+        |r| r.audit_available = false,
+        ErrorCode::LiveGateMissing,
+        "audit storage",
+    )
+    .await?;
+    refused(
+        |r| r.migration_checklist.limits_reviewed = false,
+        ErrorCode::LiveMigrationRequired,
+        "checklist",
+    )
+    .await?;
+    refused(
+        |r| r.live_limit_contexts.clear(),
+        ErrorCode::LiveGateMissing,
+        "all three legs",
+    )
+    .await?;
     Ok(())
 }
 

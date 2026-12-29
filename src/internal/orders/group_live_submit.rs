@@ -2,8 +2,7 @@
 
 use super::{
     IdempotencyKey, IdempotencyStore, KillSwitch, LiveOrderGroupWriter,
-    PaperToLiveMigrationChecklist, idempotency::stable_request_hash,
-    live_migration::validate_paper_to_live_migration,
+    PaperToLiveMigrationChecklist, idempotency::stable_request_hash, live_gate::LiveAction,
 };
 use crate::internal::config::LiveTradingConfig;
 use crate::internal::domain::{
@@ -50,46 +49,14 @@ pub async fn submit_live_group_order(
     writer: &dyn LiveOrderGroupWriter,
     idempotency_store: &mut IdempotencyStore,
 ) -> Result<OrderGroupLifecycle, GatewayError> {
-    if !request.live_config.enabled {
-        return Err(live_error(
-            ErrorCode::LiveTradingDisabled,
-            "Live trading is disabled",
-            "Enable live trading explicitly in configuration",
-        ));
-    }
-    if !request
-        .live_config
-        .allowed_accounts
-        .contains(&request.group.account_id)
-    {
-        return Err(live_error(
-            ErrorCode::LiveGateMissing,
-            "Account is not in the live trading allowlist",
-            "Use an explicitly allowlisted live account",
-        ));
-    }
-    if !request.live_scope_granted {
-        return Err(live_error(
-            ErrorCode::LiveGateMissing,
-            "Live group submit scope is missing",
-            "Grant the live submit scope",
-        ));
-    }
-    if !request.kill_switch.is_open() {
-        return Err(live_error(
-            ErrorCode::LiveKillSwitchClosed,
-            "Live kill switch is closed",
-            "Open the live kill switch only after operator review",
-        ));
-    }
-    if !request.audit_available {
-        return Err(live_error(
-            ErrorCode::LiveGateMissing,
-            "Live group submit requires audit storage",
-            "Restore audit storage before live trading",
-        ));
-    }
-    validate_paper_to_live_migration(&request.migration_checklist)?;
+    LiveAction::GroupSubmit.validate_access(
+        &request.live_config,
+        &request.group.account_id,
+        request.live_scope_granted,
+        &request.kill_switch,
+        request.audit_available,
+        &request.migration_checklist,
+    )?;
     let policy_id = super::live_gate::required_policy_id(&request.live_config)?;
     super::live_gate::verify_policy_id(policy_id, &request.live_limit_policy)?;
     evaluate_group_limits(
@@ -123,10 +90,11 @@ fn evaluate_group_limits(
     contexts: &[LiveLimitContext],
 ) -> Result<(), GatewayError> {
     if contexts.len() != 3 {
-        return Err(live_error(
+        return Err(GatewayError::new(
             ErrorCode::LiveGateMissing,
             "Live group submit requires limit context for all three legs",
-            "Load live limit context for parent, take-profit, and stop-loss",
+            false,
+            Some("Load live limit context for parent, take-profit, and stop-loss".into()),
         ));
     }
     for (order, context) in [
@@ -139,8 +107,4 @@ fn evaluate_group_limits(
         }
     }
     Ok(())
-}
-
-fn live_error(code: ErrorCode, message: &str, user_action: &str) -> GatewayError {
-    GatewayError::new(code, message, false, Some(user_action.to_string()))
 }
