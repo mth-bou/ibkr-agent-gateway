@@ -120,6 +120,7 @@ pub(super) mod fixtures {
         direct: Option<(String, ReadOnlyOrderRecord)>,
         snapshot: Option<Vec<ReadOnlyOrderRecord>>,
         pub(crate) reads: AtomicU32,
+        pub(crate) before_snapshot: Option<tokio::sync::Barrier>,
     }
 
     impl OrderFixture {
@@ -148,6 +149,9 @@ pub(super) mod fixtures {
             _account: &AccountId,
         ) -> Result<Vec<ReadOnlyOrderRecord>, GatewayError> {
             self.reads.fetch_add(1, Ordering::Relaxed);
+            if let Some(barrier) = &self.before_snapshot {
+                barrier.wait().await;
+            }
             self.snapshot.clone().ok_or_else(unresolved)
         }
 

@@ -290,4 +290,38 @@ mod tests {
         order.broker_order_id = BrokerOrderId::from_static(id);
         order
     }
+
+    #[tokio::test]
+    async fn concurrent_polls_commit_one_transition_and_report_the_stale_result()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let writer =
+            SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                .await?;
+        let filled = response("broker-1", ReadOnlyOrderStatus::Filled);
+        writer
+            .upsert_live_order_pending(&LiveOrderLifecycleRecord {
+                account_id: filled.account_id.clone(),
+                broker_order_id: filled.broker_order_id.clone(),
+                status: LiveOrderLifecycleStatus::Open,
+                notional: None,
+                execution_correlation: None,
+                updated_at: OffsetDateTime::now_utc(),
+            })
+            .await?;
+        let mut backend = OrderFixture::snapshot(vec![filled]);
+        // Both readers must see the pending row before either can report a fill.
+        backend.before_snapshot = Some(tokio::sync::Barrier::new(2));
+        let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(reconcile(&writer, &backend), reconcile(&writer, &backend))
+        })
+        .await?;
+        let (first, second) = (first?, second?);
+        assert_eq!((first.scanned, second.scanned), (1, 1));
+        assert_eq!(first.completed + second.completed, 1);
+        assert_eq!(first.unresolved + second.unresolved, 1);
+        assert_eq!(first.transitions + second.transitions, 1);
+        assert_eq!(writer.verify_chain().await?.events_scanned, 1);
+        assert!(writer.pending_live_orders().await?.is_empty());
+        Ok(())
+    }
 }
