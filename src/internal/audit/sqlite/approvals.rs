@@ -113,11 +113,7 @@ impl SqliteAuditWriter {
         preview: &BracketOrderPreview,
         validated_group: &ValidatedOrderGroup,
     ) -> Result<(), GatewayError> {
-        if preview.group_id != validated_group.group_id
-            || preview.parent.preview_id != validated_group.parent.preview_id
-            || preview.take_profit.preview_id != validated_group.take_profit.preview_id
-            || preview.stop_loss.preview_id != validated_group.stop_loss.preview_id
-        {
+        if !group_matches(preview, validated_group) {
             return Err(GatewayError::new(
                 ErrorCode::OrderValidationFailed,
                 "Bracket preview and validated group identifiers do not match",
@@ -135,7 +131,7 @@ impl SqliteAuditWriter {
             .audit_hmac_key
             .compute_account_id_hash(validated_group.account_id.as_str())?;
         query(
-            "INSERT OR REPLACE INTO order_groups (group_id, account_id, payload_json, created_at, parent_preview_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO order_groups (group_id, account_id, payload_json, created_at, parent_preview_id) VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .bind(preview.group_id.as_uuid().to_string())
         .bind(account_id_hash.as_str())
@@ -157,12 +153,13 @@ impl SqliteAuditWriter {
     ) -> Result<Option<OrderGroupRecord>, GatewayError> {
         // A parent preview belongs to a single group. Bound even corrupt
         // or duplicate data before decoding any of the three legs.
-        let rows =
-            query("SELECT payload_json FROM order_groups WHERE parent_preview_id = ?1 LIMIT 2")
-                .bind(parent_preview_id.as_uuid().to_string())
-                .fetch_all(&self.pool)
-                .await
-                .audit_context("load order group records")?;
+        let rows = query(
+            "SELECT group_id, payload_json FROM order_groups WHERE parent_preview_id = ?1 LIMIT 2",
+        )
+        .bind(parent_preview_id.as_uuid().to_string())
+        .fetch_all(&self.pool)
+        .await
+        .audit_context("load order group records")?;
         if rows.len() > 1 {
             return Err(GatewayError::new(
                 ErrorCode::ApprovalPreviewMismatch,
@@ -177,6 +174,12 @@ impl SqliteAuditWriter {
                 .audit_context("decode order group payload_json")?;
             let record: OrderGroupRecord =
                 deserialize_audit_payload(payload_json, "order group record", "bracket preview")?;
+            let stored_id: &str = row.try_get("group_id").audit_context("decode bracket id")?;
+            if record.preview.group_id.as_uuid().to_string() != stored_id
+                || !group_matches(&record.preview, &record.validated_group)
+            {
+                return Err(inconsistent_record());
+            }
             if &record.preview.parent.preview_id == parent_preview_id
                 && &record.preview.take_profit.preview_id == take_profit_preview_id
                 && &record.preview.stop_loss.preview_id == stop_loss_preview_id
@@ -300,4 +303,19 @@ fn inconsistent_record() -> GatewayError {
         false,
         Some("Inspect local approval and preview storage".into()),
     )
+}
+
+fn group_matches(preview: &BracketOrderPreview, group: &ValidatedOrderGroup) -> bool {
+    preview.group_id == group.group_id
+        && [
+            (&preview.parent, &group.parent),
+            (&preview.take_profit, &group.take_profit),
+            (&preview.stop_loss, &group.stop_loss),
+        ]
+        .into_iter()
+        .all(|(leg, order)| {
+            leg.preview_id == order.preview_id
+                && leg.validated_order_id == order.validated_order_id
+                && group.account_id == order.account_id
+        })
 }

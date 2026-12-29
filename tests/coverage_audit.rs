@@ -310,19 +310,22 @@ async fn group_preview_binding_and_corruption_are_checked_before_reuse() -> Test
             .await?
             .is_none()
     );
-    query("UPDATE order_groups SET payload_json='not-json'")
-        .execute(&pool)
-        .await?;
-    assert_error(
-        writer
-            .load_order_group_for_previews(
-                &group.parent.preview_id,
-                &group.take_profit.preview_id,
-                &group.stop_loss.preview_id,
-            )
-            .await,
-        ErrorCode::AuditWriteFailed,
-    );
+    for sql in [
+        "UPDATE order_groups SET payload_json=json_set(payload_json,'$.validated_group.parent.account_id','U7654321')",
+        "UPDATE order_groups SET payload_json='not-json'",
+    ] {
+        query(sql).execute(&pool).await?;
+        assert_error(
+            writer
+                .load_order_group_for_previews(
+                    &group.parent.preview_id,
+                    &group.take_profit.preview_id,
+                    &group.stop_loss.preview_id,
+                )
+                .await,
+            ErrorCode::AuditWriteFailed,
+        );
+    }
     let mut wrong = preview.parent;
     wrong.preview_id = OrderPreviewId::new();
     assert_error(

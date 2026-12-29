@@ -208,3 +208,76 @@ async fn bracket_limits_count_prior_legs_exactly_once() -> TestResult {
     submit_live_group_order(live, &LocalCandidateLiveGroupWriter, &mut store).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn stored_brackets_bind_each_candidate_and_keep_the_original_group() -> TestResult {
+    use ibkr_agent_gateway::testing::{
+        audit::{AuditHmacKey, SqliteAuditWriter},
+        domain::{AccountMode, OrderPreviewId, ValidatedOrderId},
+        orders::create_bracket_order_preview,
+    };
+    let db = SqliteAuditWriter::connect(
+        "sqlite::memory:",
+        std::sync::Arc::new(AuditHmacKey::ephemeral()?),
+    )
+    .await?;
+    let group = group(live::account_id())?;
+    let preview = create_bracket_order_preview(&group)?;
+    let lookup = || {
+        db.load_order_group_for_previews(
+            &group.parent.preview_id,
+            &group.take_profit.preview_id,
+            &group.stop_loss.preview_id,
+        )
+    };
+    for leg in 0..3 {
+        let mut wrong_preview = preview.clone();
+        [
+            &mut wrong_preview.parent,
+            &mut wrong_preview.take_profit,
+            &mut wrong_preview.stop_loss,
+        ][leg]
+            .validated_order_id = ValidatedOrderId::new();
+        assert!(
+            matches!(db.append_order_group(&wrong_preview,&group).await,Err(e) if e.code==ErrorCode::OrderValidationFailed)
+        );
+        let mut wrong_account = group.clone();
+        [
+            &mut wrong_account.parent,
+            &mut wrong_account.take_profit,
+            &mut wrong_account.stop_loss,
+        ][leg]
+            .account_id = AccountId::from_static("U9876543");
+        assert!(
+            matches!(db.append_order_group(&preview,&wrong_account).await,Err(e) if e.code==ErrorCode::OrderValidationFailed)
+        );
+    }
+    assert!(lookup().await?.is_none());
+    db.append_order_group(&preview, &group).await?;
+    let mut substitute = group.clone();
+    substitute.stop_loss.preview_id = OrderPreviewId::new();
+    assert!(
+        db.append_order_group(&create_bracket_order_preview(&substitute)?, &substitute)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        lookup().await?.ok_or("lost original")?.validated_group,
+        group
+    );
+    assert!(
+        db.append_order_preview_for_mode(&preview.parent, &group.parent, AccountMode::Unknown)
+            .await
+            .is_err()
+    );
+    db.append_order_preview(&preview.parent, &group.parent)
+        .await?;
+    assert_eq!(
+        db.load_order_preview(&group.parent.preview_id)
+            .await?
+            .ok_or("missing leg")?
+            .account_mode,
+        Some(AccountMode::Paper)
+    );
+    Ok(())
+}
