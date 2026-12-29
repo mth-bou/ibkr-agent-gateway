@@ -271,3 +271,73 @@ impl Insight {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::internal::{
+        audit::AuditHmacKey, backend::factory::create_demo_backend,
+        sidecar::network::backend::RelayBackend,
+    };
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn report_dispatch_rejects_missing_accounts_and_unsupported_relay_operations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let demo = create_demo_backend(Default::default())?;
+        let relay = RelayBackend::new(
+            "http://127.0.0.1:1/".parse()?,
+            "synthetic-gateway-test-credential-only",
+        )?;
+        let audit =
+            SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                .await?;
+        let scopes = ScopeSet::read_only([PORTFOLIO_READ, MARKETDATA_READ])?;
+        let report = find("ibkr_cash_balances").ok_or("report missing")?;
+        for (args, code) in [
+            (json!({}), ErrorCode::ConfigInvalid),
+            (json!({"account_id":" "}), ErrorCode::InputMissingAccount),
+        ] {
+            let denied = report.execute(&*demo, &audit, &scopes, &args).await;
+            assert_eq!(denied.err().map(|e| e.code), Some(code));
+        }
+        let details = find("ibkr_instrument_details").ok_or("details missing")?;
+        let args = json!({"contract_id":"265598"});
+        for result in [
+            details.execute(&relay, &audit, &scopes, &args).await,
+            market::execute(&relay, details.name, &args).await,
+        ] {
+            assert_eq!(
+                result.err().map(|e| e.code),
+                Some(ErrorCode::BrokerCapabilityUnavailable)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unregistered_report_and_market_handlers_have_no_fallback_data()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let demo = create_demo_backend(Default::default())?;
+        let audit =
+            SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                .await?;
+        let scopes = ScopeSet::read_only([PORTFOLIO_READ, MARKETDATA_READ])?;
+        for unknown in [
+            tool("unknown_report", PORTFOLIO_READ, Handler::Report, ""),
+            tool("unknown_market", MARKETDATA_READ, Handler::Market, ""),
+        ] {
+            assert!(find(unknown.name).is_none());
+            assert_eq!(reports::schema(unknown.name), Value::Bool(false));
+            assert_eq!(market::schema(unknown.name), Value::Bool(false));
+            let args = json!({"account_id":"DU1234567","contract_id":"265598"});
+            assert!(
+                unknown
+                    .execute(&*demo, &audit, &scopes, &args)
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+}

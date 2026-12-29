@@ -494,26 +494,18 @@ async fn group_limit_contexts(
         if let (Some(existing), Some(prior)) = (&mut context.session_notional, &group_notional)
             && existing.currency == prior.currency
         {
-            existing.amount = existing.amount.checked_add(prior.amount).ok_or_else(|| {
-                GatewayError::new(
-                    ErrorCode::LiveLimitRefused,
-                    "Bracket exposure exceeds decimal range",
-                    false,
-                    None,
-                )
-            })?;
+            existing.amount = existing
+                .amount
+                .checked_add(prior.amount)
+                .ok_or_else(exposure_overflow)?;
         }
         if let Some(notional) = live_order_notional(order) {
             match &mut group_notional {
                 Some(total) if total.currency == notional.currency => {
-                    total.amount = total.amount.checked_add(notional.amount).ok_or_else(|| {
-                        GatewayError::new(
-                            ErrorCode::LiveLimitRefused,
-                            "Bracket exposure exceeds decimal range",
-                            false,
-                            None,
-                        )
-                    })?;
+                    total.amount = total
+                        .amount
+                        .checked_add(notional.amount)
+                        .ok_or_else(exposure_overflow)?;
                 }
                 Some(_) => {}
                 None => group_notional = Some(notional),
@@ -522,6 +514,15 @@ async fn group_limit_contexts(
         contexts.push(context);
     }
     Ok(contexts)
+}
+
+fn exposure_overflow() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::LiveLimitRefused,
+        "Bracket exposure exceeds decimal range",
+        false,
+        None,
+    )
 }
 
 fn live_order_notional(order: &crate::internal::domain::ValidatedOrder) -> Option<Money> {
@@ -600,18 +601,19 @@ fn missing_preview() -> GatewayError {
 mod tests {
     use super::*;
     use crate::internal::approval::ApprovalService;
+    use crate::internal::audit::AuditHmacKey;
     use crate::internal::backend::{FakeBackend, FakeFixtureStore};
+    use std::sync::Arc;
 
-    #[tokio::test]
-    async fn bracket_deadlines_are_exclusive_at_dispatch() -> Result<(), GatewayError> {
+    async fn fixture() -> Result<(ValidatedOrderGroup, [ApprovalRecord; 3]), GatewayError> {
         let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi"));
-        let (mut group, mode) = build_group_from_args(&backend, &serde_json::json!({
+        let (group, mode) = build_group_from_args(&backend, &serde_json::json!({
             "account_id": "DU1234567", "symbol": "AAPL", "side": "buy", "quantity": "1",
             "entry_limit_price": "100", "take_profit_limit_price": "110", "stop_loss_stop_price": "95"
         })).await?;
         assert_eq!(mode, AccountMode::Paper);
         let mut service = ApprovalService::default();
-        let mut approvals = [&group.parent, &group.take_profit, &group.stop_loss].map(|leg| {
+        let approvals = [&group.parent, &group.take_profit, &group.stop_loss].map(|leg| {
             service.create_for(
                 leg.preview_id.clone(),
                 leg.account_id.clone(),
@@ -620,6 +622,120 @@ mod tests {
                 ApprovalPurpose::LiveBracket,
             )
         });
+        Ok((group, approvals))
+    }
+
+    #[tokio::test]
+    async fn approval_loading_rejects_missing_cross_account_and_wrong_purpose_legs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let audit =
+            SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                .await?;
+        let (group, approvals) = fixture().await?;
+        let args = serde_json::json!({
+            "parent_approval_id":approvals[0].approval_id,
+            "take_profit_approval_id":approvals[1].approval_id,
+            "stop_loss_approval_id":approvals[2].approval_id,
+        });
+        for approval in &approvals {
+            audit.append_approval(approval).await?;
+        }
+        let missing =
+            load_approved_order(&audit, &group.account_id, "parent_approval_id", &args).await;
+        assert_eq!(
+            missing.err().map(|e| e.code),
+            Some(ErrorCode::PaperApprovalRequired)
+        );
+        let preview = create_bracket_order_preview(&group)?;
+        for (leg, order) in [
+            (&preview.parent, &group.parent),
+            (&preview.take_profit, &group.take_profit),
+            (&preview.stop_loss, &group.stop_loss),
+        ] {
+            audit
+                .append_order_preview_for_mode(leg, order, AccountMode::Live)
+                .await?;
+        }
+        audit.append_order_group(&preview, &group).await?;
+        let wrong =
+            load_group_from_approvals(&audit, &group.account_id, &args, ApprovalPurpose::Paper)
+                .await;
+        assert_eq!(
+            wrong.err().map(|e| e.code),
+            Some(ErrorCode::PaperApprovalRequired)
+        );
+        let approved = load_group_from_approvals(
+            &audit,
+            &group.account_id,
+            &args,
+            ApprovalPurpose::LiveBracket,
+        )
+        .await?;
+        assert_eq!(approved.group, group);
+        let mut orphan = approvals[0].clone();
+        orphan.approval_id = ApprovalId::new();
+        orphan.account_id = AccountId::from_static("other");
+        audit.append_approval(&orphan).await?;
+        let crossed = load_approved_order(
+            &audit,
+            &orphan.account_id,
+            "id",
+            &serde_json::json!({"id":orphan.approval_id}),
+        )
+        .await;
+        assert_eq!(
+            crossed.err().map(|e| e.code),
+            Some(ErrorCode::ApprovalPreviewMismatch)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bracket_counters_include_prior_legs_and_reject_bad_contracts_or_overflow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rust_decimal::Decimal;
+        let audit =
+            SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                .await?;
+        let (mut group, _) = fixture().await?;
+        let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi"));
+        let snapshot = backend.market_snapshot(&group.parent.contract_id).await?;
+        let policy = LiveLimitPolicy::default();
+        let contexts =
+            group_limit_contexts(&snapshot, &audit, &group.account_id, &policy, &group).await?;
+        for (index, prior) in [0, 100, 210].into_iter().enumerate() {
+            assert_eq!(contexts[index].submitted_in_session, u32::try_from(index)?);
+            assert_eq!(
+                contexts[index].session_notional.as_ref().map(|n| n.amount),
+                Some(Decimal::from(prior))
+            );
+        }
+        group.take_profit.contract_id = crate::internal::domain::ContractId::from_static("wrong");
+        let crossed =
+            group_limit_contexts(&snapshot, &audit, &group.account_id, &policy, &group).await;
+        assert_eq!(
+            crossed.err().map(|e| e.code),
+            Some(ErrorCode::PaperApprovalRequired)
+        );
+        group.take_profit.contract_id = group.parent.contract_id.clone();
+        group
+            .parent
+            .limit_price
+            .as_mut()
+            .ok_or("parent price")?
+            .amount = Decimal::MAX;
+        let overflow =
+            group_limit_contexts(&snapshot, &audit, &group.account_id, &policy, &group).await;
+        assert_eq!(
+            overflow.err().map(|e| e.code),
+            Some(ErrorCode::LiveLimitRefused)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bracket_deadlines_are_exclusive_at_dispatch() -> Result<(), GatewayError> {
+        let (mut group, mut approvals) = fixture().await?;
         let cutoff = OffsetDateTime::now_utc() + time::Duration::SECOND;
         approvals[2].expires_at = cutoff;
         check_bracket_expiry(&group, &approvals, cutoff - time::Duration::NANOSECOND)?;

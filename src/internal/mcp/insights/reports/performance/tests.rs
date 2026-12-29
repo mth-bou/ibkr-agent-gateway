@@ -8,6 +8,30 @@ use wiremock::{
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
+#[tokio::test]
+async fn incomplete_or_incomparable_series_never_produce_a_benchmark() -> TestResult {
+    let backend = create_demo_backend(Default::default())?;
+    let sample = demo(DEMO_ACCOUNT, "7D");
+    let mut without_nav = sample.clone();
+    without_nav["nav"] = Value::Null;
+    let series = Series::parse(&without_nav, DEMO_ACCOUNT)?;
+    let summary = series.summary()?;
+    for field in ["baseline_date", "start_nav", "end_nav"] {
+        assert_eq!(summary.get(field), Some(&Value::Null));
+    }
+    assert!(series.benchmark(&*backend, "265598", "7D").await.is_err());
+    let mut series = Series::parse(&sample, DEMO_ACCOUNT)?;
+    assert!(
+        series
+            .benchmark(&*backend, "265598", "unknown")
+            .await
+            .is_err()
+    );
+    series.measure = "MWR".into();
+    assert!(series.benchmark(&*backend, "265598", "7D").await.is_err());
+    Ok(())
+}
+
 #[test]
 fn rejects_mismatched_accounts_dates_lengths_and_malformed_nav() {
     let data = demo(DEMO_ACCOUNT, "7D");

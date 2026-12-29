@@ -82,6 +82,10 @@ async fn demo_reads_keep_identity_order_and_refuse_unknown_instruments() -> Test
     assert_eq!(details["instrument_type"], "STK");
     for (name, args) in [
         (DETAILS, json!({"contract_id":"123"})),
+        (
+            CORRELATION,
+            json!({"contract_ids":["8314"],"duration":"1m","bar_size":"1d"}),
+        ),
         (SNAPSHOTS, json!({"contract_ids":["123"]})),
         (SNAPSHOTS, json!({"contract_ids":["0"]})),
         (SNAPSHOTS, json!({"contract_ids":[]})),
@@ -213,6 +217,8 @@ fn correlation_uses_common_timestamps_before_returns_and_rejects_bad_series() ->
         bar.close.amount = Decimal::from(close);
     }
     assert!((correlation::calculate(&a, &b)?.0 + 1.).abs() < 1e-12);
+    // Both samples meet the minimum length, but share only two timestamps.
+    assert!(correlation::calculate(&a[..3], &a[1..4]).is_err());
     for bar in &mut b {
         bar.close.amount = Decimal::TEN;
     }
@@ -264,6 +270,25 @@ async fn portal(
         },
         policy,
     )?)
+}
+
+#[tokio::test]
+async fn portal_instrument_details_exclude_unadvertised_metadata() -> TestResult {
+    let server = MockServer::start().await;
+    let backend = portal(&server, MarketDataPolicy::default(), Value::Null).await?;
+    Mock::given(method("GET"))
+        .and(path("/iserver/contract/265598/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "con_id":265598,"symbol":"AAPL","currency":"USD","instrument_type":"STK",
+            "exchange":"SMART","underlying_con_id":0,"irrelevant":"private marker"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let details = execute(&*backend, DETAILS, &json!({"contract_id":"265598"})).await?;
+    assert_eq!(details["symbol"], "AAPL");
+    assert!(!details.to_string().contains("private marker"));
+    Ok(())
 }
 
 #[tokio::test]
