@@ -1,7 +1,7 @@
 //! Exercise OS environment and process boundaries without modifying the parent process.
 use std::process::Command;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 fn command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ibkr-agent"));
@@ -81,23 +81,16 @@ fn compatibility_probe_on_unavailable_loopback_root_redacts_the_configured_token
     Ok(())
 }
 
-#[tokio::test]
-async fn relay_diagnostics_use_the_session_probe_and_skip_ungranted_account_reads() -> TestResult {
+async fn run_doctor(
+    backend: &str,
+    server: &wiremock::MockServer,
+) -> TestResult<std::process::Output> {
     use serde_json::json;
-    use wiremock::{
-        Mock, MockServer, ResponseTemplate,
-        matchers::{method, path},
-    };
-    let server = MockServer::start().await;
-    Mock::given(method("POST")).and(path("/v1/broker"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "Ok": {"status":"usable", "backend":"client_portal_gateway", "checked_at":"2026-10-12T10:00:00Z", "last_keepalive_at":null}
-        }))).expect(1).mount(&server).await;
     let config = std::env::temp_dir().join(format!("{}.json", uuid::Uuid::new_v4()));
     std::fs::write(
         &config,
         serde_json::to_vec(&json!({
-            "broker":{"backend":"sidecar_relay","base_url":server.uri()},
+            "broker":{"backend":backend,"base_url":server.uri()},
             "auth":{"enabled_scopes":["ibkr:health:read"]},
             "audit":{"sqlite_path":"sqlite::memory:","hmac_secret_env":"IBKR_TEST_KEY"}
         }))?,
@@ -110,14 +103,30 @@ async fn relay_diagnostics_use_the_session_probe_and_skip_ungranted_account_read
         .arg(&config)
         .args(["doctor", "--json"]);
     let output = doctor.output().await?;
+    std::fs::remove_file(config)?;
+    Ok(output)
+}
+
+#[tokio::test]
+async fn relay_diagnostics_use_the_session_probe_and_skip_ungranted_account_reads() -> TestResult {
+    use serde_json::json;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v1/broker"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Ok": {"status":"usable", "backend":"client_portal_gateway", "checked_at":"2026-10-12T10:00:00Z", "last_keepalive_at":null}
+        }))).expect(1).mount(&server).await;
+    let output = run_doctor("sidecar_relay", &server).await?;
     assert!(output.status.success(), "{output:?}");
     let result: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(result["mode"], "relay");
     assert_eq!(result["accounts"], "skipped_missing_scope");
     server.verify().await;
     server.reset().await;
-    let failed = doctor.output().await?;
-    std::fs::remove_file(config)?;
+    let failed = run_doctor("sidecar_relay", &server).await?;
     assert!(!failed.status.success());
     let error: serde_json::Value = serde_json::from_slice(&failed.stderr)?;
     assert!(
@@ -177,5 +186,69 @@ fn doctor_rejects_nonusable_sessions_even_without_a_broker_error_code() -> TestR
         );
     }
     std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn unsafe_profile_paths_and_unreadable_keys_fail_before_creating_output() -> TestResult {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir)?;
+    for invalid in ["profile\nname", "profile%20name", "profile#1"] {
+        let path = dir.join(invalid);
+        let message = configuration_error(command().args(["init", "--directory"]).arg(&path))?;
+        assert!(!message.contains(invalid));
+        assert!(!path.exists());
+    }
+    let key = dir.join("invalid.key");
+    std::fs::write(&key, [0xff; 64])?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let output = dir.join("backup.ibkr");
+    let message = configuration_error(
+        command()
+            .args(["state", "backup", "--database"])
+            .arg(dir.join("missing.db"))
+            .arg("--output")
+            .arg(&output)
+            .arg("--hmac-secret-file")
+            .arg(&key),
+    )?;
+    assert!(message.contains("secret file"));
+    assert!(!output.exists());
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_broker_login_response_never_reaches_diagnostic_output() -> TestResult {
+    use serde_json::json;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/iserver/auth/status"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"authenticated":"private-session-value"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let failed = run_doctor("client_portal_gateway", &server).await?;
+    assert!(!failed.status.success());
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("private-session-value"));
+    let error: serde_json::Value = serde_json::from_slice(&failed.stderr)?;
+    assert_eq!(error["code"], "BROKER_RESPONSE_INVALID");
+    assert!(
+        error["user_action"]
+            .as_str()
+            .ok_or("missing guidance")?
+            .contains("base_url")
+    );
     Ok(())
 }
