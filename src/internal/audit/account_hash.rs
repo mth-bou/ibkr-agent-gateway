@@ -8,12 +8,12 @@ use super::redaction::hmac_sha256_hex;
 use crate::internal::domain::{AccountIdHash, ErrorCode, GatewayError};
 use ring::rand::{SecureRandom, SystemRandom};
 
-/// Minimum entropy size for an audit HMAC key (32 bytes = SHA-256 block size).
+/// Minimum length in bytes for an audit HMAC key.
 pub const MIN_AUDIT_HMAC_KEY_BYTES: usize = 32;
 
 /// Key material used to HMAC account identifiers before audit storage.
 ///
-/// Construction enforces a minimum length of [`MIN_AUDIT_HMAC_KEY_BYTES`]. The
+/// Construction requires at least 32 bytes of key material. The
 /// type intentionally suppresses key material from [`std::fmt::Debug`] and
 /// performs constant-time equality comparisons.
 #[derive(Clone)]
@@ -23,7 +23,7 @@ impl AuditHmacKey {
     /// Constructs a key from caller-supplied bytes.
     ///
     /// Returns a configuration error when the byte slice is shorter than
-    /// [`MIN_AUDIT_HMAC_KEY_BYTES`].
+    /// 32 bytes.
     pub fn new(bytes: impl Into<Vec<u8>>) -> Result<Self, GatewayError> {
         let bytes = bytes.into();
         if bytes.len() < MIN_AUDIT_HMAC_KEY_BYTES {
