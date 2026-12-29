@@ -5,6 +5,7 @@ pub(crate) mod capabilities;
 mod discovery;
 pub mod http_auth;
 pub mod http_server;
+pub(crate) mod insights;
 pub mod keepalive;
 pub mod live_orders;
 pub mod oauth_metadata;

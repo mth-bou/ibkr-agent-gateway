@@ -1,5 +1,12 @@
 //! Client Portal Gateway HTTP client.
 
+#[path = "batch.rs"]
+mod batch;
+#[path = "events.rs"]
+pub(crate) mod events;
+#[path = "order_impact.rs"]
+mod order_impact;
+
 use super::models::{
     CpapiAccountsResponse, CpapiContractsResponse, CpapiExecutionsResponse,
     CpapiHistoricalBarsResponse, CpapiJsonResponse, CpapiMarketSnapshotResponse,
@@ -180,6 +187,29 @@ impl ClientPortalClient {
     pub async fn accounts(&self) -> Result<CpapiAccountsResponse, GatewayError> {
         let accounts = self.get_json(&["portfolio", "accounts"], &[]).await?;
         Ok(CpapiAccountsResponse { accounts })
+    }
+
+    /// The ledger requires account discovery in the same authenticated session.
+    pub(crate) async fn ledger(
+        &self,
+        account: &crate::internal::domain::AccountId,
+    ) -> Result<serde_json::Value, GatewayError> {
+        if !self
+            .accounts()
+            .await?
+            .accounts
+            .iter()
+            .any(|a| a.account_id == account.as_str())
+        {
+            return Err(GatewayError::new(
+                ErrorCode::InputUnauthorizedAccount,
+                "The selected account is unavailable",
+                false,
+                None,
+            ));
+        }
+        self.get_json(&["portfolio", account.as_str(), "ledger"], &[])
+            .await
     }
 
     /// Calls the account summary endpoint family.
