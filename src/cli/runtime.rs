@@ -56,6 +56,17 @@ pub struct CliRuntime {
     verify_tls: bool,
 }
 
+pub(super) async fn recover_orders(
+    audit_writer: &SqliteAuditWriter,
+    backend: &dyn IbkrBackend,
+) -> Result<(), GatewayError> {
+    recover_pending_order_idempotency(audit_writer, backend).await?;
+    audit_writer
+        .rebuild_live_order_pending_from_idempotency()
+        .await?;
+    Ok(())
+}
+
 impl CliRuntime {
     /// Builds the runtime from an optional CLI config path.
     pub async fn load(config_path: Option<&Path>) -> Result<Self, GatewayError> {
@@ -101,14 +112,6 @@ impl CliRuntime {
             local_ca_file: config.local_ca_file,
             verify_tls: config.verify_tls,
         })
-    }
-
-    pub(super) async fn recover_orders(&self) -> Result<(), GatewayError> {
-        recover_pending_order_idempotency(&self.audit_writer, self.backend.as_ref()).await?;
-        self.audit_writer
-            .rebuild_live_order_pending_from_idempotency()
-            .await?;
-        Ok(())
     }
 
     fn client_portal_writer_client(&self) -> Result<ClientPortalClient, GatewayError> {

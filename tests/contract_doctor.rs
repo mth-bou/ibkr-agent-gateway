@@ -245,3 +245,57 @@ async fn failed_session_or_empty_accounts_produce_only_a_safe_actionable_error()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn mcp_inspection_and_invalid_startup_never_recover_pending_orders() -> TestResult {
+    use sqlx_core::query::query;
+    use sqlx_sqlite::SqlitePool;
+    let home = Home::new()?;
+    let server = MockServer::start().await;
+    home.configure_cpapi(&server, &["ibkr:health:read"])?;
+    let inspect = [
+        "mcp",
+        "serve",
+        "--transport",
+        "stdio",
+        "--describe",
+        "--json",
+    ];
+    let command = || {
+        let mut cmd = home.command();
+        cmd.args(CONFIG).stdin(std::process::Stdio::null());
+        cmd
+    };
+    assert!(command().args(inspect).output().await?.status.success());
+    let db = SqlitePool::connect(&format!(
+        "sqlite://{}",
+        home.0.join("private-state.db").display()
+    ))
+    .await?;
+    query("INSERT INTO order_idempotency_records (idempotency_key, request_hash, created_at, payload_json, status, updated_at) VALUES ('pending-demo', 'hash', 1, ?1, 'pending_writer', 1)")
+        .bind(json!({"workflow":"paper","operation":"submit","account_id":"DU1234567"}).to_string())
+        .execute(&db).await?;
+    db.close().await;
+    assert!(command().args(inspect).output().await?.status.success());
+    assert_eq!(request_count(&server).await?, 0);
+    for args in [
+        &["mcp", "serve", "--transport", "http"][..],
+        &[
+            "mcp",
+            "serve",
+            "--transport",
+            "stdio",
+            "--enable-paper-simulation",
+        ],
+    ] {
+        assert!(!command().args(args).output().await?.status.success());
+        assert_eq!(request_count(&server).await?, 0);
+    }
+    let started = command()
+        .args(["mcp", "serve", "--transport", "stdio"])
+        .output()
+        .await?;
+    assert!(started.status.success());
+    assert!(request_count(&server).await? > 0);
+    Ok(())
+}

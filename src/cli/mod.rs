@@ -788,9 +788,12 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
 
 // Keep early returns and `?` inside the command's audit boundary.
 async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayError> {
-    // Neither diagnostics nor an operator stop should trigger order recovery.
-    if !matches!(cli.command, Command::KillSwitch { .. } | Command::Doctor) {
-        runtime.recover_orders().await?;
+    // MCP performs recovery only when starting a server, after checking transport flags.
+    if !matches!(
+        cli.command,
+        Command::KillSwitch { .. } | Command::Doctor | Command::Mcp { .. }
+    ) {
+        runtime::recover_orders(&runtime.audit_writer, runtime.backend.as_ref()).await?;
     }
     match &cli.command {
         Command::Init(_) | Command::State { .. } | Command::CompatProbe { .. } => {

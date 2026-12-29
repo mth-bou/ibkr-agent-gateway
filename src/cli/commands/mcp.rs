@@ -114,6 +114,7 @@ pub async fn serve(
             if options.describe {
                 crate::internal::mcp::server::stdio_summary(scopes, options.enable_paper_simulation)
             } else {
+                crate::cli::runtime::recover_orders(audit_writer, backend).await?;
                 return serve_stdio(
                     backend,
                     audit_writer,
@@ -147,6 +148,7 @@ pub async fn serve(
             if options.describe {
                 crate::internal::mcp::server::http_summary(&config)?
             } else {
+                crate::cli::runtime::recover_orders(audit_writer, backend).await?;
                 return serve_http(
                     backend,
                     audit_writer,
