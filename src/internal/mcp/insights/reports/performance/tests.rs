@@ -1,0 +1,139 @@
+use super::super::{DEMO_ACCOUNT, execute};
+use super::*;
+use crate::internal::{
+    audit::AuditHmacKey,
+    backend::{ClientPortalBackend, factory::create_demo_backend},
+    cpapi::ClientPortalClient,
+};
+use std::sync::Arc;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{body_json, method, path},
+};
+
+type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+#[test]
+fn rejects_mismatched_accounts_dates_lengths_and_malformed_nav() {
+    let data = demo(DEMO_ACCOUNT, "7D");
+    for (field, value) in [
+        ("rc", json!(400)),
+        ("included", json!(["foreign"])),
+        ("pm", json!("other")),
+        ("cps/data/0/id", json!("foreign")),
+        ("nav/data/0/id", json!("foreign")),
+        ("nav/data/0/baseCurrency", json!("EUR")),
+        ("cps/freq", json!("M")),
+        ("cps/data", json!([])),
+        ("cps/data/0/returns", json!([1])),
+        ("cps/dates/1", json!("20260511")),
+        ("cps/dates/0", json!("not a date")),
+        ("nav/data/0/navs", json!([])),
+        ("nav/data/0/startNAV/date", json!("20260630")),
+    ] {
+        let mut bad = data.clone();
+        let pointer = format!("/{field}");
+        if let Some(v) = bad.pointer_mut(&pointer) {
+            *v = value
+        }
+        assert!(Series::parse(&bad, DEMO_ACCOUNT).is_err(), "{field}");
+    }
+}
+
+#[test]
+fn risk_uses_chained_returns_and_declines_insufficient_or_non_twr_data() -> TestResult {
+    let mut series = Series::parse(&demo(DEMO_ACCOUNT, "7D"), DEMO_ACCOUNT)?;
+    series.returns = vec![Decimal::new(1, 1), Decimal::new(-1, 2)]; // +10%, then -10%.
+    let risk = series.risk()?;
+    assert_eq!(risk["worst_day_pct"], "-10");
+    assert_eq!(risk["max_drawdown_pct"], "-10");
+    assert_eq!(risk["daily_sample_volatility_pct"], "14.14213562");
+    series.measure = "MWR".into();
+    assert!(series.risk().is_err());
+    series.measure = "TWR".into();
+    for invalid_values in [
+        vec![Decimal::ZERO],
+        vec![Decimal::NEGATIVE_ONE, Decimal::ZERO],
+        vec![Decimal::ZERO, Decimal::MAX],
+    ] {
+        series.returns = invalid_values;
+        assert!(series.risk().is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn demo_compares_only_aligned_prices_in_the_same_currency() -> TestResult {
+    let backend = create_demo_backend(Default::default())?;
+    let account = AccountId::from_static(DEMO_ACCOUNT);
+    let name = "ibkr_portfolio_performance";
+    let args = json!({"benchmark_contract_id":"265598","include_series":true});
+    let report = execute(backend.as_ref(), name, &account, &args).await?;
+    assert_eq!(report["source"], "demo");
+    assert_eq!(report["baseline_date"], "2026-05-08");
+    assert_eq!(report["end"], "2026-05-14");
+    assert_eq!(report["observations"], 4);
+    assert_eq!(report["series"].as_array().ok_or("series")?.len(), 4);
+    assert_eq!(report["benchmark"]["basis"], "closing_price_only");
+    assert_eq!(report["return_pct"], "0");
+    let risk = execute(
+        backend.as_ref(),
+        "ibkr_portfolio_risk",
+        &account,
+        &json!({}),
+    )
+    .await?;
+    assert_eq!(risk["risk"]["max_drawdown_pct"], "-2.94117647");
+    for period in ["1D", "7D", "MTD", "1M", "YTD", "1Y"] {
+        let r = execute(backend.as_ref(), name, &account, &json!({"period":period})).await?;
+        assert_eq!(r["requested_period"], period);
+        assert!(r.get("series").is_none());
+    }
+    let mut series = Series::parse(&demo(DEMO_ACCOUNT, "7D"), DEMO_ACCOUNT)?;
+    series.currency = "EUR".into();
+    assert!(
+        series
+            .benchmark(backend.as_ref(), "265598", "7D")
+            .await
+            .is_err()
+    );
+    series.baseline = None;
+    assert!(
+        series
+            .benchmark(backend.as_ref(), "265598", "7D")
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn performance_preserves_ibkr_return_instead_of_dividing_nav_after_deposits() -> TestResult {
+    let server = MockServer::start().await;
+    let backend = ClientPortalBackend::new(
+        ClientPortalClient::new(format!("{}/v1/api/", server.uri()).parse()?, true)?,
+        Arc::new(AuditHmacKey::ephemeral()?),
+    );
+    let mut sample = demo(DEMO_ACCOUNT, "7D");
+    sample["nav"]["data"][0]["navs"][3] = json!(150000);
+    sample["extra"] = json!("private");
+    Mock::given(method("POST"))
+        .and(path("/v1/api/pa/performance"))
+        .and(body_json(json!({"period":"7D","acctIds":[DEMO_ACCOUNT]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sample))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let result = execute(
+        &backend,
+        "ibkr_portfolio_performance",
+        &AccountId::from_static(DEMO_ACCOUNT),
+        &json!({"period":"7D"}),
+    )
+    .await?;
+    assert_eq!(result["end_nav"], "150000");
+    assert_eq!(result["return_pct"], "0");
+    assert_eq!(result["source"], "client_portal");
+    assert!(!result.to_string().contains("private"));
+    Ok(())
+}

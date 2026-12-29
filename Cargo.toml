@@ -82,7 +82,7 @@ config = "0.15"
 hmac = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 ring = "0.17"
-rust_decimal = { version = "1", features = ["serde"] }
+rust_decimal = { version = "1", features = ["serde", "maths"] }
 schemars = { version = "0.8", features = ["uuid1"] }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }

@@ -9,12 +9,17 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+mod performance;
+
 type Result<T> = std::result::Result<T, GatewayError>;
 const DEMO_ACCOUNT: &str = "DU1234567";
 const MAX_ROWS: usize = 500;
 
 pub(crate) fn schema(name: &str) -> Value {
     match name {
+        "ibkr_portfolio_performance" | "ibkr_portfolio_risk" => {
+            performance::schema(name == "ibkr_portfolio_risk")
+        }
         "ibkr_cash_balances" => object_schema(&["account_id"]),
         "ibkr_transactions_history" | "ibkr_dividends" => {
             let mut s =
@@ -61,6 +66,9 @@ pub(crate) async fn execute(
         _ => return Err(unavailable()),
     };
     let mut report = match name {
+        "ibkr_portfolio_performance" | "ibkr_portfolio_risk" => {
+            performance::report(backend, account, args, name == "ibkr_portfolio_risk").await?
+        }
         "ibkr_cash_balances" => cash(backend, account).await?,
         "ibkr_transactions_history" | "ibkr_dividends" => {
             transactions(backend, account, args, name == "ibkr_dividends").await?
