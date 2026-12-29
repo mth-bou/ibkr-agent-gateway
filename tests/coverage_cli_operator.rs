@@ -145,6 +145,70 @@ fn init_rejects_an_existing_profile_before_loading_any_settings() -> TestResult 
     Ok(())
 }
 
+#[tokio::test]
+async fn remote_startup_reports_a_busy_port_without_disclosing_token_material() -> TestResult {
+    use serde_json::{Value, json};
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = occupied.local_addr()?.to_string();
+    let config = std::env::temp_dir().join(format!("{}.json", uuid::Uuid::new_v4()));
+    let token = uuid::Uuid::new_v4().to_string();
+    let settings = json!({
+        "broker":{"backend":"fake"},
+        "auth":{"profile":"read-only"},
+        "audit":{"sqlite_path":"sqlite::memory:","hmac_secret_env":"IBKR_TEST_KEY"},
+        "safety":{"remote_mcp_enabled":true},
+        "remote_mcp":{
+            "enabled":true, "resource":"https://gateway.invalid/mcp",
+            "audiences":["https://gateway.invalid/mcp"], "issuer":"https://issuer.invalid/",
+            "jwks_url":"https://issuer.invalid/keys", "allowed_scopes":["ibkr:health:read"],
+            "token_id_hmac_secret_env":"IBKR_TEST_TOKEN"
+        }
+    });
+    std::fs::write(&config, serde_json::to_vec(&settings)?)?;
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_ibkr-agent"));
+    server
+        .kill_on_drop(true)
+        .env("IBKR_TEST_KEY", uuid::Uuid::new_v4().to_string())
+        .env("IBKR_TEST_TOKEN", &token)
+        .args(["--json", "--config"])
+        .arg(&config)
+        .args([
+            "mcp",
+            "serve",
+            "--transport",
+            "http",
+            "--enable-remote-mcp",
+            "--bind",
+            &address,
+        ]);
+    let output =
+        tokio::time::timeout(std::time::Duration::from_secs(10), server.output()).await??;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&output.stderr)?;
+    assert_eq!(error["code"], "BROKER_BACKEND_UNAVAILABLE", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .ok_or("missing message")?
+            .contains(&address)
+    );
+    assert!(!error.to_string().contains(&token));
+
+    let message = configuration_error(
+        command()
+            .env_remove("IBKR_TEST_TOKEN")
+            .env("IBKR_TEST_KEY", uuid::Uuid::new_v4().to_string())
+            .arg("--config")
+            .arg(&config)
+            .arg("health"),
+    )?;
+    std::fs::remove_file(config)?;
+    assert!(message.contains("remote_mcp.token_id_hmac_secret_env"));
+    assert!(!message.contains("IBKR_TEST_TOKEN"));
+    Ok(())
+}
+
 #[test]
 fn doctor_rejects_nonusable_sessions_even_without_a_broker_error_code() -> TestResult {
     use serde_json::json;

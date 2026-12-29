@@ -101,6 +101,48 @@ fn blank_account_invalidates_the_entire_live_allowlist() -> Result<(), Box<dyn s
 }
 
 #[test]
+fn one_invalid_account_rejects_the_entire_paper_allowlist() -> Result<(), Box<dyn std::error::Error>>
+{
+    for bad_account in [" ", "U1234567"] {
+        let config = super::PaperTradingConfigFile {
+            enabled: true,
+            allowed_accounts: vec!["DU1234567".into(), bad_account.into()],
+        };
+        let error = config
+            .into_paper_config()
+            .err()
+            .ok_or("invalid account accepted")?;
+        assert_eq!(error.code, ErrorCode::ConfigInvalid);
+        assert!(!error.message.contains("1234567"));
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_remote_token_sources_fail_without_disclosing_their_location()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = uuid::Uuid::new_v4().to_string();
+    for config in [
+        RemoteMcpConfigFile {
+            token_id_hmac_secret_file: Some(std::env::temp_dir().join(&source)),
+            ..Default::default()
+        },
+        RemoteMcpConfigFile {
+            token_id_hmac_secret_env: Some(source.clone()),
+            ..Default::default()
+        },
+    ] {
+        let error = config
+            .into_remote_mcp_config()
+            .err()
+            .ok_or("missing key accepted")?;
+        assert_eq!(error.code, ErrorCode::ConfigInvalid);
+        assert!(!error.message.contains(&source));
+    }
+    Ok(())
+}
+
+#[test]
 fn remote_token_conflicts_do_not_read_or_expose_other_key_sources()
 -> Result<(), Box<dyn std::error::Error>> {
     for (file, env, direct) in [

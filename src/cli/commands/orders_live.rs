@@ -484,13 +484,13 @@ mod configured_policy_tests {
     };
     use rust_decimal::Decimal;
 
-    fn sample_policy() -> LiveLimitPolicy {
-        LiveLimitPolicy {
+    fn sample_policy() -> Result<LiveLimitPolicy, &'static str> {
+        Ok(LiveLimitPolicy {
             policy_id: "operator-policy".to_string(),
             enabled: true,
             max_notional: Some(Money {
                 amount: Decimal::new(500, 0),
-                currency: CurrencyCode::new("EUR").unwrap_or_else(|| unreachable!()),
+                currency: CurrencyCode::new("EUR").ok_or("invalid fixture currency")?,
             }),
             max_quantity: Some(Quantity::new(Decimal::new(3, 0))),
             allowed_symbols: vec!["MSFT".to_string()],
@@ -506,17 +506,17 @@ mod configured_policy_tests {
             }),
             max_price_deviation_bps: Some(100),
             max_quote_age_seconds: Some(5),
-        }
+        })
     }
 
     #[test]
     fn explicit_live_limits_are_preserved_and_must_match_the_policy_id()
-    -> Result<(), crate::internal::domain::GatewayError> {
+    -> Result<(), Box<dyn std::error::Error>> {
         let config = crate::internal::config::LiveTradingConfig {
             risk_policy_id: Some("operator-policy".to_string()),
             ..Default::default()
         };
-        let policy = sample_policy();
+        let policy = sample_policy()?;
         assert_eq!(
             super::configured_live_limit_policy(&config, Some(&policy))?,
             policy
@@ -530,17 +530,18 @@ mod configured_policy_tests {
     }
 
     #[test]
-    fn zero_or_missing_live_bounds_are_configuration_errors() {
+    fn zero_or_missing_live_bounds_are_configuration_errors() -> Result<(), &'static str> {
         let config = crate::internal::config::LiveTradingConfig {
             risk_policy_id: Some("operator-policy".to_string()),
             ..Default::default()
         };
-        let mut policy = sample_policy();
+        let mut policy = sample_policy()?;
         policy.max_quantity = None;
         assert!(super::configured_live_limit_policy(&config, Some(&policy)).is_err());
-        let mut policy = sample_policy();
+        let mut policy = sample_policy()?;
         policy.max_quote_age_seconds = Some(0);
         assert!(super::configured_live_limit_policy(&config, Some(&policy)).is_err());
+        Ok(())
     }
 
     #[test]

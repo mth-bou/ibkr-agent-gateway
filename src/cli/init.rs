@@ -370,6 +370,9 @@ mod tests {
         assert_eq!(options.profile, Some(Profile::Paper));
         assert_eq!(options.paper_account.as_deref(), Some("DU1234567"));
         assert_eq!(options.ca_file.as_deref(), Some(Path::new("ca.pem")));
+        let mut prompts = Vec::new();
+        options.interactive(&mut io::empty(), &mut prompts)?;
+        assert!(prompts.is_empty());
         Ok(())
     }
 
@@ -389,6 +392,17 @@ mod tests {
         )?;
         assert_eq!(config["remote_mcp"]["issuer"], "https://issuer/");
         options.interactive(&mut io::empty(), &mut io::sink())?;
+        for mut answers in [
+            &b"fake\nresearch\nremote\n"[..],
+            &b"fake\nresearch\nremote\nhttps://host/mcp\n"[..],
+            &b"fake\nresearch\nremote\nhttps://host/mcp\nhttps://issuer/\n"[..],
+        ] {
+            assert!(
+                InitOptions::default()
+                    .interactive(&mut answers, &mut io::sink())
+                    .is_err()
+            );
+        }
         Ok(())
     }
 
