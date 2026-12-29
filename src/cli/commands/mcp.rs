@@ -10,7 +10,9 @@ use crate::internal::domain::{
     ErrorCode, GatewayError, HistoricalBarsRequest, LocalUserId, OrdersHistoryRequest,
     ReadOnlyOrderStatus, RequestId, SessionId,
 };
-use crate::internal::mcp::{registry, tools::orders_paper::PAPER_ORDER_SIMULATE_TOOL};
+use crate::internal::mcp::{
+    capabilities::Capabilities, registry, tools::orders_paper::PAPER_ORDER_SIMULATE_TOOL,
+};
 use crate::internal::orders::LiveOrderWriter;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -109,14 +111,18 @@ pub async fn serve(
             Some("Use the authorized kill-switch open command with a reason".to_string()),
         ));
     }
+    let capabilities = Capabilities::new(
+        backend.kind(),
+        live_config,
+        options.live_limit_policy,
+        options.paper_trading_config,
+        options.simulate_paper_groups,
+        options.enable_paper_simulation,
+    );
     let summary = match options.transport {
         "stdio" => {
             if options.describe {
-                crate::internal::mcp::server::stdio_summary(
-                    scopes,
-                    options.enable_paper_simulation,
-                    options.simulate_paper_groups,
-                )
+                crate::internal::mcp::server::stdio_summary(scopes, capabilities)
             } else {
                 crate::cli::runtime::recover_orders(audit_writer, backend).await?;
                 return serve_stdio(
@@ -150,7 +156,7 @@ pub async fn serve(
             let mut config = options.remote_mcp_config.clone();
             config.bind_address = options.bind.to_string();
             if options.describe {
-                crate::internal::mcp::server::http_summary(&config, options.simulate_paper_groups)?
+                crate::internal::mcp::server::http_summary(&config, capabilities)?
             } else {
                 crate::cli::runtime::recover_orders(audit_writer, backend).await?;
                 return serve_http(
@@ -1108,6 +1114,16 @@ struct StdioToolRuntime<'a> {
 }
 
 impl StdioToolRuntime<'_> {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::new(
+            self.backend.kind(),
+            self.live_config,
+            self.live_limit_policy,
+            self.paper_trading_config,
+            self.simulate_paper_groups,
+            self.enable_paper_simulation,
+        )
+    }
     fn find_tool(&self, name: &str) -> Option<crate::internal::mcp::ToolSchema> {
         if name == PAPER_ORDER_SIMULATE_TOOL {
             registry::paper_simulation_schema(self.scopes, self.enable_paper_simulation)
@@ -1154,7 +1170,7 @@ async fn handle_stdio_request(runtime: &StdioToolRuntime<'_>, request: &Value) -
         "tools/list" => Some(jsonrpc_result(
             id,
             json!({
-                "tools": registry::transport_tool_schemas(runtime.scopes, runtime.enable_paper_simulation, runtime.simulate_paper_groups)
+                "tools": registry::transport_tool_schemas(runtime.scopes, runtime.capabilities())
                     .into_iter()
                     .map(crate::internal::mcp::ToolSchema::discovery_entry)
                     .collect::<Vec<_>>()
@@ -3915,7 +3931,8 @@ mod runtime_regression_tests {
     #[tokio::test]
     async fn discovery_describes_effects_for_every_tool_including_the_demo()
     -> Result<(), Box<dyn std::error::Error>> {
-        let harness = Harness::new().await?;
+        let mut harness = Harness::new().await?;
+        harness.live.enabled = true;
         let mut runtime = harness.tools();
         runtime.enable_paper_simulation = true;
         let response = handle_stdio_request(
@@ -3993,11 +4010,11 @@ mod runtime_regression_tests {
                 expected.push("ibkr_paper_bracket_order_submit");
             }
             assert_eq!(
-                stdio_summary(&harness.scopes, false, simulate_groups).tools,
+                stdio_summary(&harness.scopes, stdio.capabilities()).tools,
                 expected
             );
             assert_eq!(
-                http_summary(&harness.remote, simulate_groups)?.tools,
+                http_summary(&harness.remote, stdio.capabilities())?.tools,
                 expected
             );
             for listing in [
@@ -4042,14 +4059,14 @@ mod runtime_regression_tests {
             .collect::<Vec<_>>();
         assert_eq!(listed.len(), 2);
         for summary in [
-            stdio_summary(&harness.scopes, false, true),
-            http_summary(&harness.remote, true)?,
+            stdio_summary(&harness.scopes, harness.tools().capabilities()),
+            http_summary(&harness.remote, harness.tools().capabilities())?,
         ] {
             assert_eq!(json!(summary.tools), json!(listed));
             assert!(summary.status.contains(" 2 "));
         }
         assert!(
-            http_summary(&harness.remote, true)?
+            http_summary(&harness.remote, harness.tools().capabilities())?
                 .status
                 .contains("OAuth scopes")
         );
@@ -4273,7 +4290,7 @@ mod runtime_regression_tests {
         assert_eq!(denied["error"]["code"], -32602);
         assert!(registry::find_local_tool_schema(name).is_none());
         assert!(
-            !http_summary(&harness.remote, true)?
+            !http_summary(&harness.remote, harness.tools().capabilities())?
                 .tools
                 .iter()
                 .any(|tool| tool == name)
@@ -4295,7 +4312,9 @@ mod runtime_regression_tests {
         assert_eq!(tools.iter().filter(|tool| tool["name"] == name).count(), 1);
         assert_eq!(
             tools.len(),
-            stdio_summary(runtime.scopes, true, true).tools.len()
+            stdio_summary(runtime.scopes, runtime.capabilities())
+                .tools
+                .len()
         );
         let request = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
             "params":{"name":name,"arguments":args}});

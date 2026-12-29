@@ -26,6 +26,9 @@ impl RelayBackend {
 }
 #[async_trait]
 impl IbkrBackend for RelayBackend {
+    fn kind(&self) -> crate::internal::domain::BrokerBackendKind {
+        crate::internal::domain::BrokerBackendKind::SidecarRelay
+    }
     async fn session_status(&self) -> BackendResult<BrokerSessionStatus> {
         self.call(ReadRequest::SessionStatus {}).await
     }

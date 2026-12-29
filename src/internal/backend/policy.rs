@@ -8,6 +8,15 @@ pub(super) struct PolicyBackend {
 }
 #[async_trait]
 impl IbkrBackend for PolicyBackend {
+    fn kind(&self) -> BrokerBackendKind {
+        self.inner.kind()
+    }
+    fn portal_client(&self) -> Option<&crate::internal::cpapi::ClientPortalClient> {
+        self.inner.portal_client()
+    }
+    fn market_policy(&self) -> Option<&MarketDataPolicy> {
+        Some(&self.policy)
+    }
     async fn session_status(&self) -> BackendResult<BrokerSessionStatus> {
         self.inner.session_status().await
     }

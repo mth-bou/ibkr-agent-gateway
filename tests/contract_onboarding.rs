@@ -255,6 +255,14 @@ fn local_profiles_select_scopes_and_writers_without_enabling_live_trading() -> T
             assert_eq!(report["stdio_tools"], tools.len());
         }
         assert!(tools.iter().any(|tool| tool == "ibkr_order_preview"));
+        assert!(!tools.iter().any(|tool| tool == "ibkr_limits_status"));
+        for tool in ["ibkr_pnl_daily", "ibkr_pnl_realtime", "ibkr_orders_history"] {
+            assert_eq!(
+                tools.iter().any(|name| name == tool),
+                backend == "fake",
+                "{tool}"
+            );
+        }
         assert!(tools.iter().all(|tool| !tool.contains("_live_")));
         assert_eq!(
             tools.iter().any(|tool| tool == "ibkr_paper_order_submit"),

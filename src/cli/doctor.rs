@@ -4,7 +4,7 @@ use super::{output::print_output, profile::StdioMode, runtime::CliRuntime};
 use crate::internal::{
     auth::ACCOUNTS_READ,
     domain::{BrokerBackendKind, BrokerSessionVisibility, ErrorCode, GatewayError},
-    mcp::registry::transport_tool_schemas,
+    mcp::{capabilities::Capabilities, registry::transport_tool_schemas},
 };
 use serde_json::json;
 use std::time::Duration;
@@ -74,8 +74,14 @@ pub(super) async fn run(runtime: &CliRuntime, json: bool) -> Result<(), GatewayE
     };
     let tools = transport_tool_schemas(
         &runtime.scopes,
-        runtime.stdio_mode == StdioMode::Simulation,
-        runtime.stdio_mode != StdioMode::BrokerPaper,
+        Capabilities::new(
+            backend,
+            &runtime.live_trading_config,
+            runtime.live_limit_policy.as_ref(),
+            &runtime.paper_trading_config,
+            runtime.stdio_mode != StdioMode::BrokerPaper,
+            runtime.stdio_mode == StdioMode::Simulation,
+        ),
     )
     .len();
     let oauth = if runtime.remote_mcp_config.enabled {

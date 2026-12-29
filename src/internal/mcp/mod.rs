@@ -1,6 +1,7 @@
 //! Provider-neutral MCP tool registry and transports.
 
 pub mod audit;
+pub(crate) mod capabilities;
 mod discovery;
 pub mod http_auth;
 pub mod http_server;

@@ -39,6 +39,12 @@ impl ClientPortalBackend {
 
 #[async_trait]
 impl IbkrBackend for ClientPortalBackend {
+    fn kind(&self) -> crate::internal::domain::BrokerBackendKind {
+        crate::internal::domain::BrokerBackendKind::ClientPortalGateway
+    }
+    fn portal_client(&self) -> Option<&ClientPortalClient> {
+        Some(&self.client)
+    }
     async fn session_status(&self) -> BackendResult<crate::internal::domain::BrokerSessionStatus> {
         let response = self.client.session_status().await?;
         Ok(map_session_response(response))

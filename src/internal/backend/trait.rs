@@ -18,6 +18,21 @@ pub type BackendResult<T> = Result<T, GatewayError>;
 /// Typed read-only broker backend boundary.
 #[async_trait]
 pub trait IbkrBackend: Send + Sync {
+    /// Identifies the source for capability-aware MCP discovery.
+    fn kind(&self) -> crate::internal::domain::BrokerBackendKind {
+        crate::internal::domain::BrokerBackendKind::Fake
+    }
+
+    /// Only direct Client Portal backends have a local HTTP client.
+    fn portal_client(&self) -> Option<&crate::internal::cpapi::ClientPortalClient> {
+        None
+    }
+
+    /// The gateway's quote policy also applies to multi-instrument reads.
+    fn market_policy(&self) -> Option<&crate::internal::domain::MarketDataPolicy> {
+        None
+    }
+
     /// Returns broker session status without secrets.
     async fn session_status(&self) -> BackendResult<BrokerSessionStatus>;
 

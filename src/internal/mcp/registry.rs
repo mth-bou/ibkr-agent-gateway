@@ -1,5 +1,6 @@
 //! MCP tool registry.
 
+use super::capabilities::Capabilities;
 use super::{
     schemas::{
         ToolSchema, object_schema, object_schema_with_optional, safe_array_output_schema,
@@ -8,8 +9,8 @@ use super::{
     tools::{
         approvals::approvals_create_schema,
         order_groups::{
-            PAPER_BRACKET_ORDER_SUBMIT_TOOL, bracket_order_preview_schema,
-            live_bracket_order_submit_schema, paper_bracket_order_submit_schema,
+            bracket_order_preview_schema, live_bracket_order_submit_schema,
+            paper_bracket_order_submit_schema,
         },
         order_preview::order_preview_schema,
         orders_live::{
@@ -172,20 +173,19 @@ pub fn local_tool_schemas() -> Vec<ToolSchema> {
 /// Returns local MCP tool schemas visible to the provided scope set.
 #[must_use]
 pub fn local_tool_schemas_for_scopes(scopes: &ScopeSet) -> Vec<ToolSchema> {
-    transport_tool_schemas(scopes, false, true)
+    transport_tool_schemas(scopes, Capabilities::CATALOG)
 }
 
 /// Filter discovery only. Direct calls still run the writer's capability checks.
 pub(crate) fn transport_tool_schemas(
     scopes: &ScopeSet,
-    enable_paper_simulation: bool,
-    simulate_paper_groups: bool,
+    capabilities: Capabilities,
 ) -> Vec<ToolSchema> {
     local_tool_schemas()
         .into_iter()
         .filter(|tool| scopes.contains(&tool.scope))
-        .filter(|tool| simulate_paper_groups || tool.name != PAPER_BRACKET_ORDER_SUBMIT_TOOL)
-        .chain(paper_simulation_schema(scopes, enable_paper_simulation))
+        .filter(|tool| capabilities.supports(&tool.name))
+        .chain(paper_simulation_schema(scopes, capabilities.simulation))
         .collect()
 }
 
