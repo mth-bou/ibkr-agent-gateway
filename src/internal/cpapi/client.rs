@@ -748,6 +748,16 @@ impl ClientPortalClient {
             return Err(map_status_error(response.status()));
         }
 
+        // This client never requests byte ranges. A fragment may parse as a
+        // standalone JSON value but cannot establish a full snapshot or receipt.
+        if response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+            || response
+                .headers()
+                .contains_key(reqwest::header::CONTENT_RANGE)
+        {
+            return Err(invalid_broker_response());
+        }
+
         if response
             .content_length()
             .is_some_and(|length| length > self.max_body_bytes as u64)
@@ -1588,3 +1598,7 @@ mod read_failure_boundaries {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "response_tests.rs"]
+mod response_tests;
