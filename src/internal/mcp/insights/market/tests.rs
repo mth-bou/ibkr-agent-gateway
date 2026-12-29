@@ -149,6 +149,8 @@ async fn greeks_weight_signed_positions_without_converting_currency() -> TestRes
     assert!(result["totals"].get("implied_volatility").is_none());
     for (key, value) in [
         ("currency", "EUR"),
+        ("quantity", "invalid quantity"),
+        ("multiplier", "invalid multiplier"),
         ("contract_id", "700001"),
         ("quantity", "0"),
         ("multiplier", "-1"),
@@ -159,6 +161,9 @@ async fn greeks_weight_signed_positions_without_converting_currency() -> TestRes
         bad["positions"][1][key] = json!(value);
         assert!(execute(&*demo, GREEKS, &bad).await.is_err());
     }
+    let mut invalid_currency = basket();
+    invalid_currency["positions"][0]["currency"] = json!("invalid");
+    assert!(execute(&*demo, GREEKS, &invalid_currency).await.is_err());
     Ok(())
 }
 

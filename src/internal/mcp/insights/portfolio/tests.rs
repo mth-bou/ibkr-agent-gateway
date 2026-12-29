@@ -157,6 +157,8 @@ async fn rebalance_compares_targets_without_orders_or_cross_currency_sums()
 fn targets_must_be_unique_and_balanced_within_each_currency() -> Result<()> {
     for values in [
         json!([]),
+        json!([{"contract_id":"0","currency":"USD","target_pct":"100"}]),
+        json!([{"contract_id":"123","target_pct":"100"}]),
         json!([{"contract_id":"123","currency":"USD","target_pct":"50"},{"contract_id":"123","currency":"USD","target_pct":"50"}]),
         json!([{"contract_id":"123","currency":"USD","target_pct":"50"},{"contract_id":"345","currency":"EUR","target_pct":"50"}]),
         json!([{"contract_id":"123","currency":"USD","target_pct":"-10"}]),

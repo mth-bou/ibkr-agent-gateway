@@ -206,3 +206,14 @@ fn metadata(name: &str) -> (Effect, &'static str) {
         _ => (BrokerOrder, "Unclassified gateway operation."),
     }
 }
+
+#[test]
+fn newly_registered_tools_default_to_conservative_effect_hints() {
+    let mut tool = super::tools::audit::audit_tail_schema();
+    tool.name = "unclassified".into();
+    let hints = &tool.discovery_entry()["annotations"];
+    assert_eq!(hints["destructiveHint"], true);
+    assert_eq!(hints["openWorldHint"], true);
+    assert_eq!(hints["readOnlyHint"], false);
+    assert_eq!(hints["idempotentHint"], false);
+}

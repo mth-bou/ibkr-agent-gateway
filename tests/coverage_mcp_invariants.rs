@@ -211,6 +211,11 @@ fn argument_errors_report_safe_actionable_constraints() -> TestResult {
         ("unknown", json!({}), "Unknown MCP tool"),
         ("ibkr_audit_tail", json!({"limit":-1}), "at least 0"),
         (
+            "ibkr_audit_export",
+            json!({"limit":u64::MAX}),
+            "at most 4294967295",
+        ),
+        (
             "ibkr_paper_order_modify",
             modify,
             "at least one order change",
