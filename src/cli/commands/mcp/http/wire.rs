@@ -18,9 +18,6 @@ pub(super) async fn read_http_request(
             return Err(invalid_http_request("HTTP request ended before headers"));
         }
         buffer.extend_from_slice(&chunk[..read]);
-        if buffer.len() > MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES {
-            return Err(invalid_http_request("HTTP request is too large"));
-        }
         if let Some(index) = find_header_end(&buffer) {
             if index + 4 > MAX_HTTP_HEADER_BYTES {
                 return Err(invalid_http_request("HTTP request headers are too large"));
@@ -35,14 +32,10 @@ pub(super) async fn read_http_request(
     let header_text = std::str::from_utf8(header_bytes)
         .map_err(|_| invalid_http_request("HTTP request headers are not UTF-8"))?;
     let mut lines = header_text.split("\r\n");
-    let request_line = lines
-        .next()
-        .filter(|line| !line.trim().is_empty())
-        .ok_or_else(|| invalid_http_request("HTTP request line is missing"))?;
-    let mut request_parts = request_line.split_whitespace();
+    let mut request_parts = lines.next().unwrap_or_default().split_whitespace();
     let method = request_parts
         .next()
-        .ok_or_else(|| invalid_http_request("HTTP method is missing"))?
+        .ok_or_else(|| invalid_http_request("HTTP request line is missing"))?
         .to_string();
     let path = request_parts
         .next()
@@ -59,9 +52,6 @@ pub(super) async fn read_http_request(
     }
     let mut headers = BTreeMap::new();
     for line in lines {
-        if line.trim().is_empty() {
-            continue;
-        }
         let Some((name, value)) = line.split_once(':') else {
             return Err(invalid_http_request("HTTP header is malformed"));
         };
@@ -168,21 +158,11 @@ pub(super) async fn write_http_response(
     stream.flush().await.map_err(io_error)
 }
 
-const fn http_reason(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        202 => "Accepted",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        408 => "Request Timeout",
-        429 => "Too Many Requests",
-        500 => "Internal Server Error",
-        503 => "Service Unavailable",
-        _ => "OK",
-    }
+fn http_reason(status: u16) -> &'static str {
+    axum::http::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|code| code.canonical_reason())
+        .unwrap_or_default()
 }
 
 fn invalid_http_request(message: &str) -> GatewayError {

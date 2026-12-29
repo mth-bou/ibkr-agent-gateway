@@ -60,6 +60,7 @@ async fn http_framing_rejects_ambiguous_lengths_and_oversized_terminated_headers
             "a".repeat(MAX_HTTP_HEADER_BYTES)
         ),
         "POST /mcp HTTP/1.1 EXTRA\r\n\r\n".to_string(),
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\n \t\r\nContent-Length: 2\r\n\r\n{}".to_string(),
     ] {
         assert!(parse_wire_request(request.into_bytes()).await.is_err());
     }
