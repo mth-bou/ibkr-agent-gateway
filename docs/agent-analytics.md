@@ -61,6 +61,8 @@ Periods are `7D`, `MTD`, `1M` (default), `YTD` and `1Y`. Performance also
 accepts `1D`. Check the reported dates and observation count. Cumulative returns may be
 time-weighted (TWR) or money-weighted (MWR). A benchmark requires TWR and
 matching currency and closing dates. It compares price returns only.
+The history request extends beyond the report period to include the starting
+close. A missing close makes the comparison unavailable.
 Risk requires at least two daily TWR observations and reports daily sample
 volatility, worst daily return and maximum drawdown as percentages.
 `risk.daily_observations` excludes any initial reference point.

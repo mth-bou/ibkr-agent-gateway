@@ -202,10 +202,13 @@ impl Series {
         let bars = backend
             .historical_bars(&HistoricalBarsRequest {
                 contract_id: ContractId::new(contract).ok_or_else(invalid)?,
-                duration: if matches!(period, "1Y" | "YTD") {
-                    "1y"
-                } else {
-                    "1m"
+                // startNAV may be the previous trading day's close. Request
+                // a longer daily history and still require both exact dates.
+                duration: match period {
+                    "1D" | "7D" => "1m",
+                    "MTD" | "1M" => "3m",
+                    "YTD" | "1Y" => "2y",
+                    _ => return Err(invalid()),
                 }
                 .into(),
                 bar_size: "1d".into(),

@@ -243,7 +243,7 @@ impl IbkrBackend for FakeBackend {
         &self,
         request: &HistoricalBarsRequest,
     ) -> BackendResult<Vec<HistoricalBar>> {
-        if request.duration == "1m" && request.bar_size == "1d" {
+        if matches!(request.duration.as_str(), "1m" | "3m" | "2y") && request.bar_size == "1d" {
             match request.contract_id.as_str() {
                 "265598" => return fixture!(self, "history_aapl_daily.json"),
                 "8314" => return fixture!(self, "history_ibm_daily.json"),

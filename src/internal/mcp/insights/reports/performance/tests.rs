@@ -3,7 +3,7 @@ use super::*;
 use crate::internal::backend::factory::create_demo_backend;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{body_json, method, path},
+    matchers::{body_json, method, path, query_param},
 };
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -153,6 +153,55 @@ async fn demo_compares_only_aligned_prices_in_the_same_currency() -> TestResult 
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn benchmark_fetches_the_close_before_the_report_window() -> TestResult {
+    let server = MockServer::start().await;
+    let backend = portal(&server)?;
+    for (endpoint, response) in [
+        ("accounts", json!({})),
+        (
+            "contract/265598/info",
+            json!({"conid":265598, "currency":"USD"}),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/api/iserver/{endpoint}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .mount(&server)
+            .await;
+    }
+    let bar = |day: Date, close: u32| {
+        let timestamp = day.midnight().assume_utc().unix_timestamp() * 1_000;
+        json!({"t":timestamp,"o":close,"h":close,"l":close,"c":close,"v":100})
+    };
+    for (period, history, baseline) in [
+        ("7D", "1m", "20260506"),
+        ("1M", "3m", "20260413"),
+        ("1Y", "2y", "20250513"),
+    ] {
+        let mut sample = demo(DEMO_ACCOUNT, period);
+        sample["nav"]["data"][0]["startNAV"]["date"] = json!(baseline);
+        let mut series = Series::parse(&sample, DEMO_ACCOUNT)?;
+        let (start, nav) = series.baseline.ok_or("baseline")?;
+        let end = *series.dates.last().ok_or("end")?;
+        Mock::given(method("GET"))
+            .and(path("/v1/api/iserver/marketdata/history"))
+            .and(query_param("period", history))
+            .and(query_param("bar", "1d"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "volumeFactor":1, "data":[bar(start,100),bar(end,110)]
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let comparison = series.benchmark(&backend, "265598", period).await?;
+        assert_eq!(comparison["return_pct"], "10");
+        series.baseline = Some((start - time::Duration::DAY, nav));
+        assert!(series.benchmark(&backend, "265598", period).await.is_err());
+    }
     Ok(())
 }
 
