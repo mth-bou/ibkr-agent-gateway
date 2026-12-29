@@ -129,11 +129,12 @@ impl ClientPortalClient {
 }
 
 fn validate_path_segment(value: &str) -> Result<&str, GatewayError> {
-    if value.is_empty()
+    // URL path construction silently drops dot segments, changing the target.
+    if matches!(value, "" | "." | "..")
         || value.trim() != value
         || value
             .chars()
-            .any(|ch| ch.is_ascii_control() || matches!(ch, '/' | '?' | '#'))
+            .any(|ch| ch.is_ascii_control() || matches!(ch, '/' | '\\' | '?' | '#'))
     {
         return Err(invalid_endpoint());
     }

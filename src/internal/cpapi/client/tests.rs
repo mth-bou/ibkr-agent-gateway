@@ -64,31 +64,25 @@ fn endpoint_encodes_query_values_without_raw_interpolation()
 }
 
 #[test]
-fn endpoint_rejects_path_separator_in_path_segments() -> Result<(), Box<dyn std::error::Error>> {
-    let error = client()?.endpoint(&["portfolio", "DU123/../other", "summary"], &[]);
-    let Err(error) = error else {
-        return Err("path traversal-like account ids should be rejected".into());
-    };
-
-    assert!(error.message.contains("Invalid Client Portal Gateway"));
+fn broker_ids_cannot_collapse_or_split_an_endpoint() -> Result<(), Box<dyn std::error::Error>> {
+    let client = client()?;
+    for id in ["DU123/../other", ".", "..", r"DU123\other"] {
+        let endpoint = client.endpoint(&["portfolio", id, "summary"], &[]);
+        assert!(
+            matches!(endpoint, Err(error) if error.code == super::ErrorCode::ConfigInvalid),
+            "unexpected endpoint for {id}"
+        );
+    }
     Ok(())
 }
 
 #[test]
 fn endpoint_rejects_empty_or_control_query_values() -> Result<(), Box<dyn std::error::Error>> {
-    let empty = client()?.endpoint(&["iserver", "secdef", "search"], &[("symbol", "")]);
-    let Err(empty) = empty else {
-        return Err("empty query values should be rejected".into());
-    };
-    let control = client()?.endpoint(
-        &["iserver", "secdef", "search"],
-        &[("symbol", "AAPL\nMSFT")],
-    );
-    let Err(control) = control else {
-        return Err("control characters should be rejected".into());
-    };
-
-    assert_eq!(empty.code, control.code);
+    let client = client()?;
+    for symbol in ["", "AAPL\nMSFT", "AAPL\0"] {
+        let endpoint = client.endpoint(&["iserver", "secdef", "search"], &[("symbol", symbol)]);
+        assert!(matches!(endpoint, Err(error) if error.code == super::ErrorCode::ConfigInvalid));
+    }
     Ok(())
 }
 // Broker fixtures follow the official Web API v1 endpoint reference,
