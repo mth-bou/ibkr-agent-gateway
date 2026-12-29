@@ -2,7 +2,10 @@
 
 use super::checks::run_risk_checks;
 use super::policy::{RiskDecision, RiskPolicy};
-use crate::internal::domain::{ErrorCode, GatewayError, Money, OrderIntent, PreviewOrderType};
+use crate::internal::domain::{
+    CurrencyCode, ErrorCode, GatewayError, Money, OrderContractInput, OrderIntent,
+    PreviewOrderType, ValidatedOrder,
+};
 use rust_decimal::Decimal;
 
 /// Validates typed intent shape and then runs deterministic policy checks.
@@ -43,38 +46,65 @@ pub fn validate_order_intent(
 
 /// Shape validation shared by the risk engine and resolved-order construction.
 pub(crate) fn validate_financial_values(intent: &OrderIntent) -> Result<(), GatewayError> {
-    if intent.quantity.value <= Decimal::ZERO {
+    let currency = match &intent.contract {
+        OrderContractInput::Query { currency, .. } => Some(currency),
+        OrderContractInput::ContractId { .. } => None,
+    };
+    validate_values(
+        intent.order_type,
+        intent.quantity.value,
+        intent.limit_price.as_ref(),
+        intent.stop_price.as_ref(),
+        intent.trailing_amount.as_ref(),
+        intent.trailing_percent,
+        currency,
+    )
+}
+
+/// Recheck persisted and SDK-supplied tickets at the broker boundary.
+pub(crate) fn validate_ticket_values(order: &ValidatedOrder) -> Result<(), GatewayError> {
+    validate_values(
+        order.order_type,
+        order.quantity.value,
+        order.limit_price.as_ref(),
+        order.stop_price.as_ref(),
+        order.trailing_amount.as_ref(),
+        order.trailing_percent,
+        None,
+    )
+}
+
+fn validate_values(
+    order_type: PreviewOrderType,
+    quantity: Decimal,
+    limit_price: Option<&Money>,
+    stop_price: Option<&Money>,
+    trailing_amount: Option<&Money>,
+    trailing_percent: Option<Decimal>,
+    contract_currency: Option<&CurrencyCode>,
+) -> Result<(), GatewayError> {
+    if quantity <= Decimal::ZERO {
         return Err(financial_error("Quantity must be positive"));
     }
-    if intent.order_type.is_unbounded_stop() && intent.limit_price.is_some() {
+    if order_type.is_unbounded_stop() && limit_price.is_some() {
         return Err(financial_error(
             "Stop and trailing stop orders cannot have a limit price",
         ));
     }
-    if intent.order_type != PreviewOrderType::TrailingStop
-        && (intent.trailing_amount.is_some() || intent.trailing_percent.is_some())
+    if order_type != PreviewOrderType::TrailingStop
+        && (trailing_amount.is_some() || trailing_percent.is_some())
     {
         return Err(financial_error(
             "Trailing offsets require a trailing stop order",
         ));
     }
-    if intent.order_type == PreviewOrderType::Limit && intent.stop_price.is_some() {
+    if order_type == PreviewOrderType::Limit && stop_price.is_some() {
         return Err(financial_error("A limit order cannot have a stop price"));
     }
-    let mut currency = None;
-    if let crate::internal::domain::OrderContractInput::Query {
-        currency: value, ..
-    } = &intent.contract
-    {
-        currency = Some(value);
-    }
-    for price in [
-        &intent.limit_price,
-        &intent.stop_price,
-        &intent.trailing_amount,
-    ]
-    .into_iter()
-    .flatten()
+    let mut currency = contract_currency;
+    for price in [limit_price, stop_price, trailing_amount]
+        .into_iter()
+        .flatten()
     {
         if price.amount <= Decimal::ZERO {
             return Err(financial_error(
@@ -87,12 +117,12 @@ pub(crate) fn validate_financial_values(intent: &OrderIntent) -> Result<(), Gate
             ));
         }
         currency = Some(&price.currency);
-        if price.amount.checked_mul(intent.quantity.value).is_none() {
+        if price.amount.checked_mul(quantity).is_none() {
             return Err(financial_error("Order notional exceeds decimal precision"));
         }
     }
-    if intent.order_type == PreviewOrderType::TrailingStop {
-        validate_trailing_offset(intent.trailing_amount.as_ref(), intent.trailing_percent)?;
+    if order_type == PreviewOrderType::TrailingStop {
+        validate_trailing_offset(trailing_amount, trailing_percent)?;
     }
     Ok(())
 }

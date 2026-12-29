@@ -228,20 +228,7 @@ pub(super) fn build_order_body(
     order: &ValidatedOrder,
     idempotency_key: Option<&IdempotencyKey>,
 ) -> Result<Value, GatewayError> {
-    let order_type = match order.order_type {
-        PreviewOrderType::Limit => "LMT",
-        PreviewOrderType::Market => {
-            return Err(GatewayError::new(
-                ErrorCode::OrderValidationFailed,
-                "Broker submit refuses market orders",
-                false,
-                Some("Submit a limit order with an explicit price".to_string()),
-            ));
-        }
-        PreviewOrderType::Stop => "STP",
-        PreviewOrderType::StopLimit => "STP LMT",
-        PreviewOrderType::TrailingStop => "TRAIL",
-    };
+    crate::internal::risk::validate::validate_ticket_values(order)?;
     let side = match order.side {
         OrderSide::Buy => "BUY",
         OrderSide::Sell => "SELL",
@@ -250,11 +237,12 @@ pub(super) fn build_order_body(
         TimeInForce::Day => "DAY",
         TimeInForce::GoodTillCancelled => "GTC",
     };
-    let conid: i64 = order
-        .contract_id
-        .as_str()
-        .parse()
-        .map_err(|_| invalid_order_field("conid"))?;
+    let raw = order.contract_id.as_str();
+    let conid = raw
+        .parse::<i64>()
+        .ok()
+        .filter(|value| *value > 0 && raw.bytes().all(|byte| byte.is_ascii_digit()))
+        .ok_or_else(|| invalid_order_field("conid"))?;
 
     let mut order_object = Map::new();
     order_object.insert(
@@ -265,6 +253,7 @@ pub(super) fn build_order_body(
         order_object.insert("cOID".to_string(), Value::String(key.as_str().to_string()));
     }
     order_object.insert("conid".to_string(), Value::Number(conid.into()));
+    let order_type = insert_order_prices(order, &mut order_object)?;
     order_object.insert(
         "orderType".to_string(),
         Value::String(order_type.to_string()),
@@ -275,7 +264,6 @@ pub(super) fn build_order_body(
         "quantity".to_string(),
         decimal_to_json(order.quantity.value),
     );
-    insert_order_prices(order, &mut order_object)?;
 
     Ok(Value::Object({
         let mut map = Map::new();
@@ -290,41 +278,50 @@ pub(super) fn build_order_body(
 fn insert_order_prices(
     order: &ValidatedOrder,
     order_object: &mut Map<String, Value>,
-) -> Result<(), GatewayError> {
+) -> Result<&'static str, GatewayError> {
     match order.order_type {
         PreviewOrderType::Limit => {
             let limit_price = required_money(order.limit_price.as_ref(), "limit")?;
             order_object.insert("price".to_string(), decimal_to_json(limit_price.amount));
+            Ok("LMT")
         }
         PreviewOrderType::Stop => {
             let stop_price = required_money(order.stop_price.as_ref(), "stop")?;
             order_object.insert("price".to_string(), decimal_to_json(stop_price.amount));
+            Ok("STP")
         }
         PreviewOrderType::StopLimit => {
             let limit_price = required_money(order.limit_price.as_ref(), "limit")?;
             let stop_price = required_money(order.stop_price.as_ref(), "stop")?;
             order_object.insert("price".to_string(), decimal_to_json(limit_price.amount));
             order_object.insert("auxPrice".to_string(), decimal_to_json(stop_price.amount));
+            Ok("STP LMT")
         }
         PreviewOrderType::TrailingStop => {
-            let (kind, offset) = match (&order.trailing_amount, order.trailing_percent) {
-                (Some(amount), None) if amount.amount > Decimal::ZERO => ("amt", amount.amount),
-                (None, Some(percent))
-                    if percent > Decimal::ZERO && percent < Decimal::from(100) =>
-                {
-                    ("%", percent)
-                }
-                _ => return Err(invalid_order_field("trailing offset")),
+            let (kind, offset) = if let Some(amount) = &order.trailing_amount {
+                ("amt", amount.amount)
+            } else {
+                (
+                    "%",
+                    order
+                        .trailing_percent
+                        .ok_or_else(|| invalid_order_field("trailing offset"))?,
+                )
             };
             order_object.insert("trailingType".into(), Value::String(kind.into()));
             order_object.insert("trailingAmt".into(), decimal_to_json(offset));
             if let Some(stop) = &order.stop_price {
                 order_object.insert("price".into(), decimal_to_json(stop.amount));
             }
+            Ok("TRAIL")
         }
-        PreviewOrderType::Market => unreachable!("market orders are refused before price mapping"),
+        PreviewOrderType::Market => Err(GatewayError::new(
+            ErrorCode::OrderValidationFailed,
+            "Broker submit refuses market orders",
+            false,
+            Some("Submit a limit order with an explicit price".to_string()),
+        )),
     }
-    Ok(())
 }
 
 fn required_money<'a>(value: Option<&'a Money>, field: &str) -> Result<&'a Money, GatewayError> {

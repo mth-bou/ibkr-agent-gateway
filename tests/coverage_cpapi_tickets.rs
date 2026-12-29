@@ -1,0 +1,136 @@
+#![cfg(feature = "unstable-internal-test-support")]
+
+#[path = "common/live.rs"]
+mod live;
+
+use ibkr_agent_gateway::testing::{
+    config::PaperTradingConfig,
+    cpapi::{ClientPortalClient, ClientPortalLiveWriter, ClientPortalPaperWriter},
+    domain::{AccountId, ContractId, CurrencyCode, ErrorCode, OrderSide, PreviewOrderType},
+    orders::{IdempotencyKey, LiveOrderWriter, PaperOrderWriter},
+};
+use rust_decimal::Decimal;
+use serde_json::json;
+use url::Url;
+use wiremock::matchers::{body_json, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn client(server: &MockServer) -> Result<ClientPortalClient, Box<dyn std::error::Error>> {
+    Ok(ClientPortalClient::new(Url::parse(&server.uri())?, false)?)
+}
+
+fn paper(server: &MockServer) -> Result<ClientPortalPaperWriter, Box<dyn std::error::Error>> {
+    Ok(
+        ClientPortalPaperWriter::new(client(server)?).with_paper_config(PaperTradingConfig {
+            enabled: true,
+            allowed_accounts: vec![AccountId::from_static("DU1234567")],
+        }),
+    )
+}
+
+#[tokio::test]
+async fn malformed_tickets_are_refused_before_any_http_call() -> TestResult {
+    let server = MockServer::start().await;
+    let live = ClientPortalLiveWriter::new(client(&server)?);
+    let paper = paper(&server)?;
+    let key = IdempotencyKey::new("order")?;
+    for case in [
+        "negative contract",
+        "zero contract",
+        "invalid contract",
+        "quantity",
+        "price",
+        "extra stop",
+        "extra trailing",
+        "extra limit",
+        "missing threshold",
+        "mixed currencies",
+        "empty trail",
+        "ambiguous trail",
+        "invalid percent",
+        "invalid threshold",
+    ] {
+        let mut order = live::validated_order(AccountId::from_static("DU1234567"))?;
+        let mut price = order.limit_price.clone().ok_or("price")?;
+        match case {
+            "negative contract" => order.contract_id = ContractId::from_static("-1"),
+            "zero contract" => order.contract_id = ContractId::from_static("0"),
+            "invalid contract" => order.contract_id = ContractId::from_static("not-an-id"),
+            "quantity" => order.quantity.value = Decimal::ZERO,
+            "price" => order.limit_price.as_mut().ok_or("limit")?.amount = -Decimal::ONE,
+            "extra stop" => order.stop_price = Some(price),
+            "extra trailing" => order.trailing_percent = Some(Decimal::ONE),
+            "extra limit" => {
+                order.order_type = PreviewOrderType::Stop;
+                order.stop_price = Some(price);
+            }
+            "missing threshold" => order.order_type = PreviewOrderType::StopLimit,
+            "mixed currencies" => {
+                order.order_type = PreviewOrderType::StopLimit;
+                price.currency = CurrencyCode::new("EUR").ok_or("EUR")?;
+                order.stop_price = Some(price);
+            }
+            _ => {
+                order.order_type = PreviewOrderType::TrailingStop;
+                order.limit_price = None;
+                match case {
+                    "empty trail" => (),
+                    "ambiguous trail" => {
+                        order.trailing_amount = Some(price);
+                        order.trailing_percent = Some(Decimal::ONE);
+                    }
+                    "invalid percent" => order.trailing_percent = Some(Decimal::ONE_HUNDRED),
+                    _ => {
+                        price.amount = Decimal::ZERO;
+                        order.stop_price = Some(price);
+                        order.trailing_percent = Some(Decimal::ONE);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            live.submit_live(&order, &key)
+                .await
+                .err()
+                .map(|error| error.code),
+            Some(ErrorCode::OrderValidationFailed),
+            "{case}"
+        );
+        assert_eq!(
+            paper
+                .submit_paper(&order, &key)
+                .await
+                .err()
+                .map(|error| error.code),
+            Some(ErrorCode::OrderValidationFailed),
+            "{case}"
+        );
+    }
+    assert!(
+        server
+            .received_requests()
+            .await
+            .ok_or("requests")?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sell_trailing_stop_keeps_its_initial_threshold() -> TestResult {
+    let server = MockServer::start().await;
+    let mut order = live::validated_order(AccountId::from_static("DU1234567"))?;
+    order.side = OrderSide::Sell;
+    order.order_type = PreviewOrderType::TrailingStop;
+    order.stop_price = order.limit_price.take();
+    order.trailing_percent = Some(Decimal::new(25, 1));
+    Mock::given(method("POST")).and(path("/iserver/account/DU1234567/orders")).and(body_json(json!({
+        "orders":[{"acctId":"DU1234567","conid":265598,"cOID":"trail","side":"SELL","orderType":"TRAIL","tif":"DAY","quantity":1,"price":100,"trailingType":"%","trailingAmt":2.5}]
+    }))).respond_with(ResponseTemplate::new(200).set_body_json(json!([{"order_id":"23","order_status":"Submitted"}]))).expect(1).mount(&server).await;
+    let result = paper(&server)?
+        .submit_paper(&order, &IdempotencyKey::new("trail")?)
+        .await?;
+    assert_eq!(result.broker_order_id.as_str(), "23");
+    Ok(())
+}
