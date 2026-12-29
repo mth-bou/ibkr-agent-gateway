@@ -79,7 +79,6 @@ async fn submit_live_order_inner(
     policy_registry: &dyn LivePolicyRegistry,
     mut idempotency_store: Option<&mut IdempotencyStore>,
 ) -> Result<LiveSubmitResult, GatewayError> {
-    let now = OffsetDateTime::now_utc();
     let Some(policy_id) = request.live_config.risk_policy_id.as_deref() else {
         return Err(GatewayError::new(
             ErrorCode::LiveGateMissing,
@@ -96,6 +95,7 @@ async fn submit_live_order_inner(
     );
     let risk_policy_pass = matches!(&limit_decision, RiskDecision::Allow { .. });
 
+    let now = OffsetDateTime::now_utc();
     let approval_record_result = super::approval_gate::validate_approved_preview(
         &request.approval,
         &request.order,

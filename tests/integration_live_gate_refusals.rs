@@ -2,12 +2,50 @@
 mod live;
 
 use ibkr_agent_gateway::testing::approval::ApprovalStatus;
-use ibkr_agent_gateway::testing::domain::ErrorCode;
+use ibkr_agent_gateway::testing::domain::{ErrorCode, GatewayError};
 use ibkr_agent_gateway::testing::orders::{
     IdempotencyStore, LocalCandidateLiveWriter, submit_live_order,
 };
-use ibkr_agent_gateway::testing::risk::StaticPolicyRegistry;
+use ibkr_agent_gateway::testing::risk::{
+    LiveLimitPolicy, LivePolicyRegistry, StaticPolicyRegistry,
+};
 use rust_decimal::Decimal;
+use time::{Duration, OffsetDateTime};
+
+struct TestPolicyRegistry {
+    policy: LiveLimitPolicy,
+    available_at: OffsetDateTime,
+}
+
+#[async_trait::async_trait]
+impl LivePolicyRegistry for TestPolicyRegistry {
+    async fn load_policy(&self, _: &str) -> Result<LiveLimitPolicy, GatewayError> {
+        while OffsetDateTime::now_utc() < self.available_at {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Ok(self.policy.clone())
+    }
+}
+
+#[tokio::test]
+async fn live_submit_rechecks_preview_expiry_after_loading_policy()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut request = live::live_submit_request()?;
+    let mut store = IdempotencyStore::default();
+    request.order.expires_at = OffsetDateTime::now_utc() + Duration::milliseconds(25);
+    let registry = TestPolicyRegistry {
+        policy: live::live_limit_policy()?,
+        available_at: request.order.expires_at,
+    };
+    let error = submit_live_order(request, &LocalCandidateLiveWriter, &registry, &mut store)
+        .await
+        .err()
+        .ok_or("preview expired while loading the policy")?;
+    assert_eq!(error.code, ErrorCode::LiveGateMissing);
+    assert!(error.message.contains("LIVE_PREVIEW_EXPIRED"));
+    assert!(store.is_empty());
+    Ok(())
+}
 
 #[tokio::test]
 async fn live_submit_refuses_when_feature_is_disabled() -> Result<(), Box<dyn std::error::Error>> {
