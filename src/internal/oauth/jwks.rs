@@ -100,9 +100,16 @@ impl JwksHttpClient {
             .get(url.as_str())
             .send()
             .await
-            .map_err(|_| jwks_error("Unable to fetch JWKS"))?
-            .error_for_status()
-            .map_err(|_| jwks_error("JWKS endpoint returned an unsuccessful status"))?;
+            .map_err(|_| jwks_error("Unable to fetch JWKS"))?;
+        self.parse_response(response).await
+    }
+
+    async fn parse_response(&self, response: reqwest::Response) -> Result<Jwks, GatewayError> {
+        // A redirect may still have a body even when following it is disabled.
+        // Only a complete response to the unconditional GET can supply keys.
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(jwks_error("JWKS endpoint returned an unsuccessful status"));
+        }
 
         let bytes = read_bounded_jwks_body(response, self.max_body_bytes).await?;
 
@@ -369,6 +376,34 @@ mod discovery_boundaries {
             }],
         }
     }
+    #[tokio::test]
+    async fn discovery_requires_a_successful_bounded_json_response() -> TestResult {
+        let document = serde_json::to_vec(&keys())?;
+        let client = JwksHttpClient::new(StdDuration::from_secs(1), document.len())?;
+        let response = |status, body| {
+            axum::http::Response::builder()
+                .status(status)
+                .body(body)
+                .map(reqwest::Response::from)
+        };
+        assert_eq!(
+            client
+                .parse_response(response(200, document.clone())?)
+                .await?,
+            keys()
+        );
+        for status in [206, 301, 302, 307, 400, 503] {
+            let result = client
+                .parse_response(response(status, document.clone())?)
+                .await;
+            assert!(result.is_err(), "JWKS accepted from HTTP {status}");
+        }
+        for body in [b"invalid JSON".to_vec(), [document, vec![b' ']].concat()] {
+            assert!(client.parse_response(response(200, body)?).await.is_err());
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn bounded_response_reader_accepts_small_documents_and_refuses_declared_oversize()
     -> TestResult {
