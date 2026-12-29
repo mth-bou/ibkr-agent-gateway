@@ -60,16 +60,34 @@ mod tests {
     use super::{AccountId, CurrencyCode, ErrorCode, GatewayError, MarketDataPolicy};
 
     #[test]
+    fn default_order_identifiers_are_fresh_and_not_sentinel_values() {
+        use super::{OrderGroupId, OrderIntentId, OrderPreviewId, ValidatedOrderId};
+        let ids = [
+            OrderGroupId::default().as_uuid(),
+            OrderIntentId::default().as_uuid(),
+            OrderPreviewId::default().as_uuid(),
+            ValidatedOrderId::default().as_uuid(),
+        ];
+        assert!(ids.iter().all(|id| !id.is_nil()));
+        assert_eq!(
+            ids.into_iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            ids.len()
+        );
+    }
+
+    #[test]
     fn rejects_empty_account_id() {
         assert!(AccountId::new("  ").is_none());
     }
 
     #[test]
     fn normalizes_currency_code() {
-        let Some(currency) = CurrencyCode::new("usd") else {
-            unreachable!("valid currency should be accepted");
-        };
-        assert_eq!(currency.as_str(), "USD");
+        assert_eq!(
+            CurrencyCode::new("usd").as_ref().map(CurrencyCode::as_str),
+            Some("USD")
+        );
     }
 
     #[test]

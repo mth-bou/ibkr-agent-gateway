@@ -195,41 +195,27 @@ mod tests {
     use url::Url;
 
     #[test]
-    fn rejects_tls_bypass_for_localhost() {
-        let parsed = Url::parse("https://localhost:5000/v1/api");
-        let Ok(url) = parsed else {
-            unreachable!("static localhost URL should parse");
-        };
-
-        assert!(validate_client_portal_url(&url, false).is_err());
-        assert!(validate_client_portal_url(&url, true).is_ok());
+    fn only_verified_tls_is_accepted_on_https_endpoints() -> Result<(), url::ParseError> {
+        for (host, denied) in [
+            ("localhost:5000", ErrorCode::ConfigInvalid),
+            ("broker.example.com", ErrorCode::ConfigTlsBypassNonLocalhost),
+        ] {
+            let url = Url::parse(&format!("https://{host}/v1/api"))?;
+            assert!(validate_client_portal_url(&url, true).is_ok());
+            assert_eq!(
+                validate_client_portal_url(&url, false)
+                    .err()
+                    .map(|e| e.code),
+                Some(denied)
+            );
+        }
+        Ok(())
     }
 
     #[test]
-    fn rejects_tls_bypass_for_remote_host() {
-        let parsed = Url::parse("https://broker.example.com");
-        let Ok(url) = parsed else {
-            unreachable!("static remote URL should parse");
-        };
-
-        let error = validate_client_portal_url(&url, false);
-        let Err(error) = error else {
-            unreachable!("remote TLS bypass should fail");
-        };
-        assert_eq!(error.code, ErrorCode::ConfigTlsBypassNonLocalhost);
-    }
-
-    #[test]
-    fn rejects_write_tools_enabled() {
-        let scopes = ScopeSet::read_only([HEALTH_READ]);
-        let Ok(scopes) = scopes else {
-            unreachable!("read scope should be accepted");
-        };
-        let parsed = Url::parse("https://localhost:5000/v1/api");
-        let Ok(base_url) = parsed else {
-            unreachable!("static localhost URL should parse");
-        };
-
+    fn rejects_write_tools_enabled() -> Result<(), Box<dyn std::error::Error>> {
+        let scopes = ScopeSet::read_only([HEALTH_READ])?;
+        let base_url = Url::parse("https://localhost:5000/v1/api")?;
         let config = GatewayConfiguration {
             server_mode: ServerMode::Local,
             bind_address: "127.0.0.1:8080".to_string(),
@@ -255,10 +241,10 @@ mod tests {
             },
         };
 
-        let error = config.validate();
-        let Err(error) = error else {
-            unreachable!("write tools must be forbidden");
-        };
-        assert_eq!(error.code, ErrorCode::ConfigWriteToolsForbidden);
+        assert_eq!(
+            config.validate().err().map(|e| e.code),
+            Some(ErrorCode::ConfigWriteToolsForbidden)
+        );
+        Ok(())
     }
 }
