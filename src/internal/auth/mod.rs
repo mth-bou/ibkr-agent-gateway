@@ -50,12 +50,14 @@ mod tests {
     }
 
     #[test]
-    fn denies_missing_scope() {
-        let scopes = ScopeSet::read_only([HEALTH_READ]);
-        let Ok(scopes) = scopes else {
-            unreachable!("read scope should be accepted");
-        };
-
-        assert!(require_scope(&scopes, "ibkr:accounts:read").is_err());
+    fn denies_missing_scope() -> Result<(), crate::internal::domain::GatewayError> {
+        let scopes = ScopeSet::read_only([HEALTH_READ])?;
+        assert_eq!(
+            require_scope(&scopes, super::ACCOUNTS_READ)
+                .err()
+                .map(|e| e.code),
+            Some(crate::internal::domain::ErrorCode::AuthMissingScope)
+        );
+        Ok(())
     }
 }

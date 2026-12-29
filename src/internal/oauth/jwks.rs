@@ -330,31 +330,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_non_https_jwks_url() {
-        let Ok(client) = JwksHttpClient::new(StdDuration::from_secs(1), 1024) else {
-            unreachable!("client should build");
-        };
-        let Ok(url) = Url::parse("http://issuer.example.com/jwks.json") else {
-            unreachable!("static URL should parse");
-        };
-        let Err(error) = client.fetch(&url).await else {
-            unreachable!("http scheme must be rejected without a network call");
-        };
-        assert_eq!(error.code, ErrorCode::AuthTokenInvalid);
-    }
-
-    #[tokio::test]
-    async fn rejects_file_scheme_jwks_url() {
-        let Ok(client) = JwksHttpClient::new(StdDuration::from_secs(1), 1024) else {
-            unreachable!("client should build");
-        };
-        let Ok(url) = Url::parse("file:///etc/passwd") else {
-            unreachable!("static URL should parse");
-        };
-        let Err(error) = client.fetch(&url).await else {
-            unreachable!("file scheme must be rejected");
-        };
-        assert_eq!(error.code, ErrorCode::AuthTokenInvalid);
+    async fn rejects_non_https_jwks_url() -> Result<(), Box<dyn std::error::Error>> {
+        let client = JwksHttpClient::new(StdDuration::from_secs(1), 1024)?;
+        for url in ["http://issuer.example.com/jwks.json", "file:///etc/passwd"] {
+            let error = client
+                .fetch(&Url::parse(url)?)
+                .await
+                .err()
+                .ok_or("unsafe URL accepted")?;
+            assert_eq!(error.code, ErrorCode::AuthTokenInvalid);
+            assert!(error.message.contains("requires HTTPS"));
+        }
+        Ok(())
     }
 }
 
