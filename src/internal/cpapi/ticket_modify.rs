@@ -320,4 +320,60 @@ mod tests {
         assert_eq!(next.order.trailing_amount, fields.trailing_amount);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn acknowledged_modification_with_failed_commit_cannot_reuse_the_old_ticket()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/iserver/account/U1234567/order/23"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([{"order_id":"23","order_status":"Submitted"}])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = ClientPortalClient::new(url::Url::parse(&server.uri())?, false)?;
+        let db =
+            SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                .await?;
+        let order = limit_order()?;
+        let id = BrokerOrderId::from_static("23");
+        remember_submit(
+            &client,
+            Some(&db),
+            &order,
+            &IdempotencyKey::new("order")?,
+            &id,
+            Some("Submitted"),
+        )
+        .await?;
+        // Simulate storage failure only after the broker accepts the change.
+        sqlx_core::query::query(
+            "CREATE TRIGGER reject_ticket BEFORE UPDATE OF state ON broker_order_tickets
+             WHEN NEW.state = 'ready' BEGIN SELECT RAISE(FAIL, 'test write failure'); END",
+        )
+        .execute(db.test_pool())
+        .await?;
+        let mut fields = changes();
+        fields.quantity = Some(Quantity::new(Decimal::from(2)));
+        let attempt = || modify_ticket(&client, Some(&db), &order.account_id, &id, &fields, None);
+        assert_eq!(
+            attempt().await.err().map(|error| error.code),
+            Some(ErrorCode::BrokerResponseInvalid)
+        );
+        sqlx_core::query::query("DROP TRIGGER reject_ticket")
+            .execute(db.test_pool())
+            .await?;
+        assert_eq!(
+            attempt().await.err().map(|error| error.code),
+            Some(ErrorCode::OrderValidationFailed)
+        );
+        Ok(())
+    }
 }
