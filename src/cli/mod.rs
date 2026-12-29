@@ -5,6 +5,7 @@ pub mod commands;
 pub mod output;
 mod profile;
 pub mod runtime;
+mod secret_file;
 
 use crate::cli::runtime::CliRuntime;
 use crate::internal::audit::{AuditEventType, AuditResultStatus};
@@ -486,8 +487,8 @@ pub enum StateCommand {
         database: std::path::PathBuf,
         #[arg(long)]
         output: std::path::PathBuf,
-        #[arg(long)]
-        hmac_secret_env: String,
+        #[command(flatten)]
+        key: StateKey,
     },
     /// Restore an authenticated backup to a new, write-quarantined database.
     Restore {
@@ -495,9 +496,19 @@ pub enum StateCommand {
         input: std::path::PathBuf,
         #[arg(long)]
         output: std::path::PathBuf,
-        #[arg(long)]
-        hmac_secret_env: String,
+        #[command(flatten)]
+        key: StateKey,
     },
+}
+
+/// Original audit key source for an offline snapshot.
+#[derive(Debug, clap::Args)]
+#[group(required = true, multiple = false)]
+pub struct StateKey {
+    #[arg(long)]
+    hmac_secret_env: Option<String>,
+    #[arg(long)]
+    hmac_secret_file: Option<PathBuf>,
 }
 
 /// Audit commands.

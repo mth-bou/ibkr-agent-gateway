@@ -3,33 +3,36 @@
 use crate::{
     cli::{StateCommand, output::print_output},
     internal::{
-        audit::{backup_state_file, restore_state},
+        audit::{AuditHmacKey, backup_state_file, restore_state},
         domain::{ErrorCode, GatewayError},
     },
 };
 
 pub async fn run(command: &StateCommand, json: bool) -> Result<(), GatewayError> {
-    let name = match command {
-        StateCommand::Backup {
-            hmac_secret_env, ..
-        }
-        | StateCommand::Restore {
-            hmac_secret_env, ..
-        } => hmac_secret_env,
+    let source = match command {
+        StateCommand::Backup { key, .. } | StateCommand::Restore { key, .. } => key,
     };
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|value| value.is_ascii_alphanumeric() || value == b'_')
-    {
-        return Err(GatewayError::new(
-            ErrorCode::ConfigInvalid,
-            "Invalid HMAC environment-variable name",
-            false,
-            None,
-        ));
-    }
-    let key = super::audit::audit_key_from_env(name)?;
+    let key = match (&source.hmac_secret_env, &source.hmac_secret_file) {
+        (None, Some(path)) => std::sync::Arc::new(AuditHmacKey::new(
+            crate::cli::secret_file::read(path)?.into_bytes(),
+        )?),
+        (Some(name), None)
+            if !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|value| value.is_ascii_alphanumeric() || value == b'_') =>
+        {
+            super::audit::audit_key_from_env(name)?
+        }
+        _ => {
+            return Err(GatewayError::new(
+                ErrorCode::ConfigInvalid,
+                "Invalid HMAC key source",
+                false,
+                None,
+            ));
+        }
+    };
     match command {
         StateCommand::Backup {
             database, output, ..

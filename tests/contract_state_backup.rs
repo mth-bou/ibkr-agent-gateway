@@ -277,3 +277,81 @@ async fn maintenance_refuses_invalid_key_references_and_authenticated_non_databa
     assert!(!temp.file("invalid.sqlite").exists());
     Ok(())
 }
+
+#[test]
+fn private_key_file_is_shared_by_the_runtime_and_offline_maintenance() -> TestResult {
+    use std::{fs, process::Command};
+    let temp = Temp::new()?;
+    let key = temp.file("audit.key");
+    let secret = "synthetic-persistent-profile-key-000001";
+    let config = temp.file("gateway.json");
+    let database = temp.file("state.sqlite");
+    let mut profile = serde_json::json!({
+        "broker":{"backend":"fake"},
+        "audit":{"sqlite_path":database,"hmac_secret_file":key},
+        "auth":{"profile":"read-only"}
+    });
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+            .arg("--config")
+            .arg(&config)
+            .args(["health", "--json"])
+            .output()
+    };
+    fs::write(&config, serde_json::to_vec(&profile)?)?;
+    assert!(!run()?.status.success());
+    fs::write(&key, format!("{secret}\r\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644))?;
+        assert!(!run()?.status.success());
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+    }
+    let output = run()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let backup = temp.file("state.ibkr");
+    let result = Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+        .args(["state", "backup", "--database"])
+        .arg(&database)
+        .arg("--output")
+        .arg(&backup)
+        .arg("--hmac-secret-file")
+        .arg(&key)
+        .output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&result.stdout).contains(secret));
+    let restore = Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+        .args(["state", "restore", "--input"])
+        .arg(&backup)
+        .arg("--output")
+        .arg(temp.file("copy.sqlite"))
+        .args(["--hmac-secret-env", "TEST_BACKUP_KEY"])
+        .env("TEST_BACKUP_KEY", secret)
+        .output()?;
+    assert!(restore.status.success());
+    for invalid in [
+        String::new(),
+        "too-short".into(),
+        "x".repeat(4097),
+        format!("{secret}\nsecond-line"),
+    ] {
+        fs::write(&key, invalid)?;
+        let result = run()?;
+        assert!(!result.status.success());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains(secret));
+    }
+    fs::write(&key, secret)?;
+    profile["audit"]["hmac_secret_env"] = "HOME".into();
+    fs::write(&config, serde_json::to_vec(&profile)?)?;
+    assert!(!run()?.status.success());
+    Ok(())
+}

@@ -250,9 +250,7 @@ impl CliRuntimeConfig {
             validate_client_portal_url(base_url, verify_tls)?;
         }
         let audit_database_url = sqlite_url_from_config_path(&file_config.audit.sqlite_path)?;
-        let audit_hmac_secret =
-            secret_from_env(&file_config.audit.hmac_secret_env, "audit.hmac_secret_env")?
-                .into_bytes();
+        let audit_hmac_secret = file_config.audit.secret()?.into_bytes();
         let scopes = match file_config.auth {
             AuthConfigFile::Explicit { enabled_scopes } => {
                 ScopeSet::local_with_live(enabled_scopes)?
@@ -372,7 +370,8 @@ enum AuthConfigFile {
 #[serde(deny_unknown_fields)]
 struct AuditConfigFile {
     sqlite_path: String,
-    hmac_secret_env: String,
+    hmac_secret_env: Option<String>,
+    hmac_secret_file: Option<PathBuf>,
     #[serde(default)]
     live_write_retention_days: Option<u32>,
     #[serde(default)]
@@ -382,6 +381,19 @@ struct AuditConfigFile {
 }
 
 impl AuditConfigFile {
+    fn secret(&self) -> Result<String, GatewayError> {
+        match (&self.hmac_secret_env, &self.hmac_secret_file) {
+            (Some(env), None) => secret_from_env(env, "audit.hmac_secret_env"),
+            (None, Some(path)) => super::secret_file::read(path),
+            _ => Err(GatewayError::new(
+                ErrorCode::ConfigInvalid,
+                "Configure exactly one of audit.hmac_secret_env or audit.hmac_secret_file",
+                false,
+                Some("Use init to generate a persistent local audit key".into()),
+            )),
+        }
+    }
+
     fn audit_retention_config(&self) -> AuditRetentionConfig {
         let defaults = AuditRetentionConfig::default();
         AuditRetentionConfig {
@@ -513,6 +525,8 @@ struct RemoteMcpConfigFile {
     #[serde(default)]
     token_id_hmac_secret_env: Option<String>,
     #[serde(default)]
+    token_id_hmac_secret_file: Option<PathBuf>,
+    #[serde(default)]
     token_id_hmac_secret: Option<String>,
 }
 impl std::fmt::Debug for RemoteMcpConfigFile {
@@ -529,12 +543,22 @@ impl RemoteMcpConfigFile {
         let token_id_hmac_secret = match (
             self.token_id_hmac_secret_env.as_deref(),
             self.token_id_hmac_secret,
+            self.token_id_hmac_secret_file,
         ) {
-            (Some(env_name), _) if !env_name.trim().is_empty() => Some(secret_from_env(
+            (None, None, Some(path)) => Some(super::secret_file::read(&path)?),
+            (_, _, Some(_)) => {
+                return Err(GatewayError::new(
+                    ErrorCode::ConfigInvalid,
+                    "A remote token HMAC file cannot be combined with another key source",
+                    false,
+                    None,
+                ));
+            }
+            (Some(env_name), _, None) if !env_name.trim().is_empty() => Some(secret_from_env(
                 env_name,
                 "remote_mcp.token_id_hmac_secret_env",
             )?),
-            (_, Some(secret)) if !secret.trim().is_empty() => Some(secret),
+            (_, Some(secret), None) if !secret.trim().is_empty() => Some(secret),
             _ => None,
         };
 
@@ -830,6 +854,7 @@ mod tests {
             rate_limit_window_seconds: Some(30),
             max_connections: Some(8),
             token_id_hmac_secret_env: None,
+            token_id_hmac_secret_file: None,
             token_id_hmac_secret: Some(
                 "remote-token-hmac-secret-synthetic-only-0123456789".to_string(),
             ),
@@ -853,7 +878,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let config = AuditConfigFile {
             sqlite_path: "./data/audit.sqlite3".to_string(),
-            hmac_secret_env: "IBKR_AUDIT_HMAC_SECRET".to_string(),
+            hmac_secret_env: Some("IBKR_AUDIT_HMAC_SECRET".to_string()),
+            hmac_secret_file: None,
             live_write_retention_days: Some(30),
             export_required_before_purge: Some(true),
             immutable_live_events: Some(true),
