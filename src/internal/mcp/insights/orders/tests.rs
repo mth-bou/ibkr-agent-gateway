@@ -161,6 +161,98 @@ async fn impact_refuses_changed_or_ambiguous_modes_before_quotes_and_estimates()
 }
 
 #[tokio::test]
+async fn relay_account_visibility_is_not_a_direct_estimation_capability() -> Test {
+    use crate::internal::sidecar::network::backend::RelayBackend;
+    let audit = db().await?;
+    let order = preview(&audit).await?;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/broker"))
+        .and(wiremock::matchers::body_json(
+            json!({"operation":"list_accounts"}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"Ok":demo().list_accounts().await?})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let backend = RelayBackend::new(
+        server.uri().parse()?,
+        "synthetic-relay-gateway-credential-only",
+    )?;
+    let id = order.preview_id.as_uuid().to_string();
+    let denied = impact(&backend, &audit, &order.account_id, &id).await;
+    assert_eq!(
+        denied.err().map(|error| error.code),
+        Some(ErrorCode::BrokerCapabilityUnavailable)
+    );
+    Ok(())
+}
+
+#[test]
+fn broker_estimates_require_valid_timestamps_before_preview_expiration() -> Test {
+    let quote = OffsetDateTime::UNIX_EPOCH;
+    let expires = quote + time::Duration::MINUTE;
+    let (received, quoted) = estimate_times(expires - time::Duration::SECOND, quote, expires)?;
+    assert_eq!(received, "1970-01-01T00:00:59Z");
+    assert_eq!(quoted, "1970-01-01T00:00:00Z");
+    for (receipt, source) in [
+        (expires, quote),
+        (expires + time::Duration::SECOND, quote),
+        (quote, quote.replace_year(-1)?),
+    ] {
+        let denied = estimate_times(receipt, source, expires);
+        assert_eq!(
+            denied.err().map(|error| error.code),
+            Some(ErrorCode::OrderValidationFailed)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn impact_refuses_currency_changes_before_contacting_the_estimation_endpoint() -> Test {
+    let audit = db().await?;
+    let (server, backend) = portal().await?;
+    let order = preview(&audit).await?;
+    let account = &order.account_id;
+    Mock::given(method("GET"))
+        .and(path("/v1/api/portfolio/accounts"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"accountId":account,"account_mode":"paper"}])),
+        )
+        .mount(&server)
+        .await;
+    mock_read(&server, "accounts", json!({"selectedAccount":account})).await;
+    mock_read(
+        &server,
+        "contract/265598/info",
+        json!({"con_id":265598,"currency":"EUR"}),
+    )
+    .await;
+    mock_read(
+        &server,
+        "marketdata/snapshot",
+        json!([{"conid":265598,"31":"100","6509":"RpB","_updated":1712596911593i64}]),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let id = order.preview_id.as_uuid().to_string();
+    let denied = impact(&backend, &audit, account, &id).await;
+    assert_eq!(
+        denied.err().map(|error| error.code),
+        Some(ErrorCode::OrderValidationFailed)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_the_nonexecuting_broker_endpoint_is_used_after_snapshot_preflight() -> Test {
     check_estimate("DU1234567", "paper").await?;
     check_estimate("U1234567", "live").await

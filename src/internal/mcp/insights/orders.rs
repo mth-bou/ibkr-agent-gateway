@@ -18,14 +18,6 @@ pub(crate) async fn impact(
     preview_id: &str,
 ) -> Result<Value, GatewayError> {
     let id = OrderPreviewId::parse(preview_id)?;
-    let unavailable = || {
-        GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "An unexpired preview for the selected account is required",
-            false,
-            Some("Create a fresh preview with ibkr_order_preview".into()),
-        )
-    };
     let record = audit
         .load_order_preview(&id)
         .await?
@@ -74,19 +66,42 @@ pub(crate) async fn impact(
         return Err(unavailable());
     }
     result["broker_estimate"] = client.order_impact(order).await?;
-    let now = OffsetDateTime::now_utc();
-    if now >= order.expires_at {
-        return Err(unavailable());
-    }
-    result["received_at"] = json!(now.format(&Rfc3339).map_err(|_| unavailable())?);
-    result["quote_at"] = json!(
-        snapshot
-            .source_timestamp
-            .format(&Rfc3339)
-            .map_err(|_| unavailable())?
-    );
+    let (received, quoted) = estimate_times(
+        OffsetDateTime::now_utc(),
+        snapshot.source_timestamp,
+        order.expires_at,
+    )?;
+    result["received_at"] = received;
+    result["quote_at"] = quoted;
     result["market_data_status"] = json!(snapshot.data_status);
     Ok(result)
+}
+
+fn unavailable() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::OrderValidationFailed,
+        "An unexpired preview for the selected account is required",
+        false,
+        Some("Create a fresh preview with ibkr_order_preview".into()),
+    )
+}
+
+// A preview can expire while the broker is preparing its estimate.
+fn estimate_times(
+    received: OffsetDateTime,
+    quoted: OffsetDateTime,
+    expires_at: OffsetDateTime,
+) -> Result<(Value, Value), GatewayError> {
+    if received >= expires_at {
+        return Err(unavailable());
+    }
+    let timestamp = |value: OffsetDateTime| {
+        value
+            .format(&Rfc3339)
+            .map(Value::String)
+            .map_err(|_| unavailable())
+    };
+    Ok((timestamp(received)?, timestamp(quoted)?))
 }
 
 mod reconciliation;
