@@ -153,4 +153,40 @@ mod tests {
             assert!(parse_impact(&value).is_err());
         }
     }
+
+    #[tokio::test]
+    async fn expired_after_account_preflight_never_posts_a_ticket()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let mut order = crate::internal::orders::fixtures::limit_order()?;
+        order.expires_at = OffsetDateTime::UNIX_EPOCH;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/iserver/accounts"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"selectedAccount":order.account_id})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = ClientPortalClient::new(url::Url::parse(&server.uri())?, false)?;
+        assert_eq!(
+            client
+                .order_impact(&order)
+                .await
+                .err()
+                .map(|error| error.code),
+            Some(ErrorCode::OrderValidationFailed)
+        );
+        Ok(())
+    }
 }

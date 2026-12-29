@@ -248,13 +248,8 @@ fn local_candidate_error() -> GatewayError {
 #[cfg(test)]
 mod tests {
     use super::{LiveOrderWriter, LocalCandidateLiveWriter, RefusingLiveWriter};
-    use crate::internal::domain::{
-        AccountId, BrokerOrderId, ContractId, CurrencyCode, ErrorCode, Money, OrderIntentId,
-        OrderSide, PreviewOrderType, Quantity, TimeInForce, ValidatedOrder, ValidatedOrderId,
-    };
-    use crate::internal::orders::IdempotencyKey;
-    use rust_decimal::Decimal;
-    use time::{Duration, OffsetDateTime};
+    use crate::internal::domain::{AccountId, BrokerOrderId, ErrorCode};
+    use crate::internal::orders::{IdempotencyKey, fixtures::limit_order};
 
     #[test]
     fn foreign_live_receipts_cannot_complete_a_cancel_or_modification() {
@@ -268,38 +263,12 @@ mod tests {
         );
     }
 
-    fn order() -> Result<ValidatedOrder, Box<dyn std::error::Error>> {
-        let currency = CurrencyCode::new("USD").ok_or("USD")?;
-        Ok(ValidatedOrder {
-            validated_order_id: ValidatedOrderId::new(),
-            preview_id: crate::internal::domain::OrderPreviewId::new(),
-            intent_id: OrderIntentId::new(),
-            account_id: AccountId::from_static("U1234567"),
-            contract_id: ContractId::from_static("265598"),
-            symbol: Some("AAPL".to_string()),
-            asset_class: Some(crate::internal::domain::AssetClass::Stock),
-            side: OrderSide::Buy,
-            quantity: Quantity::new(Decimal::ONE),
-            order_type: PreviewOrderType::Limit,
-            limit_price: Some(Money {
-                amount: Decimal::new(100, 0),
-                currency,
-            }),
-            stop_price: None,
-            trailing_amount: None,
-            trailing_percent: None,
-            time_in_force: TimeInForce::Day,
-            expires_at: OffsetDateTime::now_utc() + Duration::minutes(5),
-            warnings: Vec::new(),
-        })
-    }
-
     #[tokio::test]
     async fn local_candidate_submit_returns_deterministic_id()
     -> Result<(), Box<dyn std::error::Error>> {
         let writer = LocalCandidateLiveWriter;
         let key = IdempotencyKey::new("test-key")?;
-        let receipt = writer.submit_live(&order()?, &key).await?;
+        let receipt = writer.submit_live(&limit_order()?, &key).await?;
         assert_eq!(receipt.broker_order_id.as_str(), "local-candidate-test-key");
         assert_eq!(receipt.broker_status.as_deref(), Some("LocalCandidate"));
         Ok(())
@@ -323,7 +292,7 @@ mod tests {
         let writer = RefusingLiveWriter;
         let key = IdempotencyKey::new("k")?;
         let order_id = BrokerOrderId::from_static("any");
-        let submit_error = writer.submit_live(&order()?, &key).await;
+        let submit_error = writer.submit_live(&limit_order()?, &key).await;
         assert_eq!(
             submit_error.err().map(|error| error.code),
             Some(ErrorCode::LiveTradingDisabled)

@@ -6,6 +6,8 @@
 
 mod approval_gate;
 pub mod audit;
+#[cfg(test)]
+pub(crate) mod fixtures;
 pub mod group_live_submit;
 pub mod group_paper_submit;
 pub mod group_preview;

@@ -245,3 +245,83 @@ fn uncertain_ticket_write() -> GatewayError {
         Some("Keep idempotency and approval reserved; reconcile the broker outcome".to_string()),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::internal::{
+        audit::AuditHmacKey,
+        domain::{Money, Quantity},
+        orders::fixtures::limit_order,
+    };
+    use rust_decimal::Decimal;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn changes() -> OrderModifyFields {
+        OrderModifyFields {
+            quantity: None,
+            limit_price: None,
+            stop_price: None,
+            trailing_amount: None,
+            trailing_percent: None,
+            time_in_force: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_connection_restores_only_the_original_ticket()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = url::Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+        let client = ClientPortalClient::new(url, false)?;
+        let db =
+            SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                .await?;
+        let order = limit_order()?;
+        let id = BrokerOrderId::from_static("23");
+        let key = IdempotencyKey::new("order")?;
+        remember_submit(&client, Some(&db), &order, &key, &id, Some("Submitted")).await?;
+        let mut fields = changes();
+        fields.quantity = Some(Quantity::new(Decimal::from(2)));
+        drop(listener);
+        let result = modify_ticket(&client, Some(&db), &order.account_id, &id, &fields, None).await;
+        assert_eq!(
+            result.err().map(|error| error.code),
+            Some(ErrorCode::BrokerRequestNotSent)
+        );
+        let stored = db
+            .reserve_broker_ticket(client.ticket_namespace(), &order.account_id, &id)
+            .await?;
+        assert_eq!(stored.order, order);
+        assert_eq!(stored.client_order_id, key);
+        Ok(())
+    }
+
+    #[test]
+    fn changing_trailing_offset_kind_preserves_the_threshold_and_client_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut order = limit_order()?;
+        order.order_type = PreviewOrderType::TrailingStop;
+        order.stop_price = order.limit_price.take();
+        order.trailing_percent = Some(Decimal::from(2));
+        let currency = order.stop_price.as_ref().ok_or("stop")?.currency.clone();
+        let ticket = BrokerOrderTicket {
+            order,
+            client_order_id: IdempotencyKey::new("original")?,
+        };
+        let mut fields = changes();
+        fields.trailing_amount = Some(Money {
+            amount: Decimal::new(25, 1),
+            currency,
+        });
+        let (body, next) = build_modify_body(&ticket, &fields, None)?;
+        assert_eq!(body["price"], json!(100));
+        assert_eq!(body["trailingAmt"], json!(2.5));
+        assert_eq!(body["trailingType"], "amt");
+        assert_eq!(body["cOID"], "original");
+        assert_eq!(next.order.trailing_percent, None);
+        assert_eq!(next.order.trailing_amount, fields.trailing_amount);
+        Ok(())
+    }
+}
