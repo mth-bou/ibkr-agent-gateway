@@ -9,7 +9,7 @@ Operational qualification remains open in [tasks.md](tasks.md).
 
 ## Current State
 
-The repository is a single Rust package, `ibkr-agent-gateway`, version 0.5.2,
+The repository is a single Rust package, `ibkr-agent-gateway`, version 0.6.0,
 inside a single-member Cargo workspace. The CLI binary is `ibkr-agent`; the
 stable library facade is `src/public/` re-exported by `src/lib.rs`.
 
