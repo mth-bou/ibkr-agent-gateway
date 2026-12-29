@@ -42,8 +42,14 @@ impl AuditHmacKey {
     /// Suitable for processes where audit hashes only need to be stable for the
     /// lifetime of the gateway (developer machines, CI, ephemeral containers).
     pub fn ephemeral() -> Result<Self, GatewayError> {
+        Self::generate(|bytes| SystemRandom::new().fill(bytes))
+    }
+
+    fn generate(
+        fill: impl FnOnce(&mut [u8]) -> Result<(), ring::error::Unspecified>,
+    ) -> Result<Self, GatewayError> {
         let mut bytes = vec![0_u8; MIN_AUDIT_HMAC_KEY_BYTES];
-        SystemRandom::new().fill(&mut bytes).map_err(|_| {
+        fill(&mut bytes).map_err(|_| {
             GatewayError::new(
                 ErrorCode::AuditWriteFailed,
                 "Failed to generate ephemeral audit HMAC key",
@@ -62,14 +68,7 @@ impl AuditHmacKey {
 
     /// The same key authenticates redacted account references and audit links.
     pub(super) fn sign(&self, value: &[u8]) -> Result<String, GatewayError> {
-        hmac_sha256_hex(&self.0, value).map_err(|_| {
-            GatewayError::new(
-                ErrorCode::AuditWriteFailed,
-                "Failed to compute audit HMAC",
-                true,
-                Some("Check the configured audit key".to_string()),
-            )
-        })
+        hmac_sha256_hex(&self.0, value).map_err(signing_error)
     }
 
     /// Returns the raw key bytes. Intentionally `pub(crate)`: only the audit
@@ -77,6 +76,15 @@ impl AuditHmacKey {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.0
     }
+}
+
+fn signing_error(_: hmac::digest::InvalidLength) -> GatewayError {
+    GatewayError::new(
+        ErrorCode::AuditWriteFailed,
+        "Failed to compute audit HMAC",
+        true,
+        Some("Check the configured audit key".to_string()),
+    )
 }
 
 impl std::fmt::Debug for AuditHmacKey {
@@ -123,6 +131,20 @@ mod tests {
             let result = AuditHmacKey::new(vec![0_u8; len]);
             assert!(matches!(result, Err(error) if error.code == ErrorCode::ConfigInvalid));
         }
+    }
+
+    #[test]
+    fn rng_failure_cannot_publish_a_partially_initialized_key() {
+        let generated = AuditHmacKey::generate(|buffer| {
+            buffer[0] = 123;
+            Err(ring::error::Unspecified)
+        });
+        assert!(
+            matches!(generated,Err(e) if e.code == ErrorCode::AuditWriteFailed && e.retryable && !e.message.contains("123"))
+        );
+        let signing = super::signing_error(hmac::digest::InvalidLength);
+        assert_eq!(signing.code, ErrorCode::AuditWriteFailed);
+        assert_ne!(signing.user_action, None);
     }
 
     #[test]

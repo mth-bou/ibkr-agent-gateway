@@ -2,7 +2,7 @@
 
 use super::{AuditContext, AuditEvent, AuditHmacKey, SqliteAuditWriter};
 use crate::internal::{
-    audit::{AuditResultStatus, hmac_sha256_hex, state_backup::quarantine_error},
+    audit::{AuditResultStatus, state_backup::quarantine_error},
     domain::{AccountId, AuditEventId, ErrorCode, GatewayError},
     orders::IdempotencyKey,
 };
@@ -98,12 +98,8 @@ impl SqliteAuditWriter {
         // Authority here is possession of the original offline key and database.
         event.scopes.clear();
         event.account_id_hash = Some(hash);
-        event.input_hash = Some(
-            hmac_sha256_hex(self.audit_hmac_key.as_bytes(), id.as_str().as_bytes())
-                .map_err(|_| refused())?,
-        );
-        let evidence_digest = hmac_sha256_hex(self.audit_hmac_key.as_bytes(), evidence.as_bytes())
-            .map_err(|_| refused())?;
+        event.input_hash = Some(self.audit_hmac_key.sign(id.as_str().as_bytes())?);
+        let evidence_digest = self.audit_hmac_key.sign(evidence.as_bytes())?;
         event
             .metadata
             .insert("evidence_digest".into(), evidence_digest.into());
