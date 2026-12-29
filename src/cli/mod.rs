@@ -884,7 +884,15 @@ async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayE
         } => commands::account::summary(runtime.backend.as_ref(), account, cli.json).await,
         Command::Portfolio {
             command: PortfolioCommand::Snapshot { account },
-        } => commands::portfolio::snapshot(runtime.backend.as_ref(), account, cli.json).await,
+        } => {
+            commands::portfolio::snapshot(
+                runtime.backend.as_ref(),
+                account,
+                &runtime.scopes,
+                cli.json,
+            )
+            .await
+        }
         Command::Positions {
             command: PositionsCommand::List { account },
         } => commands::positions::list(runtime.backend.as_ref(), account, cli.json).await,

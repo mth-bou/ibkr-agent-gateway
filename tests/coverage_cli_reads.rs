@@ -4,6 +4,7 @@ use ibkr_agent_gateway::{
     cli::{KillSwitchCommand, commands},
     testing::{
         audit::{AuditEventType, AuditHmacKey, AuditResultStatus, SqliteAuditWriter},
+        auth::{PORTFOLIO_READ, POSITIONS_READ, ScopeSet},
         backend::{FakeBackend, FakeFixtureStore, IbkrBackend},
         domain::*,
         orders::create_order_preview,
@@ -23,12 +24,13 @@ async fn writer() -> Result<SqliteAuditWriter, GatewayError> {
 async fn human_and_json_read_commands_preserve_fixture_data_and_validate_identifiers() -> TestResult
 {
     let backend = fake();
+    let scopes = ScopeSet::read_only([PORTFOLIO_READ, POSITIONS_READ])?;
     for json in [false, true] {
         commands::accounts::list(&backend, json).await?;
         commands::backend::status(&backend, json).await?;
         commands::backend::requirements(&backend, json).await?;
         commands::account::summary(&backend, "DU1234567", json).await?;
-        commands::portfolio::snapshot(&backend, "DU1234567", json).await?;
+        commands::portfolio::snapshot(&backend, "DU1234567", &scopes, json).await?;
         commands::positions::list(&backend, "DU1234567", json).await?;
         commands::orders::list(&backend, "DU1234567", json).await?;
         commands::orders::status(&backend, "DU1234567", "123", json).await?;

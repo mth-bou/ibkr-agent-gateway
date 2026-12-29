@@ -1357,7 +1357,7 @@ async fn execute_tool(
         }
         "ibkr_portfolio_snapshot" => {
             let account = parse_account_id(arg_string(args, "account_id")?)?;
-            Ok(runtime.backend.portfolio_snapshot(&account).await?)
+            super::portfolio::scoped_snapshot(runtime.backend, &account, runtime.scopes).await
         }
         "ibkr_contracts_search" => Ok(serde_json::to_value(
             runtime

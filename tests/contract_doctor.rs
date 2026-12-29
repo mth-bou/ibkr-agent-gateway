@@ -99,6 +99,53 @@ async fn request_count(server: &MockServer) -> TestResult<usize> {
 }
 
 #[tokio::test]
+async fn portfolio_only_profile_does_not_fetch_positions_over_cli_or_mcp() -> TestResult {
+    use rmcp::{ServiceExt, model::CallToolRequestParams, transport::TokioChildProcess};
+    let server = MockServer::start().await;
+    let home = Home::new()?;
+    home.configure_cpapi(&server, &["ibkr:health:read", "ibkr:portfolio:read"])?;
+    let summary = json!({"netliquidation":{"amount":123, "currency":"USD"}});
+    Mock::given(method("GET"))
+        .and(path("/v1/api/portfolio/DU1234567/summary"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&summary))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let output = home
+        .command()
+        .args(CONFIG)
+        .args(["portfolio", "snapshot", "--account", "DU1234567", "--json"])
+        .output()
+        .await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let snapshot: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        snapshot,
+        json!({"account_id":"DU1234567","summary":summary,"positions_included":false})
+    );
+    let mut command = home.command();
+    command
+        .args(CONFIG)
+        .args(["mcp", "serve", "--transport", "stdio"]);
+    let client = ().serve(TokioChildProcess::new(command)?).await?;
+    let response = client
+        .call_tool(
+            CallToolRequestParams::new("ibkr_portfolio_snapshot")
+                .with_arguments(serde_json::from_value(json!({"account_id":"DU1234567"}))?),
+        )
+        .await?;
+    let data = response.structured_content.ok_or("missing snapshot")?;
+    assert_eq!(data["data"], snapshot);
+    client.cancel().await?;
+    assert_eq!(request_count(&server).await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn demo_reports_only_visible_stdio_tools_and_never_claims_remote_readiness() -> TestResult {
     let home = Home::new()?;
     let report = home.check(&[], None).await?;
