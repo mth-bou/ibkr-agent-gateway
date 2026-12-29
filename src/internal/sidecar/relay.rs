@@ -90,7 +90,7 @@ pub fn create_relay_session(
         sidecar_id,
         remote_instance_id: remote_instance_id.into(),
         heartbeat_at: now,
-        expires_at: now + Duration::seconds(ttl_seconds.max(1)),
+        expires_at: now.saturating_add(Duration::seconds(ttl_seconds.max(1))),
         capabilities: vec![SidecarCapability::BrokerRead, SidecarCapability::Heartbeat],
     }
 }
