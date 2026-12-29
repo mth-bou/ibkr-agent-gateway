@@ -1,0 +1,292 @@
+//! Verify the generated local client configurations with an isolated home.
+
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+const BINARY: &str = env!("CARGO_BIN_EXE_ibkr-agent");
+
+struct Home(PathBuf);
+
+impl Home {
+    fn new() -> TestResult<Self> {
+        let root = std::env::temp_dir().join(format!("ibkr setup {}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        Ok(Self(root))
+    }
+
+    fn directory(&self) -> PathBuf {
+        self.0.join(".ibkr-agent")
+    }
+
+    fn command(&self, executable: &str) -> Command {
+        let mut cmd = Command::new(executable);
+        cmd.current_dir(&self.0)
+            .env_remove("IBKR_CPAPI_LOCAL_CA_FILE");
+        for key in ["HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP"] {
+            cmd.env(key, &self.0);
+        }
+        cmd
+    }
+
+    fn run(&self, args: &[&str], success: bool) -> TestResult<Value> {
+        let output = self.command(BINARY).args(args).arg("--json").output()?;
+        assert_eq!(output.status.success(), success, "{args:?}");
+        if success {
+            assert!(output.stderr.is_empty());
+            Ok(serde_json::from_slice(&output.stdout)?)
+        } else {
+            assert!(output.stdout.is_empty());
+            let error: Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(error["code"], "CONFIG_INVALID");
+            Ok(error)
+        }
+    }
+
+    fn describe(&self, entry: &Value, directory: &Path) -> TestResult<Vec<String>> {
+        let executable = entry["command"].as_str().ok_or("missing executable")?;
+        assert_eq!(fs::canonicalize(executable)?, fs::canonicalize(BINARY)?);
+        let args: Vec<String> = serde_json::from_value(entry["args"].clone())?;
+        assert_eq!(args[0], "--config");
+        assert!(Path::new(&args[1]).is_absolute());
+        assert_eq!(
+            fs::canonicalize(&args[1])?,
+            fs::canonicalize(directory.join("gateway.json"))?
+        );
+        assert_eq!(&args[2..6], ["mcp", "serve", "--transport", "stdio"]);
+        let output = self
+            .command(executable)
+            .args(args)
+            .args(["--describe", "--json"])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        Ok(serde_json::from_value(report["tools"].clone())?)
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn read_json(path: &Path) -> TestResult<Value> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+#[test]
+fn default_setup_generates_six_private_runnable_fragments_without_sharing_the_key() -> TestResult {
+    let home = Home::new()?;
+    let summary = home.run(&["init", "--non-interactive"], true)?;
+    let directory = home.directory();
+    assert_eq!(summary["profile"], "read-only");
+    assert_eq!(summary["next"], "ibkr-agent doctor");
+    assert_eq!(summary["client_files"].as_array().ok_or("files")?.len(), 6);
+    let config = read_json(&directory.join("gateway.json"))?;
+    assert_eq!(
+        config["audit"]["hmac_secret_file"],
+        json!(directory.join("audit.key"))
+    );
+    assert_eq!(config["broker"], json!({"backend":"fake"}));
+    assert_eq!(fs::read_to_string(directory.join(".gitignore"))?, "*\n");
+    let key = fs::read_to_string(directory.join("audit.key"))?;
+    assert!(key.len() >= 64 && key.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(!summary.to_string().contains(&key));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&directory)?.permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    for file in fs::read_dir(&directory)? {
+        let file = file?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
+        }
+        if file.file_name() != "audit.key" {
+            assert!(!fs::read_to_string(file.path())?.contains(&key));
+        }
+    }
+    let doctor = home.run(&["doctor"], true)?;
+    assert_eq!(doctor["mode"], "demo");
+    assert!(directory.join("audit.sqlite3").is_file());
+    for (name, pointer) in [
+        ("claude-desktop.json", "/mcpServers/ibkr-agent-gateway"),
+        ("cursor.json", "/mcpServers/ibkr-agent-gateway"),
+        ("continue.json", "/mcpServers/ibkr-agent-gateway"),
+        ("vscode.json", "/servers/ibkr-agent-gateway"),
+        ("generic.json", ""),
+        ("codex.toml", "/mcp_servers/ibkr-agent-gateway"),
+    ] {
+        let path = directory.join(name);
+        let fragment = if name == "codex.toml" {
+            config::Config::builder()
+                .add_source(config::File::from(path))
+                .build()?
+                .try_deserialize::<Value>()?
+        } else {
+            read_json(&path)?
+        };
+        let entry = fragment.pointer(pointer).ok_or("missing MCP entry")?;
+        assert!(entry.get("env").is_none());
+        match name {
+            "generic.json" => assert_eq!(entry["transport"], "stdio"),
+            "cursor.json" | "continue.json" | "vscode.json" => assert_eq!(entry["type"], "stdio"),
+            _ => {}
+        }
+        let tools = home.describe(entry, &directory)?;
+        assert_eq!(doctor["stdio_tools"], tools.len());
+        assert!(tools.iter().any(|name| name == "ibkr_portfolio_snapshot"));
+        assert!(tools.iter().all(|name| !name.contains("order")));
+    }
+    home.run(&["init", "--profile", "paper"], false)?;
+    assert!(fs::read_to_string(directory.join("audit.key"))? == key);
+    assert_eq!(read_json(&directory.join("gateway.json"))?, config);
+    Ok(())
+}
+
+#[test]
+fn incomplete_installation_neither_falls_back_to_demo_nor_overwrites_operator_files() -> TestResult
+{
+    let home = Home::new()?;
+    fs::create_dir(home.directory())?;
+    let existing = home.directory().join("audit.key");
+    fs::write(&existing, "operator-owned")?;
+    home.run(&["doctor"], false)?;
+    home.run(&["init"], false)?;
+    assert_eq!(fs::read_to_string(existing)?, "operator-owned");
+    assert_eq!(fs::read_dir(home.directory())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn local_profiles_select_scopes_and_writers_without_enabling_live_trading() -> TestResult {
+    let home = Home::new()?;
+    let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/loopback-ca.pem");
+    fs::copy(ca, home.0.join("local.pem"))?;
+    let mut keys = std::collections::BTreeSet::new();
+    for (profile, backend) in [
+        ("research", "fake"),
+        ("paper", "fake"),
+        ("paper", "client-portal"),
+        ("live", "client-portal"),
+    ] {
+        let folder = format!("{profile} {backend}");
+        let directory = home.0.join(&folder);
+        let mut args = vec![
+            "init",
+            "--directory",
+            &folder,
+            "--profile",
+            profile,
+            "--backend",
+            backend,
+            "--client",
+            "generic",
+        ];
+        if backend == "client-portal" {
+            args.extend(["--ca-file", "local.pem"]);
+            if profile == "paper" {
+                args.extend(["--paper-account", "DU789123"]);
+            }
+        }
+        let summary = home.run(&args, true)?;
+        assert_eq!(summary["live_enabled"], false);
+        assert_eq!(summary["client_files"], json!(["generic.json"]));
+        assert!(!directory.join("codex.toml").exists());
+        assert!(keys.insert(fs::read(directory.join("audit.key"))?));
+        let cfg = read_json(&directory.join("gateway.json"))?;
+        assert_eq!(cfg["auth"]["profile"], profile);
+        if backend == "client-portal" {
+            let path = Path::new(
+                cfg["broker"]["local_ca_file"]
+                    .as_str()
+                    .ok_or("missing CA")?,
+            );
+            assert!(path.is_absolute());
+            assert_eq!(
+                fs::canonicalize(path)?,
+                fs::canonicalize(home.0.join("local.pem"))?
+            );
+        }
+        if profile == "live" {
+            assert_eq!(cfg["safety"]["live_trading_enabled"], false);
+            assert_eq!(cfg["live_trading"]["enabled"], false);
+            assert_eq!(cfg["live_trading"]["allowed_accounts"], json!([]));
+        }
+        let entry = read_json(&directory.join("generic.json"))?;
+        let tools = home.describe(&entry, &directory)?;
+        assert!(tools.iter().any(|tool| tool == "ibkr_order_preview"));
+        assert!(tools.iter().all(|tool| !tool.contains("_live_")));
+        assert_eq!(
+            tools.iter().any(|tool| tool == "ibkr_paper_order_submit"),
+            profile == "paper"
+        );
+        assert_eq!(
+            tools.iter().any(|tool| tool == "ibkr_paper_order_simulate"),
+            profile == "paper" && backend == "fake"
+        );
+        if profile == "paper" && backend == "client-portal" {
+            assert_eq!(
+                cfg["paper_trading"]["allowed_accounts"],
+                json!(["DU789123"])
+            );
+            assert_eq!(entry["args"][6], "--paper-broker");
+            assert_eq!(entry["args"][7], "client-portal");
+            assert!(!entry.to_string().contains("DU789123"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_broker_settings_leave_no_profile_or_secret() -> TestResult {
+    let home = Home::new()?;
+    for flags in [
+        &["--profile", "live"][..],
+        &["--paper-account", "DU1234"],
+        &["--base-url", "https://localhost/"],
+        &["--ca-file", "missing.pem"],
+        &["--backend", "client-portal", "--base-url", "not-a-url"],
+        &[
+            "--backend",
+            "client-portal",
+            "--base-url",
+            "http://example.invalid/",
+        ],
+        &[
+            "--backend",
+            "client-portal",
+            "--base-url",
+            "https://user:password@localhost/",
+        ],
+        &["--backend", "client-portal", "--ca-file", "missing.pem"],
+        &["--backend", "client-portal", "--profile", "paper"],
+        &[
+            "--backend",
+            "client-portal",
+            "--profile",
+            "paper",
+            "--paper-account",
+            "U1234",
+        ],
+    ] {
+        let error = home.run(&[&["init"][..], flags].concat(), false)?;
+        assert!(!error.to_string().contains("password"));
+        assert!(!home.directory().exists());
+    }
+    Ok(())
+}

@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod commands;
 mod doctor;
+mod init;
 pub mod output;
 mod profile;
 pub mod runtime;
@@ -24,7 +25,7 @@ use std::path::PathBuf;
 #[command(name = "ibkr-agent")]
 #[command(about = "Local IBKR Agent Gateway CLI")]
 pub struct Cli {
-    /// Optional config path. The current CLI defaults to fake fixtures when omitted.
+    /// Optional config path. Doctor looks for ~/.ibkr-agent/gateway.json. Other commands default to the demo.
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
     /// Emit JSON output.
@@ -63,6 +64,8 @@ pub enum PaperBrokerChoice {
 /// Top-level commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Create a private profile and MCP client settings without contacting a broker.
+    Init(init::InitOptions),
     /// Offline full-state backup and restoration; no broker backend is started.
     State {
         #[command(subcommand)]
@@ -718,6 +721,17 @@ pub async fn run_from_args(
 
 /// Runs the parsed CLI.
 pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> {
+    if let Command::Init(options) = cli.command {
+        if cli.config.is_some() {
+            return Err(GatewayError::new(
+                ErrorCode::ConfigInvalid,
+                "Use --directory to initialize a new profile without --config",
+                false,
+                None,
+            ));
+        }
+        return init::run(options, cli.json);
+    }
     if let Command::State { command } = &cli.command {
         if cli.config.is_some() {
             return Err(GatewayError::new(
@@ -779,12 +793,14 @@ async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayE
         runtime.recover_orders().await?;
     }
     match &cli.command {
-        Command::State { command } => commands::state::run(command, cli.json).await,
-        Command::CompatProbe {
-            endpoint,
-            issuer,
-            token_env,
-        } => commands::compat::run(endpoint, issuer, token_env, cli.json).await,
+        Command::Init(_) | Command::State { .. } | Command::CompatProbe { .. } => {
+            Err(GatewayError::new(
+                ErrorCode::ConfigInvalid,
+                "Standalone commands must run before broker startup",
+                false,
+                None,
+            ))
+        }
         Command::Doctor => doctor::run(runtime, cli.json).await,
         Command::Health => commands::health::run(cli.json),
         Command::KillSwitch { command } => {
@@ -1298,8 +1314,7 @@ struct CommandAuditMetadata<'a> {
 
 fn command_audit_metadata(command: &Command) -> Option<CommandAuditMetadata<'_>> {
     match command {
-        Command::State { .. } => None,
-        Command::CompatProbe { .. } => None,
+        Command::Init(_) | Command::State { .. } | Command::CompatProbe { .. } => None,
         Command::KillSwitch { command } => Some(meta(
             "ibkr_kill_switch_control",
             match command {
