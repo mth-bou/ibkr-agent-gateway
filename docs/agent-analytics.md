@@ -159,6 +159,8 @@ Reconciliation requires `ibkr:orders:read`. It compares durable local evidence
 with an account-scoped order snapshot and, where possible, recent executions.
 `broker_observed` means a corresponding submission was visible. The current
 status cannot prove that a particular cancellation or modification succeeded.
-Missing or ambiguous evidence leaves the outcome `unknown`. The demo cannot
-establish broker execution. This call leaves reservations unchanged and
-never authorizes a retry.
+Missing or ambiguous evidence leaves the outcome `unknown`. Broker reads
+are skipped for the demo, simulated receipts (`local.simulation` is true)
+and operations marked `resolved_not_applied`. A null simulation flag means
+the record does not establish provenance. This call leaves reservations
+unchanged and never authorizes a retry.

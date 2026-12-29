@@ -160,6 +160,7 @@ pub(crate) struct OrderEvidence {
     pub operation: OrderIdempotencyOperation,
     pub writer_state: String,
     pub receipt_status: Option<LiveOrderLifecycleStatus>,
+    pub simulation: Option<bool>,
     #[serde(skip_serializing)]
     pub broker_order_id: Option<BrokerOrderId>,
 }
@@ -794,13 +795,14 @@ impl SqliteAuditWriter {
         let payload = sqlx_core::query_scalar::query_scalar::<_, String>(
             "SELECT json_object(
                 'workflow', workflow_kind, 'operation', operation, 'writer_state', status,
-                'receipt_status', json_extract(payload_json, '$.status'),
+                'receipt_status', CASE WHEN status = 'submitted' THEN json_extract(payload_json, '$.status') END,
+                'simulation', payload_json -> '$.simulation',
                 'broker_order_id', json_extract(payload_json, '$.broker_order_id'))
              FROM order_idempotency_records
              WHERE idempotency_key = ?1
                AND workflow_kind IN ('paper', 'live')
                AND operation IN ('submit', 'cancel', 'modify')
-               AND status IN ('pending_writer', 'failed_after_writer', 'submitted')
+               AND status IN ('pending_writer', 'failed_after_writer', 'submitted', 'resolved_not_applied')
                AND CASE WHEN json_valid(payload_json)
                    THEN json_extract(payload_json, '$.account_id') = ?2 ELSE 0 END",
         )

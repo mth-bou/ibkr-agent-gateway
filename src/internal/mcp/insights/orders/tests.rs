@@ -239,6 +239,54 @@ async fn reserve(
 }
 
 #[tokio::test]
+async fn reconciliation_never_queries_the_broker_for_a_simulated_receipt() -> Test {
+    let (server, backend) = portal().await?;
+    for operation in [
+        OrderIdempotencyOperation::Submit,
+        OrderIdempotencyOperation::Modify,
+        OrderIdempotencyOperation::Cancel,
+    ] {
+        let audit = db().await?;
+        let (account, key) = reserve(&audit, operation).await?;
+        audit.insert_order_idempotency(
+            &key,
+            "hash",
+            &json!({
+                "account_id":account,"status":"submitted","broker_order_id":"123","simulation":true
+            }),
+        ).await?;
+        let report = reconcile(&backend, &audit, &account, key.as_str()).await?;
+        assert_eq!(report["local"]["simulation"], true);
+        assert_eq!(report["outcome"], "unknown");
+        assert!(report["broker_status"].is_null());
+        assert_eq!(report["retry_safe"], false);
+    }
+    assert!(server.received_requests().await.ok_or("no log")?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconciliation_keeps_operator_resolution_without_contacting_the_broker() -> Test {
+    let (server, backend) = portal().await?;
+    let audit = db().await?;
+    let (account, key) = reserve(&audit, OrderIdempotencyOperation::Submit).await?;
+    sqlx_core::query::query(
+        "UPDATE order_idempotency_records SET workflow_kind = 'live', status = 'resolved_not_applied'
+         WHERE idempotency_key = ?1",
+    )
+    .bind(key.as_str())
+    .execute(audit.test_pool())
+    .await?;
+    let report = reconcile(&backend, &audit, &account, key.as_str()).await?;
+    assert_eq!(report["local"]["writer_state"], "resolved_not_applied");
+    assert!(report["local"]["receipt_status"].is_null());
+    assert!(report["broker_status"].is_null());
+    assert_eq!(report["retry_safe"], false);
+    assert!(server.received_requests().await.ok_or("no log")?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn read_only_reconciliation_is_account_scoped_and_leaves_reservations_untouched() -> Test {
     let audit = db().await?;
     let (account, key) = reserve(&audit, OrderIdempotencyOperation::Submit).await?;
@@ -253,6 +301,7 @@ async fn read_only_reconciliation_is_account_scoped_and_leaves_reservations_unto
     assert!(server.received_requests().await.ok_or("no log")?.is_empty());
     let simulated = reconcile(&demo(), &audit, &account, key.as_str()).await?;
     assert_eq!(simulated["local"]["writer_state"], "pending_writer");
+    assert!(simulated["local"]["simulation"].is_null());
     assert_eq!(simulated["outcome"], "unknown");
     mock_read(&server, "accounts", json!({"selectedAccount":"DU1234567"})).await;
     mock_read(

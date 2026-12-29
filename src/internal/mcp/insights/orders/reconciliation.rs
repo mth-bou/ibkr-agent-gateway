@@ -27,8 +27,11 @@ pub(crate) async fn reconcile(
     let Some(evidence) = local else {
         return Ok(result);
     };
-    // Fixtures are not broker evidence, even when identifiers happen to coincide.
-    if backend.kind() == BrokerBackendKind::Fake {
+    // A simulated receipt cannot be linked to a real order, even if IDs collide.
+    if evidence.simulation == Some(true)
+        || evidence.writer_state == "resolved_not_applied"
+        || backend.kind() == BrokerBackendKind::Fake
+    {
         return Ok(result);
     }
     let Ok(orders) = backend.orders(account).await else {
