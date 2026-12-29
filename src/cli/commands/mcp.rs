@@ -4042,6 +4042,53 @@ mod runtime_regression_tests {
     }
 
     #[tokio::test]
+    async fn restricted_analytics_enforce_scopes_in_discovery_and_direct_calls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::internal::auth::{ORDERS_PREVIEW, PORTFOLIO_READ};
+        let mut harness = Harness::new().await?;
+        harness.scopes = ScopeSet::local_with_preview([PORTFOLIO_READ, ORDERS_PREVIEW])?;
+        let response = handle_stdio_request(
+            &harness.tools(),
+            &json!({"jsonrpc":"2.0", "id":1, "method":"tools/list"}),
+        )
+        .await
+        .ok_or("missing tools/list")?;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .ok_or("missing tools")?;
+        let performance = tools
+            .iter()
+            .find(|t| t["name"] == "ibkr_portfolio_performance")
+            .ok_or("missing performance")?;
+        let properties = &performance["inputSchema"]["properties"];
+        assert!(properties.get("account_id").is_some());
+        assert!(properties.get("benchmark_contract_id").is_none());
+        for (name, args) in [
+            (
+                "ibkr_order_impact",
+                json!({"account_id":"DU1234567","preview_id":"0197a413-1142-7f10-8f02-d111ac494103"}),
+            ),
+            (
+                "ibkr_transactions_history",
+                json!({"account_id":"DU1234567","contract_id":"265598","currency":"USD"}),
+            ),
+            ("ibkr_portfolio_exposure", json!({"account_id":"DU1234567"})),
+            ("ibkr_market_snapshots", json!({"contract_ids":["265598"]})),
+            (
+                "ibkr_portfolio_performance",
+                json!({"account_id":"DU1234567","benchmark_contract_id":"265598"}),
+            ),
+        ] {
+            if name != "ibkr_portfolio_performance" {
+                assert!(tools.iter().all(|t| t["name"] != name), "{name}");
+            }
+            let denied = harness.call(name, args).await?;
+            assert_eq!(denied["error"]["code"], -32000, "{name}: {denied}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn transport_descriptions_use_the_same_scopes_and_order_as_discovery()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::internal::{

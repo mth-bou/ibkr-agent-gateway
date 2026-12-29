@@ -108,6 +108,23 @@ mod tests {
             }
             assert!(!c.simulation);
             assert!(c.supports("ibkr_positions_list"));
+            assert!(c.supports("ibkr_portfolio_exposure"));
+            for name in [
+                "ibkr_cash_balances",
+                "ibkr_transactions_history",
+                "ibkr_portfolio_risk",
+                "ibkr_instrument_details",
+                "ibkr_portfolio_greeks",
+                "ibkr_event_calendar",
+                "ibkr_order_impact",
+                "ibkr_order_reconciliation",
+            ] {
+                assert_eq!(
+                    c.supports(name),
+                    backend == BrokerBackendKind::ClientPortalGateway,
+                    "{name}"
+                );
+            }
         }
     }
 }

@@ -140,7 +140,7 @@ const TOOLS: &[Insight] = &[
         "ibkr_portfolio_greeks",
         OPTIONS_READ,
         Handler::Market,
-        "Aggregate option sensitivities for supplied positions using signed quantities and positive multipliers. Separate currencies.",
+        "Aggregate option sensitivities for one underlying and currency. Supply signed quantities and positive multipliers.",
     ),
     tool(
         "ibkr_order_reconciliation",
@@ -191,7 +191,10 @@ impl Insight {
                 Handler::Report | Handler::Impact | Handler::Calendar | Handler::Reconciliation => {
                     false
                 }
-                Handler::Market => self.name != "ibkr_instrument_details",
+                Handler::Market => !matches!(
+                    self.name,
+                    "ibkr_instrument_details" | "ibkr_portfolio_greeks"
+                ),
                 Handler::Portfolio => true,
             }
     }
