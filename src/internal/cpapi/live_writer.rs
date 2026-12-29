@@ -309,7 +309,7 @@ fn insert_order_prices(
         }
         PreviewOrderType::Stop => {
             let stop_price = required_money(order.stop_price.as_ref(), "stop")?;
-            order_object.insert("auxPrice".to_string(), decimal_to_json(stop_price.amount));
+            order_object.insert("price".to_string(), decimal_to_json(stop_price.amount));
         }
         PreviewOrderType::StopLimit => {
             let limit_price = required_money(order.limit_price.as_ref(), "limit")?;
@@ -318,17 +318,19 @@ fn insert_order_prices(
             order_object.insert("auxPrice".to_string(), decimal_to_json(stop_price.amount));
         }
         PreviewOrderType::TrailingStop => {
-            if let Some(amount) = &order.trailing_amount {
-                order_object.insert("auxPrice".to_string(), decimal_to_json(amount.amount));
-            } else if let Some(percent) = order.trailing_percent {
-                order_object.insert("trailingPercent".to_string(), decimal_to_json(percent));
-            } else {
-                return Err(GatewayError::new(
-                    ErrorCode::OrderValidationFailed,
-                    "Broker submit requires a trailing amount or percent",
-                    false,
-                    Some("Provide a trailing offset in the validated order".to_string()),
-                ));
+            let (kind, offset) = match (&order.trailing_amount, order.trailing_percent) {
+                (Some(amount), None) if amount.amount > Decimal::ZERO => ("amt", amount.amount),
+                (None, Some(percent))
+                    if percent > Decimal::ZERO && percent < Decimal::from(100) =>
+                {
+                    ("%", percent)
+                }
+                _ => return Err(invalid_order_field("trailing offset")),
+            };
+            order_object.insert("trailingType".into(), Value::String(kind.into()));
+            order_object.insert("trailingAmt".into(), decimal_to_json(offset));
+            if let Some(stop) = &order.stop_price {
+                order_object.insert("price".into(), decimal_to_json(stop.amount));
             }
         }
         PreviewOrderType::Market => unreachable!("market orders are refused before price mapping"),

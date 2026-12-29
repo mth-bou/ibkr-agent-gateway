@@ -805,7 +805,7 @@ async fn stopped_and_trailing_modifications_preserve_original_fields()
                 order.limit_price = None;
                 changes.stop_price = order.stop_price.clone();
                 expected["orderType"] = json!("STP");
-                expected["auxPrice"] = json!(120);
+                expected["price"] = json!(120);
             }
             PreviewOrderType::StopLimit => {
                 changes.limit_price = order.limit_price.clone();
@@ -823,12 +823,21 @@ async fn stopped_and_trailing_modifications_preserve_original_fields()
                 });
                 changes.trailing_percent = Some(Decimal::new(2, 0));
                 expected["orderType"] = json!("TRAIL");
-                expected["trailingPercent"] = json!(2);
+                expected["trailingType"] = json!("%");
+                expected["trailingAmt"] = json!(2);
             }
             _ => return Err("unexpected order type".into()),
         }
+        let mut original = expected.clone();
+        original["quantity"] = json!(10);
+        original["tif"] = json!("DAY");
+        if kind == PreviewOrderType::TrailingStop {
+            original["trailingType"] = json!("amt");
+            original["trailingAmt"] = json!(1);
+        }
         Mock::given(method("POST"))
             .and(path("/iserver/account/DU1234567/orders"))
+            .and(wiremock::matchers::body_json(json!({"orders":[original]})))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(json!([{"order_id":"1234567892", "order_status":"Submitted"}])),
