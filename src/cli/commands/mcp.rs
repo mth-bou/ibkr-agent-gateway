@@ -1038,10 +1038,6 @@ async fn serve_stdio(
     live_writer: &dyn LiveOrderWriter,
     options: &McpServeOptions<'_>,
 ) -> Result<(), GatewayError> {
-    let stdin = tokio::io::stdin();
-    let mut reader = tokio::io::BufReader::new(stdin);
-    let mut frame_buffer = Vec::new();
-    let mut stdout = tokio::io::stdout();
     let runtime = StdioToolRuntime {
         backend,
         audit_writer,
@@ -1062,37 +1058,57 @@ async fn serve_stdio(
         audit_writer,
         Duration::from_secs(options.live_reconciler_interval_seconds.max(1)),
     );
-    tokio::pin!(maintenance);
+    drive_stdio(
+        &runtime,
+        tokio::io::BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        maintenance,
+    )
+    .await
+}
 
-    loop {
-        tokio::select! {
-            frame = read_bounded_stdio_frame(&mut reader, &mut frame_buffer) => {
-                let Some(frame) = frame? else { return Ok(()); };
-                if frame.iter().all(u8::is_ascii_whitespace) { continue; }
-                let response = match serde_json::from_slice::<Value>(&frame) {
-                    Ok(request) => handle_stdio_request(&runtime, &request).await,
-                    Err(_) => Some(jsonrpc_error(Value::Null, -32700, "Parse error")),
-                };
-                let Some(response) = response else {
-                    continue;
-                };
-                let rendered = serde_json::to_string(&response).map_err(|_| {
-                    GatewayError::new(
-                        ErrorCode::OutputUnsafe,
-                        "Failed to serialize MCP response",
-                        false,
-                        Some("Retry the MCP request".to_string()),
-                    )
-                })?;
-                stdout
-                    .write_all(rendered.as_bytes())
-                    .await
-                    .map_err(io_error)?;
-                stdout.write_all(b"\n").await.map_err(io_error)?;
-                stdout.flush().await.map_err(io_error)?;
+async fn drive_stdio(
+    runtime: &StdioToolRuntime<'_>,
+    mut reader: impl tokio::io::AsyncBufRead + Unpin,
+    mut stdout: impl tokio::io::AsyncWrite + Unpin,
+    maintenance: impl Future<Output = ()>,
+) -> Result<(), GatewayError> {
+    let requests = async {
+        let mut frame_buffer = Vec::new();
+        while let Some(frame) = read_bounded_stdio_frame(&mut reader, &mut frame_buffer).await? {
+            if frame.iter().all(u8::is_ascii_whitespace) {
+                continue;
             }
-            _ = &mut maintenance => {}
+            let response = match serde_json::from_slice::<Value>(&frame) {
+                Ok(request) => handle_stdio_request(runtime, &request).await,
+                Err(_) => Some(jsonrpc_error(Value::Null, -32700, "Parse error")),
+            };
+            let Some(response) = response else {
+                continue;
+            };
+            let rendered = serde_json::to_string(&response).map_err(|_| {
+                GatewayError::new(
+                    ErrorCode::OutputUnsafe,
+                    "Failed to serialize MCP response",
+                    false,
+                    Some("Retry the MCP request".to_string()),
+                )
+            })?;
+            stdout
+                .write_all(rendered.as_bytes())
+                .await
+                .map_err(io_error)?;
+            stdout.write_all(b"\n").await.map_err(io_error)?;
+            stdout.flush().await.map_err(io_error)?;
         }
+        Ok(())
+    };
+    // Maintenance can hold the only SQLite connection. Keep polling it throughout
+    // request handling and output, including while a tool waits to append its audit.
+    tokio::pin!(requests);
+    tokio::select! {
+        result = &mut requests => result,
+        () = maintenance => requests.await,
     }
 }
 
@@ -4935,6 +4951,61 @@ mod runtime_regression_tests {
                 .fetch_one(pool)
                 .await?;
         assert_eq!(count, 0, "preview executed before auth audit was durable");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stdio_burst_can_use_the_connection_held_by_maintenance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let harness = Harness::new().await?;
+        let runtime = harness.tools();
+        let lease = harness.audit.test_pool().acquire().await?;
+        let mut burst = Vec::new();
+        for id in 1..=8 {
+            let frame = json!({"jsonrpc":"2.0", "id":id, "method":"tools/call",
+                "params":{"name":"ibkr_health", "arguments":{}}});
+            serde_json::to_writer(&mut burst, &frame)?;
+            burst.push(b'\n');
+        }
+        let (mut client, stream) = tokio::io::duplex(burst.len());
+        client.write_all(&burst).await?;
+        // A full pipe prevents the pending maintenance task from releasing SQLite
+        // until the first frame has been read. The call then needs that same lease.
+        let maintenance = async move {
+            let _ = client.write_all(b"\n").await;
+            drop(client);
+            drop(lease);
+            std::future::pending::<()>().await;
+        };
+        let mut output = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            drive_stdio(
+                &runtime,
+                tokio::io::BufReader::new(stream),
+                &mut output,
+                maintenance,
+            ),
+        )
+        .await??;
+
+        let responses = serde_json::Deserializer::from_slice(&output)
+            .into_iter::<Value>()
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(responses.len(), 8);
+        for (index, response) in responses.iter().enumerate() {
+            assert_eq!(response["id"], index + 1);
+            assert!(response["result"].is_object(), "{response}");
+        }
+        assert_eq!(
+            harness
+                .audit
+                .tail_verified(AuditTailRequest::new(32))
+                .await?
+                .events
+                .len(),
+            16
+        );
         Ok(())
     }
 
