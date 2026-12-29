@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Check order and approval deadlines after asynchronous preparation. Live
+  submissions and modifications require the configured risk policy. Each
+  bracket leg must match the complete order stored with its approved preview.
+- Reject expired JWTs at the exact cutoff, unsupported critical JOSE headers,
+  ambiguous authorization headers and unknown remote scopes. Malformed
+  credentials count toward the HTTP authorization quota.
+- Apply consistent credential checks to audit exports, replay, diagnostics
+  and sidecar requests. Omit raw storage errors, idempotency keys and
+  configuration values from error diagnostics.
+
+### Fixed
+
+- The in-memory SDK idempotency store retains unresolved writes and protects
+  receipts from eviction until their lifetime expires. Receipt retention starts
+  at completion. New writes fail when all slots are protected.
+- Record early CLI command failures after runtime initialization. CLI and MCP
+  audit events distinguish policy refusals from execution failures.
+- Accept IPv6 loopback addresses in sidecar URL validation.
+
 ## [0.6.0] - 2026-12-29
 
 ### Breaking changes and upgrade steps
