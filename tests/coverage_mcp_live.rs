@@ -27,7 +27,7 @@ async fn live_policy_lookup_fails_before_dispatch_and_releases_the_key_and_appro
     audit
         .append_order_preview_for_mode(&preview, &request.order, AccountMode::Live)
         .await?;
-    let context = McpLiveOrderContext {
+    let mut context = McpLiveOrderContext {
         backend: &FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi")),
         audit_writer: &audit,
         writer: &LocalCandidateLiveWriter,
@@ -72,6 +72,13 @@ async fn live_policy_lookup_fails_before_dispatch_and_releases_the_key_and_appro
             denied.err().map(|error| error.code),
             Some(ErrorCode::LivePolicyUnknown)
         );
+        let policy_id = context.live_config.risk_policy_id.take();
+        let unconfigured = handle_live_order_tool(&context, &scopes, name, &args).await;
+        assert_eq!(
+            unconfigured.err().map(|error| error.code),
+            Some(ErrorCode::LiveGateMissing)
+        );
+        context.live_config.risk_policy_id = policy_id;
         assert!(
             audit
                 .replay_order_idempotency(&key, "unused")
