@@ -38,6 +38,8 @@ async fn malformed_tickets_are_refused_before_any_http_call() -> TestResult {
     for case in [
         "negative contract",
         "zero contract",
+        "padded contract",
+        "overlong contract",
         "invalid contract",
         "quantity",
         "price",
@@ -56,6 +58,10 @@ async fn malformed_tickets_are_refused_before_any_http_call() -> TestResult {
         match case {
             "negative contract" => order.contract_id = ContractId::from_static("-1"),
             "zero contract" => order.contract_id = ContractId::from_static("0"),
+            "padded contract" => order.contract_id = ContractId::from_static("0265598"),
+            "overlong contract" => {
+                order.contract_id = ContractId::from_static("1111111111111111111")
+            }
             "invalid contract" => order.contract_id = ContractId::from_static("not-an-id"),
             "quantity" => order.quantity.value = Decimal::ZERO,
             "price" => order.limit_price.as_mut().ok_or("limit")?.amount = -Decimal::ONE,

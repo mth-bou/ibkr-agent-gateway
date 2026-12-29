@@ -241,7 +241,7 @@ pub(super) fn build_order_body(
     let conid = raw
         .parse::<i64>()
         .ok()
-        .filter(|value| *value > 0 && raw.bytes().all(|byte| byte.is_ascii_digit()))
+        .filter(|_| ClientPortalClient::valid_conid(raw))
         .ok_or_else(|| invalid_order_field("conid"))?;
 
     let mut order_object = Map::new();
