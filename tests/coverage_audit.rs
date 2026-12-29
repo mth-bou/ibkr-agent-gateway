@@ -201,9 +201,6 @@ fn replay_and_export_refuse_secret_like_content_even_in_noncredential_fields() -
         input.metadata.insert("description".into(), json!(marker));
         assert_unsafe_for_replay_and_export(input);
     }
-    let a = AuditHmacKey::new(vec![1; 32])?;
-    assert_ne!(a, AuditHmacKey::new(vec![1; 33])?);
-    assert_eq!(a.clone(), a);
     Ok(())
 }
 

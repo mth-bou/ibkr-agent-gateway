@@ -272,3 +272,27 @@ mod tests {
         Ok(())
     }
 }
+
+#[tokio::test]
+async fn malformed_history_rolls_back_the_whole_counter_page()
+-> Result<(), Box<dyn std::error::Error>> {
+    let writer = SqliteAuditWriter::connect(
+        "sqlite::memory:",
+        std::sync::Arc::new(super::AuditHmacKey::ephemeral()?),
+    )
+    .await?;
+    query("INSERT INTO order_idempotency_records(idempotency_key,request_hash,created_at,status,workflow_kind,payload_json)
+        VALUES ('paper','p',0,'submitted','paper','{}'), ('live','l',1,'submitted','live','not-json')")
+        .execute(&writer.pool).await?;
+    let account = AccountId::from_static("U1234567");
+    assert!(
+        matches!(writer.live_rate_counts(&account,None).await,Err(e) if e.code==ErrorCode::LiveLimitRefused)
+    );
+    let touched: i64 = sqlx_core::query_scalar::query_scalar(
+        "SELECT COUNT(*) FROM order_idempotency_records WHERE usage_count IS NOT NULL",
+    )
+    .fetch_one(&writer.pool)
+    .await?;
+    assert_eq!(touched, 0);
+    Ok(())
+}

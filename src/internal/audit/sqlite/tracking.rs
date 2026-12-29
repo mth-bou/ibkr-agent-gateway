@@ -316,3 +316,49 @@ async fn stale_poll_cannot_retire_a_newer_same_second_order_version()
     assert!(writer.pending_live_orders().await?.is_empty());
     Ok(())
 }
+
+#[test]
+fn persisted_lifecycle_names_roundtrip_without_collapsing_terminal_states()
+-> Result<(), GatewayError> {
+    use LiveOrderLifecycleStatus::{Cancelled, Filled, Open, PendingCancel, Refused, Submitted};
+    for status in [Submitted, Open, PendingCancel, Filled, Cancelled, Refused] {
+        let wire = live_status_name(status);
+        assert_eq!(serde_json::json!(status), wire);
+        assert_eq!(parse_live_status(wire)?, status);
+    }
+    assert!(parse_live_status("unknown").is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn migration_retires_an_order_even_if_its_fill_is_on_the_next_page()
+-> Result<(), Box<dyn std::error::Error>> {
+    let writer = SqliteAuditWriter::connect(
+        "sqlite::memory:",
+        std::sync::Arc::new(crate::internal::audit::AuditHmacKey::ephemeral()?),
+    )
+    .await?;
+    query(r#"WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<257)
+        INSERT INTO order_idempotency_records(idempotency_key,request_hash,created_at,status,payload_json)
+        SELECT i,'h',i,'submitted',json_object(
+            'account_id','U1234567','broker_order_id',CAST(i%256 AS TEXT),
+            'updated_at','2026-03-01T00:00:00Z','execution_correlation',NULL,
+            'status',CASE WHEN i=257 THEN 'filled' ELSE 'open' END)
+        FROM seq"#).execute(&writer.pool).await?;
+    assert_eq!(
+        writer.rebuild_live_order_pending_from_idempotency().await?,
+        255
+    );
+    assert!(
+        writer
+            .pending_live_orders()
+            .await?
+            .iter()
+            .all(|row| row.broker_order_id.as_str() != "1")
+    );
+    assert_eq!(
+        writer.rebuild_live_order_pending_from_idempotency().await?,
+        255
+    );
+    Ok(())
+}
