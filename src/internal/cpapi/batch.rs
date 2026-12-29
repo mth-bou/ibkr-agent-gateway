@@ -1,4 +1,4 @@
-//! Bounded, read-only Client Portal multi-contract requests.
+//! Bounded, read-only Client Portal market data requests.
 use super::{ClientPortalClient, invalid_broker_response};
 use crate::internal::cpapi::mapper::{
     map_market_snapshot, map_option_greeks, wire_decimal, wire_id,
@@ -99,28 +99,11 @@ impl ClientPortalClient {
                 None,
             ));
         }
-        let conids = names.join(",");
-        // One deadline for account initialization, metadata and the snapshot pre-flight.
-        tokio::time::timeout(self.timeout, async {
+        self.snapshot_with_deadline(async {
             self.initialize_trading().await?;
             let metadata = self.batch_definitions(&names).await?;
             self.prepare_derivatives(&metadata).await?;
-            let fetch = || async {
-                self.get_json::<Value>(
-                    &["iserver", "marketdata", "snapshot"],
-                    &[("conids", &conids), ("fields", fields)],
-                )
-                .await
-            };
-            let mut rows = fetch().await?;
-            // IBKR may return only subscription identifiers on the first read.
-            if rows.as_array().is_some_and(|rows| {
-                rows.len() < names.len() || rows.iter().any(|row| row["_updated"].is_null())
-            }) {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                rows = fetch().await?;
-            }
-            let quotes = ordered_rows(rows, &names)?;
+            let quotes = self.snapshot_rows(&names, fields).await?;
             names
                 .into_iter()
                 .zip(metadata)
@@ -129,14 +112,44 @@ impl ClientPortalClient {
                 .collect()
         })
         .await
-        .map_err(|_| {
-            GatewayError::new(
-                ErrorCode::BrokerBackendUnavailable,
-                "Market data batch deadline expired",
-                true,
-                None,
+    }
+
+    // One deadline for account initialization, metadata and the snapshot pre-flight.
+    pub(super) async fn snapshot_with_deadline<T>(
+        &self,
+        request: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        tokio::time::timeout(self.timeout, request)
+            .await
+            .map_err(|_| {
+                GatewayError::new(
+                    ErrorCode::BrokerBackendUnavailable,
+                    "Market data snapshot deadline expired",
+                    true,
+                    None,
+                )
+            })?
+    }
+
+    pub(super) async fn snapshot_rows(&self, names: &[&str], fields: &str) -> Result<Vec<Value>> {
+        let conids = names.join(",");
+        let fetch = || async {
+            self.get_json::<Value>(
+                &["iserver", "marketdata", "snapshot"],
+                &[("conids", &conids), ("fields", fields)],
             )
-        })?
+            .await
+        };
+        let mut rows = fetch().await?;
+        // An initial read may establish a subscription and omit quote fields.
+        // Retry only that case, once. Never retry transport or broker errors.
+        if rows.as_array().is_some_and(|rows| {
+            rows.len() < names.len() || rows.iter().any(|row| row["_updated"].is_null())
+        }) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            rows = fetch().await?;
+        }
+        ordered_rows(rows, names)
     }
 
     async fn batch_definitions(&self, names: &[&str]) -> Result<Vec<Value>> {
@@ -283,6 +296,79 @@ mod tests {
                 .mount(server)
                 .await;
         }
+    }
+
+    #[tokio::test]
+    async fn single_quotes_and_greeks_complete_one_subscription_preflight() -> TestResult {
+        let server = MockServer::start().await;
+        let client = client(&server)?;
+        Mock::given(method("GET"))
+            .and(path("/iserver/accounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/iserver/contract/1/info"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"conid":1,"currency":"USD"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        for (fields, field, price) in [
+            ("31,84,86,6509", "31", "10"),
+            ("7308,7309,7310,7311,7633,6509", "7308", "0.5"),
+        ] {
+            let quote = || {
+                Mock::given(method("GET"))
+                    .and(path("/iserver/marketdata/snapshot"))
+                    .and(query_param("conids", "1"))
+                    .and(query_param("fields", fields))
+            };
+            for body in [
+                json!([{"conid":1}]),
+                json!([{"conid":1,"_updated":1702317649000_i64,"6509":"R",(field):price}]),
+            ] {
+                quote()
+                    .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                    .up_to_n_times(1)
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+        }
+        let (snapshot, greek) =
+            tokio::try_join!(client.market_snapshot("1"), client.option_greeks("1"))?;
+        assert_eq!(snapshot["last"]["amount"], "10");
+        assert_eq!(greek["delta"], "0.5");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_snapshot_preflight_is_bounded_and_never_retries_http_errors() -> TestResult {
+        let server = MockServer::start().await;
+        let client = client(&server)?;
+        Mock::given(method("GET"))
+            .and(path("/iserver/accounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        for (id, status, count) in [("1", 200, 2), ("2", 400, 1)] {
+            Mock::given(method("GET"))
+                .and(path("/iserver/marketdata/snapshot"))
+                .and(query_param("conids", id))
+                .respond_with(ResponseTemplate::new(status).set_body_json(json!([{"conid":id}])))
+                .expect(count)
+                .mount(&server)
+                .await;
+        }
+        assert_eq!(
+            client.option_greeks("1").await.err().map(|e| e.code),
+            Some(ErrorCode::MarketDataIncomplete)
+        );
+        assert!(client.option_greeks("2").await.is_err());
+        Ok(())
     }
 
     #[tokio::test]

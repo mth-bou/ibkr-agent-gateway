@@ -368,17 +368,16 @@ impl ClientPortalClient {
         &self,
         contract_id: &str,
     ) -> Result<CpapiMarketSnapshotResponse, GatewayError> {
-        self.initialize_trading().await?;
-        let details = self.contract_info(contract_id).await?;
-        let currency = self.contract_currency_from(&details)?;
-        let value: serde_json::Value = self
-            .get_json(
-                &["iserver", "marketdata", "snapshot"],
-                &[("conids", contract_id), ("fields", "31,84,86,6509")],
-            )
-            .await?;
-        let snapshot = super::mapper::map_market_snapshot(&value, contract_id, currency)?;
-        serde_json::to_value(snapshot).map_err(map_json_error)
+        self.snapshot_with_deadline(async {
+            self.initialize_trading().await?;
+            let details = self.contract_info(contract_id).await?;
+            let currency = self.contract_currency_from(&details)?;
+            let rows = self.snapshot_rows(&[contract_id], "31,84,86,6509").await?;
+            let value = serde_json::Value::Array(rows);
+            let snapshot = super::mapper::map_market_snapshot(&value, contract_id, currency)?;
+            serde_json::to_value(snapshot).map_err(map_json_error)
+        })
+        .await
     }
 
     /// Requests historical bars during regular trading hours.
@@ -588,18 +587,16 @@ impl ClientPortalClient {
         &self,
         contract_id: &str,
     ) -> Result<serde_json::Value, GatewayError> {
-        self.initialize_trading().await?;
-        let value: serde_json::Value = self
-            .get_json(
-                &["iserver", "marketdata", "snapshot"],
-                &[
-                    ("conids", contract_id),
-                    ("fields", "7308,7309,7310,7311,7633,6509"),
-                ],
-            )
-            .await?;
-        serde_json::to_value(super::mapper::map_option_greeks(&value, contract_id)?)
-            .map_err(map_json_error)
+        self.snapshot_with_deadline(async {
+            self.initialize_trading().await?;
+            let rows = self
+                .snapshot_rows(&[contract_id], "7308,7309,7310,7311,7633,6509")
+                .await?;
+            let value = serde_json::Value::Array(rows);
+            serde_json::to_value(super::mapper::map_option_greeks(&value, contract_id)?)
+                .map_err(map_json_error)
+        })
+        .await
     }
 
     /// Refuses: no documented HTTP market-depth adapter is implemented.
