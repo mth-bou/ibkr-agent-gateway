@@ -17,6 +17,7 @@ pub mod scope_guard;
 pub mod server;
 pub mod session;
 pub mod sidecar_relay;
+pub(crate) mod tool_io;
 pub mod tools;
 
 pub use audit::build_mcp_tool_event;

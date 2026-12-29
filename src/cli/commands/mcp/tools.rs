@@ -4,12 +4,12 @@
 mod tests;
 
 use super::{
-    ErrorCode, GatewayError, PAPER_ORDER_SIMULATE_TOOL, StdioToolRuntime, invalid_mcp_request,
-    output_error, unavailable_mcp_tool,
+    ErrorCode, GatewayError, PAPER_ORDER_SIMULATE_TOOL, StdioToolRuntime, unavailable_mcp_tool,
 };
 use crate::cli::commands::{account::parse_account_id, market::parse_contract_id, portfolio};
 use crate::internal::audit::AuditTailRequest;
 use crate::internal::domain::{HistoricalBarsRequest, OrdersHistoryRequest, ReadOnlyOrderStatus};
+use crate::internal::mcp::tool_io::{arg_string, invalid_mcp_request, output_error};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
@@ -453,13 +453,6 @@ pub(super) async fn execute_tool(
                 .await
         }
     }
-}
-
-fn arg_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, GatewayError> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| invalid_mcp_request(&format!("Missing MCP argument: {key}")))
 }
 
 fn parse_orders_history_request(args: &Value) -> Result<OrdersHistoryRequest, GatewayError> {

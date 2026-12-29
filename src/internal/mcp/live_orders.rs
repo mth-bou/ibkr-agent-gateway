@@ -1,5 +1,6 @@
 //! MCP handlers for explicit live order tools.
 
+use super::tool_io::arg_string;
 use super::{
     order_workflows::parse_modify_fields,
     tools::orders_live::{LIVE_ORDER_CANCEL_TOOL, LIVE_ORDER_MODIFY_TOOL, LIVE_ORDER_SUBMIT_TOOL},
@@ -468,20 +469,6 @@ struct LiveModifyMcpFingerprint<'a> {
     approval_id: String,
     preview_id: String,
     changes: &'a OrderModifyFields,
-}
-
-fn arg_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, GatewayError> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            GatewayError::new(
-                ErrorCode::ConfigInvalid,
-                format!("Missing MCP argument: {key}"),
-                false,
-                Some("Send a valid MCP live order request".to_string()),
-            )
-        })
 }
 
 fn missing_approval() -> GatewayError {

@@ -1,5 +1,6 @@
 //! MCP handlers for explicit preview and paper order tools.
 
+use super::tool_io::{arg_string, output_error};
 use super::tools::{
     order_preview::ORDER_PREVIEW_TOOL,
     orders_paper::{PAPER_ORDER_CANCEL_TOOL, PAPER_ORDER_MODIFY_TOOL, PAPER_ORDER_SUBMIT_TOOL},
@@ -551,20 +552,6 @@ struct PaperModifyMcpFingerprint<'a> {
     changes: &'a OrderModifyFields,
 }
 
-fn arg_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, GatewayError> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            GatewayError::new(
-                ErrorCode::ConfigInvalid,
-                format!("Missing MCP argument: {key}"),
-                false,
-                Some("Send a valid MCP tools/call request".to_string()),
-            )
-        })
-}
-
 fn parse_optional_decimal(
     args: &Value,
     key: &str,
@@ -642,14 +629,5 @@ fn missing_preview() -> GatewayError {
         "Paper submit requires the approved preview to be present",
         false,
         Some("Create a fresh preview and approval before paper submit".to_string()),
-    )
-}
-
-fn output_error(_error: serde_json::Error) -> GatewayError {
-    GatewayError::new(
-        ErrorCode::OutputUnsafe,
-        "Failed to serialize MCP order workflow result",
-        false,
-        Some("Retry the MCP request".to_string()),
     )
 }

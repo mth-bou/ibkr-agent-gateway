@@ -1,5 +1,6 @@
 //! MCP handlers for bracket order groups.
 
+use super::tool_io::{arg_string, output_error};
 use super::tools::order_groups::{
     BRACKET_ORDER_PREVIEW_TOOL, LIVE_BRACKET_ORDER_SUBMIT_TOOL, PAPER_BRACKET_ORDER_SUBMIT_TOOL,
 };
@@ -553,20 +554,6 @@ struct GroupSubmitMcpFingerprint<'a> {
     stop_loss_approval_id: &'a str,
 }
 
-fn arg_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, GatewayError> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            GatewayError::new(
-                ErrorCode::ConfigInvalid,
-                format!("Missing MCP argument: {key}"),
-                false,
-                Some("Send a valid MCP order group request".to_string()),
-            )
-        })
-}
-
 fn parse_money(args: &Value, key: &str, currency: &CurrencyCode) -> Result<Money, GatewayError> {
     Ok(Money {
         amount: parse_decimal(arg_string(args, key)?, key)?,
@@ -589,15 +576,6 @@ fn missing_preview() -> GatewayError {
         "Bracket submit requires all approved previews to be present",
         false,
         Some("Create fresh bracket previews and approvals".to_string()),
-    )
-}
-
-fn output_error(_error: serde_json::Error) -> GatewayError {
-    GatewayError::new(
-        ErrorCode::OutputUnsafe,
-        "Failed to serialize MCP order group result",
-        false,
-        Some("Retry the MCP request".to_string()),
     )
 }
 

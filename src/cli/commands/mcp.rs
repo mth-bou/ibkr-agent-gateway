@@ -13,7 +13,10 @@ use crate::internal::backend::IbkrBackend;
 use crate::internal::config::{LiveTradingConfig, RemoteMcpConfig};
 use crate::internal::domain::{ErrorCode, GatewayError, LocalUserId, RequestId, SessionId};
 use crate::internal::mcp::{
-    capabilities::Capabilities, registry, tools::orders_paper::PAPER_ORDER_SIMULATE_TOOL,
+    capabilities::Capabilities,
+    registry,
+    tool_io::{invalid_mcp_request, output_error},
+    tools::orders_paper::PAPER_ORDER_SIMULATE_TOOL,
 };
 use crate::internal::orders::LiveOrderWriter;
 use http::serve_http;
@@ -619,24 +622,6 @@ fn unavailable_mcp_tool(name: &str) -> GatewayError {
         format!("MCP tool {name} is not available on this MCP transport"),
         false,
         Some("Use a registered MCP tool with the required scope".to_string()),
-    )
-}
-
-fn invalid_mcp_request(message: &str) -> GatewayError {
-    GatewayError::new(
-        ErrorCode::ConfigInvalid,
-        message,
-        false,
-        Some("Send a valid MCP tools/call request".to_string()),
-    )
-}
-
-fn output_error(_error: serde_json::Error) -> GatewayError {
-    GatewayError::new(
-        ErrorCode::OutputUnsafe,
-        "Failed to serialize MCP tool result",
-        false,
-        Some("Retry the MCP request".to_string()),
     )
 }
 
