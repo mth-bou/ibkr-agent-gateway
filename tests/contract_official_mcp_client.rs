@@ -61,3 +61,59 @@ async fn official_sdk_negotiates_discovers_validates_calls_and_observes_scope_de
     }).await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn documented_analytics_work_on_the_generated_research_profile() -> TestResult {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let home = Fixture(std::env::temp_dir().join(format!("ibkr-insights-{}",uuid::Uuid::new_v4())));
+        let init=Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+            .args(["init","--non-interactive","--client","generic","--profile","research","--directory"])
+            .arg(&home.0).output().await?;
+        assert!(init.status.success());
+        let launcher:Value=serde_json::from_slice(&std::fs::read(home.0.join("generic.json"))?)?;
+        let mut command=Command::new(launcher["command"].as_str().ok_or("command")?);
+        command.args(serde_json::from_value::<Vec<String>>(launcher["args"].clone())?).current_dir(&home.0);
+        let client=().serve(TokioChildProcess::new(command)?).await?;
+        let tools=client.list_all_tools().await?;
+        assert!(!tools.iter().any(|t|t.name.ends_with("submit")||t.name=="ibkr_limits_status"));
+        let preview=client.call_tool(CallToolRequestParams::new("ibkr_order_preview").with_arguments(
+            serde_json::from_value(json!({"account_id":"DU1234567","symbol":"AAPL","side":"buy","quantity":"1","order_type":"limit","limit_price":"100","time_in_force":"day"}))?
+        )).await?.structured_content.ok_or("preview")?;
+        let preview_id=preview.pointer("/data/preview_id").ok_or("preview_id")?;
+        let mut seen=std::collections::BTreeSet::new();
+        let mut snapshot=None;
+        for line in include_str!("../docs/agent-analytics.md").lines().filter(|l|l.starts_with("{\"name\":")) {
+            let mut params:Value=serde_json::from_str(line)?;
+            let name=params["name"].as_str().ok_or("name")?.to_owned();
+            assert!(seen.insert(name.clone()));
+            let entry=tools.iter().find(|t|t.name==name).ok_or_else(||format!("{name} missing from research profile"))?;
+            let schema=serde_json::to_value(entry)?;
+            assert_eq!(schema["annotations"]["readOnlyHint"],true,"{name}");
+            assert!(jsonschema::is_valid(&schema["inputSchema"],&params["arguments"]),"{name}");
+            if name=="ibkr_order_impact"{
+                params["arguments"]["preview_id"]=preview_id.clone();
+            }
+            if name=="ibkr_portfolio_changes"{
+                params["arguments"]["previous"]=snapshot.take().ok_or("exposure snapshot")?;
+            }
+            let response=client.call_tool(CallToolRequestParams::new(name.clone())
+                .with_arguments(serde_json::from_value(params["arguments"].take())?)).await?;
+            assert_eq!(response.is_error,Some(false),"{name}: {:?}",response.content);
+            let result=response.structured_content.ok_or("structured content")?;
+            assert!(jsonschema::is_valid(&schema["outputSchema"],&result),"{name}");
+            let data=&result["data"];
+            assert_eq!(data["backend"],"fake","{name}");
+            match name.as_str(){
+                "ibkr_portfolio_exposure"=>snapshot=Some(data["snapshot"].clone()),
+                "ibkr_portfolio_changes"=>assert_eq!(data["changes"],json!([])),
+                "ibkr_order_impact"=>assert_eq!(data["broker_submitted"],false),
+                "ibkr_order_reconciliation"=>assert_eq!(data["retry_safe"],false),
+                _=>{}
+            }
+        }
+        assert_eq!(seen.len(),17);
+        client.cancel().await?;
+        Ok::<_,Box<dyn std::error::Error>>(())
+    }).await??;
+    Ok(())
+}
