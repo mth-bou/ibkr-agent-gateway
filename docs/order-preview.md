@@ -1,38 +1,33 @@
 # Order Preview
 
-Order preview is write-adjacent but still non-executable: the gateway can
-validate an intent and produce a preview, but it cannot submit, cancel, approve,
-modify, or create a broker-side order.
+A preview resolves the instrument, checks the order and saves an expiring
+candidate. It grants no approval and sends no order to the broker.
 
 ## CLI
 
-Preview is disabled by default. A local run must opt in explicitly:
+Try a day limit order with the embedded demo account.
 
 ```bash
-ibkr-agent orders preview \
-  --account DU1234567 \
-  --symbol AAPL \
-  --side buy \
-  --quantity 1 \
-  --limit-price 100 \
-  --currency USD \
-  --enable-preview \
-  --json
+ibkr-agent orders preview --account DU1234567 --enable-preview \
+  --symbol AAPL --side buy --quantity 1 --limit-price 100 --currency USD --json
 ```
 
-Without `--enable-preview`, the command returns `ORDER_PREVIEW_DISABLED`.
+Expect `account_mode: paper`, a `preview_id` and an estimated cost of USD 100.
+The response omits the full ticket. Keep the original request with its
+preview ID for review. Omitting `--enable-preview` returns
+`ORDER_PREVIEW_DISABLED`. With an installed profile, pass the same `--config`
+at every step, including [approval and submission](paper-orders.md#cli).
 
 ## Account mode
 
-CLI and MCP previews require one visible account matching the requested ID.
-The gateway uses its reported mode and checks it against any account declaration
-in the operator configuration. When the broker omits the mode, declare the
-account in exactly one of `paper_trading.allowed_accounts` or
-`live_trading.allowed_accounts`. The profile and account ID prefix alone
-cannot establish the mode. Missing or conflicting information stops the preview.
+Exactly one visible account must match the requested ID. Its reported mode
+must agree with any configured declaration. If the broker omits the mode,
+declare the account in exactly one of `paper_trading.allowed_accounts` or
+`live_trading.allowed_accounts`. Neither the profile nor an ID prefix establishes
+the mode. Missing or conflicting evidence stops the preview.
 
-For example, a research profile can preview an explicitly selected live account
-with trading disabled. Replace the example ID with the intended account.
+A research profile can preview a live order while trading remains disabled.
+Replace the example ID with the intended account.
 
 ```yaml
 live_trading:
@@ -40,65 +35,44 @@ live_trading:
   allowed_accounts: ["U1234567"]
 ```
 
-The result includes `account_mode` (`paper` or `live`). The saved mode applies
-to every leg of a bracket. Approvals and new submissions require a matching
-mode. Recreate previews saved without a mode before requesting an estimate,
+The saved `account_mode` (`paper` or `live`) applies to all legs of a
+[bracket](bracket-orders.md). Approvals and new submissions must match it.
+Recreate older previews that lack a mode before requesting an estimate,
 approval or new submission. Existing receipts remain available for replay.
 
 ## MCP
 
-The MCP registry advertises `ibkr_order_preview` when
-`ibkr:orders:preview` is present in the active local scope set or remote bearer
-token grant. The tool uses the same validation and risk path as the CLI and
-returns a persisted `preview_id` for later approval-bound paper or live flows.
-The persisted validated order includes the resolved contract id, symbol, and
-asset class so live allowlist checks evaluate the actual previewed instrument.
+`ibkr_order_preview` requires `ibkr:orders:preview`. For example, use the
+[offline paper simulation](mcp-local.md#offline-paper-simulation) to try a
+limit order and inspect its receipt.
 
-MCP preview accepts `limit`, `stop`, `stop_limit`, and `trailing_stop`
-candidates. Limit candidates require `limit_price`; stop candidates require
-`stop_price`; stop-limit candidates require both; trailing-stop candidates
-require exactly one positive `trailing_amount` or `trailing_percent` strictly
-between 0 and 100. Market candidates remain
-refused by the default deterministic policy.
-
-Generic submit, cancel, approve, and modify tool names remain forbidden; use
-the explicit preview, paper, and live-gated tools.
+| Order type | Required price fields |
+|---|---|
+| `limit` | `limit_price` |
+| `stop` | `stop_price` |
+| `stop_limit` | Both `limit_price` and `stop_price` |
+| `trailing_stop` | One positive `trailing_amount` or a `trailing_percent` strictly between 0 and 100 |
 
 ### Estimate order impact
 
 Call [`ibkr_order_impact`](agent-analytics.md#order-estimates-and-recovery)
-with the same account and an unexpired preview ID. The gateway rechecks the
-current account mode before requesting a quote. A direct Client Portal
-connection can supply estimated commission and margin changes. The demo
-returns the local estimate. The call leaves approval and submission separate.
+with the same account and an unexpired preview ID. This also requires
+`ibkr:marketdata:read`. The gateway rechecks the account mode. Direct Client
+Portal can estimate commission and margin. The demo returns local cost only.
 
-## Risk Policy
+## Risk policy
 
-Risk checks are deterministic. The default policy is disabled and therefore
-fails closed. Enabled policy checks currently cover account mode, asset class,
-positive quantity, fractional quantity, quantity limit, order type, required
-price fields for the selected order type, trailing offsets, and estimated
-notional. Prices and quantities must be positive, prices must match the
-contract trading currency, and policy notional currency must match the order.
-Overflow produces a refusal, not a panic or wrapped exposure. Configured
-notional limits require an executable limit price; stop/trailing candidates
-without one cannot bypass the cap.
+The CLI and MCP check the resolved instrument, account mode, quantity, order
+type, prices and currency. Market orders, fractional quantities and arithmetic
+overflow are refused. Configured notional limits require a limit price.
 
-The preview is a local estimate; commissions and margin are not broker-provided
-in the current normal flow. The standalone preview risk evaluator has no
-submission history, quote or approval context. If configured, frequency,
-freshness and preview-approval requirements are returned as explicit
-`ORDER_*_NOT_EVALUATED` warnings. Treat those controls as unevaluated and perform
-the contextual gate separately before any execution.
+The standalone SDK risk policy defaults to disabled. The preview evaluator
+lacks order history, current quotes and approval context. A warning ending in
+`_NOT_EVALUATED` means the corresponding check remains outstanding.
 
 ## Audit
 
-Preview work emits preview-phase audit shapes:
-
-- `order.intent.received`
-- `order.risk.checked`
-- `order.preview.created`
-- `order.preview.refused`
-
-Audit payloads must stay redacted and must not contain broker session material,
-tokens, cookies, credentials, sensitive headers, or local secret paths.
+Filter the [audit log](audit-log.md) by tool name `ibkr_order_preview`.
+CLI success records `order_preview_created`. MCP uses `tool_completed` for
+success. Check `tool_denied_scope`, `tool_refused` and `tool_failed` for
+unsuccessful calls and inspect their error codes.
