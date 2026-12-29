@@ -85,6 +85,8 @@ async fn storage_diagnostics_never_trace_raw_keys_payloads_or_sqlite_messages()
     query("INSERT INTO audit_events (event_id, event_type, timestamp, payload_json) VALUES ('event','test',1,?1)")
         .bind(json!({"event_type": "private-value-fixture"}).to_string())
         .execute(&pool).await?;
+    let pending = IdempotencyKey::new("other-private-key")?;
+    writer.insert_order_pending(&pending, "hash").await?;
     query("CREATE TRIGGER reject_update BEFORE UPDATE ON order_idempotency_records BEGIN SELECT RAISE(FAIL, 'private-sqlite-fixture'); END")
         .execute(&pool).await?;
 
@@ -94,7 +96,7 @@ async fn storage_diagnostics_never_trace_raw_keys_payloads_or_sqlite_messages()
     assert!(writer.tail(AuditTailRequest::new(1)).await.is_err());
     assert!(
         writer
-            .complete_order_idempotency(&key, "hash", &json!({}))
+            .complete_order_idempotency(&pending, "hash", &json!({}))
             .await
             .is_err()
     );

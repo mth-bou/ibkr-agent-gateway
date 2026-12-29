@@ -97,14 +97,7 @@ impl SqliteAuditWriter {
                     Some("Inspect the broker-side order state before retrying".to_string()),
                 ));
             }
-            _ => {
-                return Err(GatewayError::new(
-                    ErrorCode::AuditWriteFailed,
-                    "Unknown order idempotency status",
-                    true,
-                    Some("Inspect local idempotency storage".to_string()),
-                ));
-            }
+            _ => return Err(unknown_state()),
         }
         let payload_json = row
             .try_get::<String, _>("payload_json")
@@ -476,18 +469,17 @@ impl SqliteAuditWriter {
     ) -> Result<(), GatewayError> {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let row = query(
-            "SELECT request_hash, status FROM order_idempotency_records WHERE idempotency_key = ?1",
+            "SELECT request_hash, status, payload_json FROM order_idempotency_records WHERE idempotency_key = ?1",
         )
         .bind(idempotency_key.as_str())
         .fetch_optional(&mut *tx)
         .await
         .map_err(|error| map_audit_error(error, "load order idempotency record for completion"))?;
         if let Some(row) = row {
-            if row
+            let state = row
                 .try_get::<&str, _>("status")
-                .map_err(|e| map_audit_error(e, "decode workflow status"))?
-                == "resolved_not_applied"
-            {
+                .map_err(|e| map_audit_error(e, "decode workflow status"))?;
+            if state == "resolved_not_applied" {
                 return Err(retired_key());
             }
             let stored_hash: String = row
@@ -500,6 +492,29 @@ impl SqliteAuditWriter {
                     false,
                     Some("Use a new idempotency key for a different request".to_string()),
                 ));
+            }
+            // Recovery may race a delayed response. Never replace a committed receipt
+            // or reapply its effects to approvals, counters or the open order backlog.
+            match state {
+                "pending_writer" | "failed_after_writer" => {}
+                "submitted" => {
+                    let stored = row
+                        .try_get::<&str, _>("payload_json")
+                        .map_err(|e| map_audit_error(e, "decode completed receipt"))?;
+                    return if stored == payload_json {
+                        Ok(())
+                    } else {
+                        Err(GatewayError::new(
+                            ErrorCode::PaperIdempotencyConflict,
+                            "Order completion conflicts with the stored receipt",
+                            false,
+                            Some(
+                                "Reconcile against the broker before taking further action".into(),
+                            ),
+                        ))
+                    };
+                }
+                _ => return Err(unknown_state()),
             }
             query(
                 "UPDATE order_idempotency_records
@@ -605,6 +620,15 @@ fn decode_recovery_context(
         return Ok(None);
     }
     deserialize_audit_payload(payload_json, "idempotency recovery context", "idempotency").map(Some)
+}
+
+fn unknown_state() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::AuditWriteFailed,
+        "Unknown order idempotency status",
+        true,
+        Some("Inspect local idempotency storage".to_string()),
+    )
 }
 
 fn retired_key() -> GatewayError {

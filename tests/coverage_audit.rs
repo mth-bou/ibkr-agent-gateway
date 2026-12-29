@@ -698,3 +698,44 @@ async fn concurrent_file_migrations_preserve_the_same_legacy_receipt() -> TestRe
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn late_completion_cannot_replace_the_first_durable_receipt() -> TestResult {
+    let (writer, pool) = database().await?;
+    let key = IdempotencyKey::new("late-recovery")?;
+    let original = json!({"status":"filled", "broker_order_id": "first"});
+    writer.insert_order_pending(&key, "request").await?;
+    writer
+        .complete_order_idempotency(&key, "request", &original)
+        .await?;
+    // A replay must also preserve any already indexed usage projection.
+    query("UPDATE order_idempotency_records SET usage_count=1")
+        .execute(&pool)
+        .await?;
+    writer
+        .complete_order_idempotency(&key, "request", &original)
+        .await?;
+    assert_error(
+        writer
+            .complete_order_idempotency(
+                &key,
+                "request",
+                &json!({"status":"open", "broker_order_id":"second"}),
+            )
+            .await,
+        ErrorCode::PaperIdempotencyConflict,
+    );
+    assert_eq!(
+        writer.replay_order_idempotency(&key, "request").await?,
+        Some(original)
+    );
+    assert_eq!(
+        sqlx_core::query_scalar::query_scalar::<_, i64>(
+            "SELECT usage_count FROM order_idempotency_records"
+        )
+        .fetch_one(&pool)
+        .await?,
+        1
+    );
+    Ok(())
+}
