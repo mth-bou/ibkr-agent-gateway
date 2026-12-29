@@ -101,6 +101,26 @@ impl CliRuntime {
         Ok(())
     }
 
+    fn client_portal_writer_client(&self) -> Result<ClientPortalClient, GatewayError> {
+        if self.backend_kind != BrokerBackendKind::ClientPortalGateway {
+            return Err(GatewayError::new(
+                ErrorCode::ConfigInvalid,
+                "Client Portal writers require the Client Portal Gateway backend",
+                false,
+                Some("Configure broker.backend: client_portal_gateway".to_string()),
+            ));
+        }
+        let base_url = self.client_portal_base_url.clone().ok_or_else(|| {
+            GatewayError::new(
+                ErrorCode::ConfigMissingBrokerBaseUrl,
+                "Client Portal Gateway base URL is required for order writes",
+                false,
+                Some("Configure broker.base_url".to_string()),
+            )
+        })?;
+        ClientPortalClient::new(base_url, self.verify_tls)
+    }
+
     /// Builds an explicit paper writer; a real writer requires the real read backend.
     pub fn paper_order_writer(
         &self,
@@ -111,31 +131,13 @@ impl CliRuntime {
                 Ok(Box::new(LocalCandidatePaperWriter))
             }
             crate::cli::PaperBrokerChoice::Refusing => Ok(Box::new(RefusingPaperWriter)),
-            crate::cli::PaperBrokerChoice::ClientPortal => {
-                if self.backend_kind != BrokerBackendKind::ClientPortalGateway {
-                    return Err(GatewayError::new(
-                        ErrorCode::ConfigInvalid,
-                        "Client Portal paper writer requires the Client Portal Gateway backend",
-                        false,
-                        Some("Configure broker.backend: client_portal_gateway".to_string()),
-                    ));
-                }
-                let base_url = self.client_portal_base_url.clone().ok_or_else(|| {
-                    GatewayError::new(
-                        ErrorCode::ConfigMissingBrokerBaseUrl,
-                        "Client Portal Gateway base URL is required for paper writer",
-                        false,
-                        Some("Configure broker.base_url".to_string()),
-                    )
-                })?;
-                Ok(Box::new(
-                    ClientPortalPaperWriter::with_config(
-                        ClientPortalClient::new(base_url, self.verify_tls)?,
-                        self.paper_trading_config.clone(),
-                    )
-                    .with_ticket_store(self.audit_writer.clone()),
-                ))
-            }
+            crate::cli::PaperBrokerChoice::ClientPortal => Ok(Box::new(
+                ClientPortalPaperWriter::with_config(
+                    self.client_portal_writer_client()?,
+                    self.paper_trading_config.clone(),
+                )
+                .with_ticket_store(self.audit_writer.clone()),
+            )),
         }
     }
 
@@ -147,31 +149,10 @@ impl CliRuntime {
         match choice {
             crate::cli::LiveBrokerChoice::LocalCandidate => Ok(Box::new(LocalCandidateLiveWriter)),
             crate::cli::LiveBrokerChoice::Refusing => Ok(Box::new(RefusingLiveWriter)),
-            crate::cli::LiveBrokerChoice::ClientPortal => {
-                if self.backend_kind != BrokerBackendKind::ClientPortalGateway {
-                    return Err(GatewayError::new(
-                        ErrorCode::ConfigInvalid,
-                        "Client Portal live writer requires the Client Portal Gateway backend",
-                        false,
-                        Some("Use broker.backend: client_portal_gateway or --live-broker local-candidate".to_string()),
-                    ));
-                }
-                let Some(base_url) = self.client_portal_base_url.clone() else {
-                    return Err(GatewayError::new(
-                        ErrorCode::ConfigMissingBrokerBaseUrl,
-                        "Client Portal Gateway base URL is required for live writer",
-                        false,
-                        Some("Configure broker.base_url".to_string()),
-                    ));
-                };
-                Ok(Box::new(
-                    ClientPortalLiveWriter::new(ClientPortalClient::new(
-                        base_url,
-                        self.verify_tls,
-                    )?)
+            crate::cli::LiveBrokerChoice::ClientPortal => Ok(Box::new(
+                ClientPortalLiveWriter::new(self.client_portal_writer_client()?)
                     .with_ticket_store(self.audit_writer.clone()),
-                ))
-            }
+            )),
         }
     }
 }
@@ -718,13 +699,22 @@ mod tests {
     use crate::internal::domain::{AccountId, ErrorCode};
 
     #[tokio::test]
-    async fn real_paper_writer_requires_real_backend() -> Result<(), Box<dyn std::error::Error>> {
+    async fn client_portal_writers_require_real_backend() -> Result<(), Box<dyn std::error::Error>>
+    {
         let runtime = super::CliRuntime::load(None).await?;
-        let error = runtime
-            .paper_order_writer(crate::cli::PaperBrokerChoice::ClientPortal)
-            .err()
-            .ok_or("real writer accepted fake backend")?;
-        assert_eq!(error.code, ErrorCode::ConfigInvalid);
+        for error in [
+            runtime
+                .paper_order_writer(crate::cli::PaperBrokerChoice::ClientPortal)
+                .err(),
+            runtime
+                .live_order_writer(crate::cli::LiveBrokerChoice::ClientPortal)
+                .err(),
+        ] {
+            assert_eq!(
+                error.ok_or("real writer accepted fake backend")?.code,
+                ErrorCode::ConfigInvalid
+            );
+        }
         Ok(())
     }
 
