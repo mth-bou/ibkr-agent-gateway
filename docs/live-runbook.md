@@ -46,6 +46,8 @@ The default session covers retained receipts across restarts. Set
 reservations from midnight UTC. The rolling frequency window continues across
 midnight. A modification counts as another order. Cancellation consumes no
 submission budget. Unknown historical exposure blocks bounded trading.
+A partial historical bracket blocks new exposure for its account while
+the incomplete receipt falls within the session or rolling window.
 
 ## Approval scope
 
@@ -124,7 +126,9 @@ A failed connection before dispatch returns `BROKER_REQUEST_NOT_SENT`.
 HTTP errors, prompts and timeouts cannot prove absence. A pending submit or
 modify reserves the account against further exposure. A separate cancellation
 still requires its own key, scope, permitted account and open kill switch.
-A closed switch blocks every broker write.
+A closed switch blocks every broker write. A CLI `OUTPUT_UNSAFE` error
+can occur after a command completed if its output destination failed.
+Check the stored receipt and broker state before retrying.
 
 1. [Disable live writes](#emergency-disable) and stop all gateway writers.
    Inspect IBKR orders, confirmations and executions. Preserve the original

@@ -128,7 +128,8 @@ secret-like request data, scrubs responses and errors, and reports unavailabilit
 at capacity.
 
 To revoke a binding, run this command on the relay host with the active
-settings and persistent database.
+settings and the existing file-backed database. The command checks that
+the stored binding matches the configured identities before revoking it.
 
 ```bash
 ibkr-agent sidecar revoke --settings /private/relay-server.yaml

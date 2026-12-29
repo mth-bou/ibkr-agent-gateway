@@ -116,11 +116,13 @@ the database and keep credentials and raw account identifiers out of logs.
   verify the merged ticket against the approved `ValidatedOrder` and target
   before sending, then return a matching `LiveModifyReceipt`.
 
-`IdempotencyStore` is process-local. Pending attempts retain their slots.
+Share an `IdempotencyStore` across calls. It keeps pending attempts and
+prevents an approval from being used with a second key in that store.
 Receipt retention starts at completion. A full store refuses new writes
-when all slots are protected. Hosts embedding these low-level services
-must provide authorization, current broker context, restart-safe coordination
-and one-use approval reservation. The CLI and MCP runtime use SQLite for this.
+when all slots are protected. Independent instances and process restarts
+do not share these guarantees. Embedded hosts must provide authorization,
+current broker context and durable coordination of approvals and receipts.
+The CLI and MCP runtime use SQLite for this.
 
 ### `config`
 

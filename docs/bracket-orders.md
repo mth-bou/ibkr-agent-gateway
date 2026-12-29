@@ -35,12 +35,15 @@ depends on backend and settings.
   `--paper-broker local-candidate`.
 - `ibkr_live_bracket_order_submit` appears only on a fake backend with active
   live settings and matching policy. The generated Client Portal live profile
-  excludes it. Live limits apply to each leg. A stop without a limit price
-  fails a configured notional cap. Preserve production limits.
+  excludes it. Each leg contributes to the rate and session limits before
+  dispatch. A stop without a limit price fails a configured notional cap.
+  Preserve production limits.
 
 Supply `account_id`, a unique `idempotency_key` and three matching approval IDs
 (`parent_approval_id`, `take_profit_approval_id`, `stop_loss_approval_id`).
 The gateway verifies all three previews belong to the same stored group,
 account and mode. It reserves all approvals before dispatch and consumes
 them atomically with the completed receipt. An identical completed request
-replays that receipt. Uncertain outcomes retain their reservations.
+replays that receipt. Completion requires three distinct broker order IDs.
+A single matching leg during recovery leaves the group unresolved and its
+approvals reserved. Reconcile all legs before taking further action.

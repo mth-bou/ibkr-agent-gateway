@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Store unconfigured demo state in `~/.ibkr-agent-demo/audit.sqlite3`.
+  Earlier shared temporary databases are left untouched. Configured profiles
+  keep their existing storage paths and keys.
+
 - Reorganize the [guides](docs/README.md) around installation, MCP tool
   availability, trading and operations. Add [upgrade instructions](docs/getting-started-local.md#upgrading-from-v060)
   and [troubleshooting](docs/troubleshooting.md).
@@ -54,6 +58,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Bind contract resolution to the requested instrument, enforce cumulative
+  bracket limits and prevent reuse of an approval under another request key.
+- Reject partial HTTP responses from broker, relay, probe and key discovery
+  endpoints. Redact credentials embedded in JSON keys and relay diagnostics.
+- Enforce analytics scopes at the HTTP boundary and reject malformed OAuth
+  scope separators and conflicting key sources.
+
 - Reject nonbinding limits on stop and trailing stop orders. Keep cancelled
   tickets unavailable for modification even after a late broker response.
 - Refresh cached signing keys on an unknown key ID with a bounded retry
@@ -72,6 +83,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configuration values from error diagnostics.
 
 ### Fixed
+
+- Preserve completed receipts and newer reconciliation state on late replies.
+  Require three distinct broker IDs for a complete bracket. Keep ambiguous
+  groups reserved when only one leg can be matched.
+- Reject contradictory order acknowledgements and incomplete execution
+  records. Preserve `ApiCancelled` as a terminal status.
+- Report CLI output failures without retrying a possibly completed command.
+  Require an existing persistent binding for sidecar revocation.
 
 - Keep separately authorized cancellations available during uncertain live
   writes. Distinguish connection failures before dispatch from ambiguous

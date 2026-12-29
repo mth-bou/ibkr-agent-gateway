@@ -121,7 +121,9 @@ or submitting a new order. Existing receipts remain available for replay.
 The first recovery pass removes tracking entries backed exclusively by
 typed paper receipts and imports identifiable
 legacy live receipts in batches. Review ambiguous historical entries manually.
-The first limits query indexes completed receipts in batches of 256. Allow
+The upgrade also indexes bracket previews by parent ID and adds a revision
+to each tracked live order. The first limits query indexes completed
+receipts in batches of 256. Allow
 extra time and disk space on long histories. See [session limits](live-runbook.md#session-budgets).
 
 ## Resources and distribution
