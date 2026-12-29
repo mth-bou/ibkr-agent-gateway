@@ -167,7 +167,10 @@ pub fn evaluate_live_limits(
         ));
     }
 
-    if policy.allowed_symbols.is_empty() || !policy.allowed_symbols.contains(&context.symbol) {
+    if order.symbol.as_deref().map(str::trim) != Some(context.symbol.as_str())
+        || context.symbol.is_empty()
+        || !policy.allowed_symbols.contains(&context.symbol)
+    {
         refusals.push(refusal(
             "LIVE_SYMBOL_REFUSED",
             "Symbol is not allowed by live policy",
@@ -175,7 +178,7 @@ pub fn evaluate_live_limits(
         ));
     }
 
-    if policy.allowed_asset_classes.is_empty()
+    if order.asset_class != Some(context.asset_class)
         || !policy.allowed_asset_classes.contains(&context.asset_class)
     {
         refusals.push(refusal(
