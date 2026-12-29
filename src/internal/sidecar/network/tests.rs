@@ -39,7 +39,12 @@ fn closed_protocol_and_configuration_refuse_unsafe_inputs() -> Result<(), Box<dy
         )
         .is_err()
     );
-    for query in ["Bearer synthetic", &"x".repeat(1025)] {
+    for query in [
+        "Bearer synthetic",
+        "client_secret",
+        "/home/user/.ibkr/session",
+        &"x".repeat(1025),
+    ] {
         assert!(
             ReadRequest::SearchContracts {
                 query: query.into()

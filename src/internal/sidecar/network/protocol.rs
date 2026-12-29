@@ -71,8 +71,7 @@ impl ReadRequest {
     /// Refuses secret-like payloads and unbounded strings before queueing.
     pub fn validate(&self) -> Result<(), GatewayError> {
         let value = serde_json::to_value(self).map_err(|_| super::invalid())?;
-        let (safe, redactions) = crate::internal::audit::redaction::scrub_json(value.clone());
-        if !redactions.is_empty() || safe != value {
+        if crate::internal::audit::redaction::contains_sensitive_json(&value) {
             return Err(GatewayError::new(
                 ErrorCode::OutputUnsafe,
                 "Sensitive material is forbidden in relay requests",

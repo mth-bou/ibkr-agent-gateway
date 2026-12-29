@@ -124,6 +124,11 @@ pub(crate) fn contains_secret_material(value: &str) -> bool {
         || contains_credential_or_path(&lower)
 }
 
+/// Inspect untrusted relay input without copying it or building a redaction trail.
+pub(crate) fn contains_sensitive_json(value: &Value) -> bool {
+    sensitive_json(value, false)
+}
+
 /// Inspect untrusted event data separately from its redaction trail. A label
 /// like `metadata.client_secret` is expected in the trail even after scrubbing.
 pub(super) fn contains_unsafe_event(event: &AuditEvent) -> bool {
