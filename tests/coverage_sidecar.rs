@@ -16,8 +16,8 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const TOKEN: &str = "synthetic-sidecar-role-credential-32bytes";
 
 #[tokio::test]
-async fn token_denial_is_terminal_at_handshake_poll_and_result_delivery() -> TestResult {
-    for denied in ["session", "poll", "result"] {
+async fn token_denial_is_terminal_at_handshake_renewal_poll_and_result_delivery() -> TestResult {
+    for denied in ["session", "renew", "poll", "result"] {
         let server = MockServer::start().await;
         let settings: DaemonSettings = serde_json::from_value(json!({
             "enabled":true, "sidecar_id":"device","remote_instance_id":"instance",
@@ -38,6 +38,10 @@ async fn token_denial_is_terminal_at_handshake_poll_and_result_delivery() -> Tes
         ] {
             let response = if endpoint == denied {
                 ResponseTemplate::new(401)
+            } else if endpoint == "poll" && denied == "renew" {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"Ok":null}))
+                    .set_delay(Duration::from_secs(3))
             } else {
                 ResponseTemplate::new(200).set_body_json(json!({"Ok":body}))
             };
@@ -74,6 +78,93 @@ async fn token_denial_is_terminal_at_handshake_poll_and_result_delivery() -> Tes
                 .count(),
             1
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_identity_sessions_and_configuration_are_refused() -> TestResult {
+    use ibkr_agent_gateway::testing::sidecar::{
+        SidecarId, SidecarIdentity, create_relay_session,
+        network::config::{load, secret},
+        require_available_session,
+    };
+    assert!(SidecarId::from_string(" ").is_none());
+    assert!(SidecarIdentity::new(String::from(" "), None).is_err());
+    let id = SidecarId::default();
+    assert!(id.as_str().starts_with("sidecar-"));
+    let session = create_relay_session(id, "remote-instance", 300);
+    let earlier = session.heartbeat_at - time::Duration::SECOND;
+    assert_eq!(
+        require_available_session(Some(&session), earlier)
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::SidecarUnavailable)
+    );
+    let absent = format!("MISSING_SIDECAR_KEY_{}", uuid::Uuid::new_v4().simple());
+    let missing = secret(&absent).err().ok_or("missing secret accepted")?;
+    assert_eq!(missing.code, ErrorCode::ConfigInvalid);
+    assert!(!missing.message.contains(&absent));
+    let path = std::env::temp_dir().join(format!("{absent}.yaml"));
+    let invalid = load::<DaemonSettings>(&path)
+        .err()
+        .ok_or("missing config accepted")?;
+    assert_eq!(invalid.code, ErrorCode::ConfigInvalid);
+    assert!(!invalid.message.contains(&absent));
+    Ok(())
+}
+
+#[tokio::test]
+async fn relay_rejects_non_json_keys_and_incomplete_or_unbounded_streams() -> TestResult {
+    use ibkr_agent_gateway::testing::sidecar::network::http::{MAX_BODY, WireClient};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    let malformed = std::collections::BTreeMap::from([(vec![1, 2], true)]);
+    let wire = WireClient::new("http://127.0.0.1:1/".parse()?, TOKEN)?;
+    let error = wire
+        .post::<_, ()>("v1/broker", &malformed)
+        .await
+        .err()
+        .ok_or("bad payload accepted")?;
+    assert_eq!(error.code, ErrorCode::SidecarSessionInvalid);
+    for (chunked, expected) in [
+        (true, ErrorCode::SidecarSessionInvalid),
+        (false, ErrorCode::SidecarUnavailable),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let wire = WireClient::new(
+            format!("http://{}/", listener.local_addr()?).parse()?,
+            TOKEN,
+        )?;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut request = [0u8; 4096];
+            let mut size = 0;
+            while !request[..size].ends_with(b"\r\n\r\n{}") {
+                let count = stream.read(&mut request[size..]).await?;
+                assert!(count > 0, "missing relay POST body");
+                size += count;
+            }
+            if chunked {
+                let count = MAX_BODY + 1;
+                let header =
+                    format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{count:x}\r\n");
+                stream.write_all(header.as_bytes()).await?;
+                stream.write_all(&vec![b'x'; count]).await?;
+                let _ = stream.write_all(b"\r\n0\r\n\r\n").await;
+            } else {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\n\r\n{}")
+                    .await?;
+            }
+            let _ = stream.shutdown().await;
+            Ok::<_, std::io::Error>(())
+        });
+        let outcome = wire.post::<_, ()>("v1/broker", &json!({})).await;
+        server.await??;
+        assert_eq!(outcome.err().map(|e| e.code), Some(expected));
     }
     Ok(())
 }

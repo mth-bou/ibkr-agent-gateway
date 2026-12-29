@@ -8,15 +8,17 @@ use serde_json::json;
 use std::{sync::Arc, time::Duration};
 const LOCAL: &str = "synthetic-sidecar-token-32-characters-abc";
 const REMOTE: &str = "synthetic-gateway-token-32-characters-abc";
-fn settings() -> Result<RelaySettings, Box<dyn std::error::Error>> {
-    Ok(serde_json::from_value(
+fn settings() -> serde_json::Result<RelaySettings> {
+    serde_json::from_value(
         json!({"enabled":true,"sidecar_id":"sidecar-test","remote_instance_id":"remote-test","database_url":"sqlite::memory:","audit_key_env":"unused","sidecar_token_env":"local","gateway_token_env":"remote","heartbeat_timeout_seconds":4,"session_ttl_seconds":6,"max_pending_requests":2}),
-    )?)
+    )
 }
 async fn hub() -> Result<Arc<RelayHub>, Box<dyn std::error::Error>> {
     let audit =
         SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
-    Ok(RelayHub::new(settings()?, LOCAL, REMOTE, audit).await?)
+    RelayHub::new(settings()?, LOCAL, REMOTE, audit)
+        .await
+        .map_err(Into::into)
 }
 fn hello() -> Hello {
     Hello {
@@ -209,9 +211,86 @@ async fn success<T: serde::de::DeserializeOwned>(
 ) -> Result<T, Box<dyn std::error::Error>> {
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     let bytes = axum::body::to_bytes(response.into_body(), super::MAX_BODY).await?;
-    Ok(serde_json::from_slice::<Result<T, super::GatewayError>>(
-        &bytes,
-    )??)
+    serde_json::from_slice::<Result<T, super::GatewayError>>(&bytes)?.map_err(Into::into)
+}
+
+#[test]
+fn relay_requires_one_bearer_credential_for_the_correct_role()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::http::{HeaderMap, header::AUTHORIZATION};
+    let verifier = super::TokenVerifier::new(LOCAL);
+    let mut headers = HeaderMap::new();
+    assert!(!verifier.accepts(&headers));
+    for rejected in [format!("Basic {LOCAL}"), format!("Bearer {REMOTE}")] {
+        headers.insert(AUTHORIZATION, rejected.parse()?);
+        assert!(!verifier.accepts(&headers));
+    }
+    let valid = format!("Bearer {LOCAL}");
+    headers.insert(AUTHORIZATION, valid.parse()?);
+    assert!(verifier.accepts(&headers));
+    headers.append(AUTHORIZATION, valid.parse()?);
+    assert!(!verifier.accepts(&headers));
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_bodies_time_out_and_unrecognized_endpoints_cannot_start_a_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{body::Body, http::Request};
+    let h = hub().await?;
+    let request = Request::builder()
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&hello())?))?;
+    let unknown = super::execute_endpoint(&h, "/v1/other", request).await;
+    assert_eq!(
+        unknown.err().map(|error| error.code),
+        Some(ErrorCode::SidecarSessionInvalid)
+    );
+    let stream = futures_util::stream::pending::<std::io::Result<Vec<u8>>>();
+    let request = Request::builder()
+        .header("content-type", "application/json")
+        .body(Body::from_stream(stream))?;
+    tokio::time::pause();
+    let stalled = super::execute_endpoint(&h, "/v1/session", request).await;
+    assert_eq!(
+        stalled.err().map(|error| error.code),
+        Some(ErrorCode::SidecarSessionInvalid)
+    );
+    assert!(h.state.lock().await.session.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn simultaneous_polls_cannot_dispatch_a_job_twice() -> Result<(), Box<dyn std::error::Error>>
+{
+    let h = hub().await?;
+    let proof = h.hello(hello()).await?;
+    let first = h.clone();
+    let first_proof = proof.clone();
+    let poll = tokio::spawn(async move { first.poll(first_proof).await });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while h.poller.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let duplicate = h.poll(proof.clone()).await;
+    assert_eq!(
+        duplicate.err().map(|error| error.code),
+        Some(ErrorCode::SidecarUnavailable)
+    );
+    let caller = h.clone();
+    let pending = tokio::spawn(async move { caller.dispatch(ReadRequest::ListAccounts {}).await });
+    let job = poll.await??.ok_or("missing job")?;
+    h.reply(JobReply {
+        session_id: proof.session_id,
+        request_id: job.request_id,
+        outcome: Ok(json!([])),
+    })
+    .await?;
+    assert_eq!(pending.await??, json!([]));
+    assert_eq!(h.poller.available_permits(), 1);
+    Ok(())
 }
 
 #[tokio::test]
