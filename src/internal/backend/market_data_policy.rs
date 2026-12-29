@@ -34,6 +34,15 @@ pub fn apply_market_data_policy(
     }
 }
 
+fn invalid_timestamp() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::MarketDataIncomplete,
+        "Market data timestamps are in the future or out of order",
+        false,
+        Some("Check host clock synchronization and request a new quote".to_string()),
+    )
+}
+
 /// Applies freshness and delayed-data rules to a returned snapshot.
 pub fn apply_snapshot_policy(
     policy: &MarketDataPolicy,
@@ -45,12 +54,7 @@ pub fn apply_snapshot_policy(
         || snapshot.received_at > now
         || snapshot.source_timestamp > snapshot.received_at
     {
-        return Err(GatewayError::new(
-            ErrorCode::MarketDataIncomplete,
-            "Snapshot timestamps are invalid",
-            false,
-            None,
-        ));
+        return Err(invalid_timestamp());
     }
     let age = u64::try_from((now - snapshot.source_timestamp).whole_seconds()).unwrap_or(u64::MAX);
     snapshot.staleness_seconds = snapshot.staleness_seconds.max(age);
@@ -70,6 +74,27 @@ pub fn apply_snapshot_policy(
 mod snapshot_tests {
     use super::*;
     use crate::internal::domain::MarketSnapshot;
+
+    #[test]
+    fn a_one_second_clock_skew_is_rejected_with_recovery_guidance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut quote: MarketSnapshot = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/cpapi/market_snapshot_live.json"
+        ))?;
+        let now = quote.received_at;
+        quote.source_timestamp = now + time::Duration::SECOND;
+        let error = apply_snapshot_policy(&MarketDataPolicy::default(), &mut quote, now)
+            .err()
+            .ok_or("future quote accepted")?;
+        assert_eq!(error.code, ErrorCode::MarketDataIncomplete);
+        assert!(
+            error
+                .user_action
+                .is_some_and(|action| action.contains("clock"))
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_live_label_does_not_bypass_the_configured_maximum_age()
     -> Result<(), Box<dyn std::error::Error>> {

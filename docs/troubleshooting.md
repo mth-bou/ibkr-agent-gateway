@@ -26,6 +26,7 @@ Compare its `tools` with the client's `tools/list` after reloading the client.
 | Missing tool or `AUTH_MISSING_SCOPE` | Compare [backend availability](mcp-local.md#tool-registry), [permissions](scopes.md) and enabled policies. Remote grants also depend on the token. |
 | `CONFIG_REMOTE_MCP_FORBIDDEN` | Check both [remote settings](remote-mcp-oauth.md) and the explicit HTTP launch flag. |
 | `MARKET_DATA_STALE` | Check quote timestamps and subscriptions. Historical demo prices cannot establish live freshness. |
+| `MARKET_DATA_INCOMPLETE` | Check the required fields and timestamps. Even a one-second lead can invalidate a quote. Synchronize the host and guest clocks (including WSL), then request a new quote. |
 
 ## Orders and recovery
 
