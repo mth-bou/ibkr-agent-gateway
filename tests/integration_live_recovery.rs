@@ -8,9 +8,13 @@ use ibkr_agent_gateway::testing::{
         AuditHmacKey, OrderIdempotencyOperation, OrderIdempotencyRecoveryContext,
         OrderIdempotencyWorkflow, SqliteAuditWriter,
     },
+    auth::{ORDERS_LIVE_CANCEL, ScopeSet},
     backend::{FakeBackend, FakeFixtureStore},
-    domain::{AccountMode, AuditEventId, CurrencyCode},
+    cpapi::{ClientPortalClient, ClientPortalLiveWriter},
+    domain::{AccountMode, AuditEventId, CurrencyCode, ErrorCode, GatewayError, LocalUserId},
+    mcp::live_orders::{McpLiveOrderContext, handle_live_cancel},
     orders::{IdempotencyKey, create_order_preview, recover_pending_order_idempotency},
+    orders::{KillSwitch, PaperToLiveMigrationChecklist},
 };
 use std::sync::Arc;
 
@@ -61,5 +65,85 @@ async fn recovered_submit_charges_only_the_verified_approved_notional()
             assert_eq!(counts.session_notional, order.limit_price);
         }
     }
+    Ok(())
+}
+
+use serde_json::json;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{method, path},
+};
+
+async fn send_cancel(
+    audit: &SqliteAuditWriter,
+    uri: url::Url,
+    key: &str,
+) -> Result<serde_json::Value, GatewayError> {
+    let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi"));
+    let registry = live::live_policy_registry()?;
+    let operator = LocalUserId::from_static("operator");
+    let writer = ClientPortalLiveWriter::new(ClientPortalClient::new(uri, false)?);
+    let ctx = McpLiveOrderContext {
+        backend: &backend,
+        audit_writer: audit,
+        writer: &writer,
+        policy_registry: &registry,
+        live_config: live::live_config(live::account_id()),
+        kill_switch: KillSwitch::open(operator.clone(), "test"),
+        migration_checklist: PaperToLiveMigrationChecklist::acknowledged(operator),
+    };
+    handle_live_cancel(
+        &ctx,
+        &ScopeSet::local_with_live([ORDERS_LIVE_CANCEL])?,
+        &json!({"account_id":"U1234567","broker_order_id":"999","idempotency_key":key}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn ambiguous_submit_allows_independent_cancel_but_keeps_live_exposure_locked()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .and(path("/iserver/account/U1234567/order/999"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({"msg":"Request was submitted","order_id":999,"conid":265598}),
+            ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let audit =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let context = OrderIdempotencyRecoveryContext {
+        workflow: OrderIdempotencyWorkflow::Live,
+        operation: OrderIdempotencyOperation::Submit,
+        account_id: live::account_id(),
+        broker_order_id: None,
+    };
+    let key = IdempotencyKey::new("ambiguous-submit")?;
+    audit
+        .insert_order_pending_with_context(&key, "request", Some(&context))
+        .await?;
+    audit
+        .mark_order_failed_after_writer(
+            &key,
+            "request",
+            &GatewayError::new(ErrorCode::BrokerResponseInvalid, "warning", false, None),
+        )
+        .await?;
+    for _ in 0..2 {
+        let receipt = send_cancel(&audit, server.uri().parse()?, "independent-cancel").await?;
+        assert_eq!(receipt["status"], "pending_cancel");
+        assert_eq!(receipt["simulation"], false);
+    }
+    let next = audit
+        .insert_order_pending_with_context(&IdempotencyKey::new("next")?, "another", Some(&context))
+        .await;
+    assert_eq!(
+        next.err().map(|e| e.code),
+        Some(ErrorCode::LiveLimitRefused)
+    );
     Ok(())
 }

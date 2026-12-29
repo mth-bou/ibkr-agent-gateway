@@ -290,6 +290,17 @@ impl SqliteAuditWriter {
             .await
             .map_err(|err| map_audit_error(err, "apply broker ticket migration"))?;
         ensure_order_idempotency_columns(&mut schema).await?;
+        // Older versions also locked the account for a pending cancellation.
+        // Leave the per-request record intact to prevent a duplicate DELETE.
+        query(
+            "DELETE FROM live_execution_reservations AS r WHERE EXISTS (
+            SELECT 1 FROM order_idempotency_records AS i
+            WHERE i.idempotency_key = r.idempotency_key
+              AND i.workflow_kind = 'live' AND i.operation = 'cancel')",
+        )
+        .execute(&mut *schema)
+        .await
+        .map_err(|e| map_audit_error(e, "release legacy account-wide cancel reservations"))?;
         schema
             .commit()
             .await
@@ -959,8 +970,11 @@ impl SqliteAuditWriter {
                 return Err(approval_reservation_error());
             }
         }
+        // An unknown submit/modify owns the exposure budget. Cancellations
+        // still need their own idempotency key and all of the live gates.
         if let Some(context) = recovery_context
             && context.workflow == OrderIdempotencyWorkflow::Live
+            && context.operation != OrderIdempotencyOperation::Cancel
         {
             let hash = self.compute_account_id_hash(context.account_id.as_str())?;
             let claim = query("INSERT OR IGNORE INTO live_execution_reservations(account_id_hash,idempotency_key) VALUES (?1,?2)")
