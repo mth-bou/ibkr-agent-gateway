@@ -12,6 +12,7 @@
 
 - [Read and Tool Commands](tools.md)
 - [Local and Remote MCP](mcp-local.md)
+- [Agent Analytics](agent-analytics.md)
 - [Remote MCP OAuth/OIDC](remote-mcp-oauth.md)
 - [Scopes](scopes.md)
 - [Sidecar Relay](sidecar-relay.md)

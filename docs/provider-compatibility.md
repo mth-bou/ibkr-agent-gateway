@@ -35,6 +35,10 @@ the source checkout's `specs/012-provider-qualification/validation.md`.
 
 ### Local discovery checks on 2026-12-29
 
+These counts predate the [analytics tools](agent-analytics.md). Use
+`mcp serve --transport stdio --describe --json` with the current profile
+and its launch flags for the current tool count.
+
 Claude Code 2.1.318 reported both generated `claude-desktop.json` entries
 as connected in separate offline tests with `read-only` and fake `paper`.
 Codex CLI 0.180.0 loaded the generated TOML and discovered 12 and 29 tools

@@ -72,17 +72,23 @@ qualified with the intended account and entitlements.
 | Orders/status/trades | Normalizes real broker IDs/statuses and scopes results to the requested account |
 | Account metadata | Uses documented account discovery information |
 | Option greeks | Uses market snapshot fields for a known option contract |
+| Grouped quotes, watchlists and option baskets | Uses contract metadata and bounded snapshots. Option baskets require one verified underlying and currency |
+| Portfolio reports | Uses PortfolioAnalyst performance and transactions, ledger balances and paged positions |
+| Corporate event dates | Requires Wall Street Horizon data |
+| Order impact | Estimates broker commission and margin for a stored preview |
 | FX rate | Uses the documented exchange-rate endpoint |
 | PnL daily/realtime, order history, options-chain discovery, depth, scanner, news, fundamentals, exchange sessions/holidays, transfer history | Explicit unsupported refusal before networking |
 
-The last row can have fake fixtures and advertised MCP interfaces while the
-Client Portal backend refuses it. Do not restore invented paths or map unknown
-wire fields to plausible empty values to make these tools appear supported.
+The last row is available for demos and hidden from Client Portal discovery.
+Verify [analytics](agent-analytics.md) with the intended account, data
+subscriptions, date ranges and currencies before relying on broker results.
 
 ## Preview and Financial Controls
 
 Previews are local, non-executable estimates. Normal previews do not contain
-broker-provided commission or margin estimates. The risk engine refuses
+broker-provided commission or margin estimates. The separate
+`ibkr_order_impact` call can request those estimates from Client Portal.
+The risk engine refuses
 nonpositive prices/quantities, invalid trailing percentages, inconsistent
 currencies and unrepresentable decimal arithmetic. Currency mismatch is a
 refusal, not permission to compare different currencies numerically.

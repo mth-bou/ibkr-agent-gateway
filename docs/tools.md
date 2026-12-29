@@ -83,6 +83,13 @@ Contextual account and market tools are MCP-only and read-only:
 | `ibkr_currency_rate` | `ibkr:currency:read` |
 | `ibkr_transfer_history` | `ibkr:transfers:read` |
 
+## MCP analytics
+
+The [analytics guide](agent-analytics.md) includes example calls for portfolio
+performance, risk, exposure, positions, balances, transactions, dividends,
+watchlists, market comparisons, order impact and reconciliation. Use
+`tools/list` to inspect availability on the selected backend.
+
 ## Order Preview
 
 Preview is non-executable and disabled unless explicitly enabled:
@@ -198,7 +205,7 @@ ibkr-agent --config config/remote.example.yaml mcp serve --transport http --enab
 
 `--describe` is a smoke check that prints the selected transport description and
 exits. Without `--describe`, the stdio command runs the local MCP JSON-RPC loop.
-It advertises only tools whose scopes are enabled by the current CLI config and
+It advertises tools supported by the configured backend and permissions and
 audits every `tools/call`.
 
 Without `--describe`, the HTTP command binds the selected address, validates

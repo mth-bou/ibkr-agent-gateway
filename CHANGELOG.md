@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add 17 [MCP analytics tools](docs/agent-analytics.md) for portfolio
+  performance and risk, positions and scenarios, cash and transactions,
+  market observations, preview impact and order reconciliation.
+
 - Generate private gateway configurations and MCP client entries with
   `ibkr-agent init`. Diagnose the active profile with `ibkr-agent doctor`.
   Local CLI and stdio demos include sample data in the executable.
@@ -18,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   correlation. Configure a trusted loopback CA with `broker.local_ca_file`.
 
 ### Changed
+
+- Research, paper and live presets now include option reads and the new
+  `ibkr:transactions:read` scope. Explicit scope lists retain their grants.
+  Discovery filters unsupported backend capabilities and inactive policies.
 
 - Stdio without `--config` now grants portfolio reads only. Pass a profile or
   an explicit scope list for additional capabilities. Existing explicit scope
@@ -29,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   settings use a refusing writer until the operator explicitly changes it.
 
 ### Security
+
+- Portfolio snapshots omit position reads without `ibkr:positions:read`.
+  Benchmarks and order impact require market data permission.
 
 - Check order and approval deadlines after asynchronous preparation. Live
   submissions and modifications require the configured risk policy. Each

@@ -18,7 +18,7 @@ auth:
 | Profile | Local permissions |
 |---------|-------------------|
 | `read-only` | Health and session checks, accounts, positions and portfolio reads |
-| `research` | Read-only permissions plus market data, order history, risk inspection and non-executable previews |
+| `research` | Read-only permissions plus market, option, transaction and order reads, risk inspection and non-executable previews |
 | `paper` | Research permissions plus paper submit, cancel, modify and approval creation when `paper_trading.enabled` is true |
 | `live` | Research permissions plus live submit, cancel and modify when live trading is enabled and validated |
 
@@ -40,14 +40,15 @@ Remote MCP uses the intersection of validated OAuth token grants and
 |-------|---------|
 | `ibkr:health:read` | health, session status, keepalive and kill-switch status |
 | `ibkr:accounts:read` | account discovery and metadata |
-| `ibkr:portfolio:read` | account summary, portfolio snapshot and profit and loss |
-| `ibkr:positions:read` | positions |
-| `ibkr:marketdata:read` | contract search/resolve, snapshots, bars |
-| `ibkr:orders:read` | read-only orders and executions |
+| `ibkr:portfolio:read` | account summary, portfolio snapshot, profit and loss, performance, risk and cash |
+| `ibkr:positions:read` | positions, exposure, changes, stress and rebalancing scenarios |
+| `ibkr:transactions:read` | transaction history and dividend records by instrument |
+| `ibkr:marketdata:read` | contract details, snapshots, bars, watchlists, correlations and company events |
+| `ibkr:orders:read` | read-only orders, executions and reconciliation |
 | `ibkr:audit:read` | redacted audit tail |
 | `ibkr:audit:export` | redacted audit export |
 | `ibkr:risk:read` | risk policy, risk result, and live limit inspection |
-| `ibkr:options:read` | options chain and greeks |
+| `ibkr:options:read` | options chain and individual or aggregated greeks |
 | `ibkr:marketdata:depth:read` | bounded Level II/depth reads |
 | `ibkr:scanner:read` | allowlisted market scanners |
 | `ibkr:news:read` | bounded broker news metadata and articles |
@@ -60,7 +61,7 @@ Remote MCP uses the intersection of validated OAuth token grants and
 
 | Scope | Purpose |
 |-------|---------|
-| `ibkr:orders:preview` | non-executable order preview |
+| `ibkr:orders:preview` | non-executable preview and optional order impact estimate |
 | `ibkr:orders:paper:submit` | paper submit lifecycle |
 | `ibkr:orders:paper:cancel` | paper cancel lifecycle |
 | `ibkr:orders:paper:modify` | paper order modification lifecycle |
@@ -90,6 +91,12 @@ live configuration. Closing with `kill-switch close --reason ...` requires
 switch through `ibkr_kill_switch_status`.
 
 ## MCP Tool Mapping
+
+Portfolio snapshots require `ibkr:positions:read` to include holdings. With
+portfolio access alone the CLI and MCP return the summary and
+`positions_included: false`. Order impact and the optional performance
+benchmark each require `ibkr:marketdata:read` in addition to the primary
+scope. See [agent analytics](agent-analytics.md) for examples.
 
 The [MCP tool registry](mcp-local.md#tool-registry) lists each tool and its
 required scopes. Compare `mcp serve --transport stdio --describe --json` with

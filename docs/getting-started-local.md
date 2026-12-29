@@ -30,7 +30,7 @@ update its path in the client.
 | Other stdio client | `generic.json` | Executable and argument array |
 
 Try asking the client to list the sample accounts and summarize their
-positions. The default profile exposes 12 tools, including
+positions. The default demo profile exposes 19 tools, including
 `ibkr_accounts_list` and `ibkr_positions_list`. The client may request
 permission to call tools. Only share data with an authorized model provider.
 
@@ -40,7 +40,8 @@ permission to call tools. Only share data with an authorized model provider.
 input it uses defaults for omitted options. It requires a new directory and
 never replaces client settings, gateway configuration or existing keys.
 Use `--client codex` or another client name to generate a single format.
-See [permission profiles](scopes.md#local-profiles) and
+See [permission profiles](scopes.md#local-profiles),
+[agent analytics examples](agent-analytics.md) and
 [local paper simulation](mcp-local.md#offline-paper-simulation).
 
 ```bash

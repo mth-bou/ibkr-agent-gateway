@@ -45,7 +45,9 @@ metadata and accepts JSON-RPC requests on `POST /mcp`.
 scope in `annotations.scope` and the MCP hints `readOnlyHint`,
 `destructiveHint`, `idempotentHint` and `openWorldHint`. Hints guide the
 client UI. The gateway checks permissions and audits calls independently.
-Some tools require additional broker capabilities or trading gates.
+Discovery filters tools by scopes, backend support, configured trading gates
+and writer capabilities. It does not probe account entitlements or active
+subscriptions. A tool can still report unavailable data at call time.
 
 Start with `ibkr_health` to check the gateway, `ibkr_backend_status` to check
 the broker session and `ibkr_accounts_list` to obtain account IDs.
@@ -150,6 +152,32 @@ configurations cannot enable this tool.
 | `ibkr_limits_status` | `ibkr:risk:read` |
 | `ibkr_audit_tail` | `ibkr:audit:read` |
 | `ibkr_audit_export` | `ibkr:audit:export` |
+
+### Agent analytics
+
+See the [examples and data requirements](agent-analytics.md). The research
+profile includes all 17 analytical tools on the demo and direct Client Portal
+backends. These calls cannot place, modify, cancel or approve orders.
+
+| Tool | Scope |
+|------|-------|
+| `ibkr_portfolio_performance` | `ibkr:portfolio:read`, plus `ibkr:marketdata:read` for a benchmark |
+| `ibkr_portfolio_risk` | `ibkr:portfolio:read` |
+| `ibkr_cash_balances` | `ibkr:portfolio:read` |
+| `ibkr_portfolio_exposure` | `ibkr:positions:read` |
+| `ibkr_portfolio_changes` | `ibkr:positions:read` |
+| `ibkr_portfolio_stress_test` | `ibkr:positions:read` |
+| `ibkr_portfolio_rebalance` | `ibkr:positions:read` |
+| `ibkr_transactions_history` | `ibkr:transactions:read` |
+| `ibkr_dividends` | `ibkr:transactions:read` |
+| `ibkr_market_snapshots` | `ibkr:marketdata:read` |
+| `ibkr_instrument_details` | `ibkr:marketdata:read` |
+| `ibkr_watchlist` | `ibkr:marketdata:read` |
+| `ibkr_market_correlation` | `ibkr:marketdata:read` |
+| `ibkr_event_calendar` | `ibkr:marketdata:read` |
+| `ibkr_portfolio_greeks` | `ibkr:options:read` |
+| `ibkr_order_reconciliation` | `ibkr:orders:read` |
+| `ibkr_order_impact` | `ibkr:orders:preview` and `ibkr:marketdata:read` |
 
 ### Preview and paper tools
 

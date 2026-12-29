@@ -41,6 +41,13 @@ refused by the default deterministic policy.
 Generic submit, cancel, approve, and modify tool names remain forbidden; use
 the explicit preview, paper, and live-gated tools.
 
+### Estimate order impact
+
+Call [`ibkr_order_impact`](agent-analytics.md#order-estimates-and-recovery)
+with the same account and an unexpired preview ID. A direct Client Portal
+connection can supply estimated commission and margin changes. The demo
+returns the local estimate. The call leaves approval and submission separate.
+
 ## Risk Policy
 
 Risk checks are deterministic. The default policy is disabled and therefore

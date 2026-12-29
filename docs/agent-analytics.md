@@ -19,6 +19,11 @@ data availability depends on the session, instrument and subscriptions.
 Check timestamps, warnings and data status before combining observations.
 A missing amount or an unavailable report cannot be counted as zero.
 
+The `read-only` preset includes the seven tools in the first two sections,
+without benchmark comparisons. The `research` preset enables all examples on
+the demo and direct Client Portal backends. The sidecar supports position
+analytics, grouped quotes, watchlists and correlation through its read API.
+
 ## Positions and scenarios
 
 These four tools require `ibkr:positions:read`. They use up to 500 positions,
@@ -47,8 +52,10 @@ exclude cash and keep currencies separate. Position freshness is unverified.
 ## Returns, risk and cash
 
 Use `ibkr:portfolio:read` for these reports. A benchmark also requires
-`ibkr:marketdata:read`. Client Portal supplies performance and cash ledger
-data. The demo uses a short sample window even for longer requested periods.
+`ibkr:marketdata:read`. Client Portal supplies
+[account performance](https://www.interactivebrokers.com/docs/web-api/v1/endpoints/portfolio-analyst/account-performance)
+and [ledger balances](https://www.interactivebrokers.com/docs/web-api/v1/endpoints/portfolio/portfolio-ledger).
+The demo uses a short sample window even for longer requested periods.
 
 ```jsonl
 {"name":"ibkr_portfolio_performance","arguments":{"account_id":"DU1234567","period":"1M","include_series":true,"benchmark_contract_id":"265598"}}
@@ -56,12 +63,13 @@ data. The demo uses a short sample window even for longer requested periods.
 {"name":"ibkr_cash_balances","arguments":{"account_id":"DU1234567"}}
 ```
 
-Periods are `1D`, `7D`, `MTD`, `1M` (default), `YTD` and `1Y`. Check the
-reported dates and observation count. Daily cumulative returns may be
+Periods are `7D`, `MTD`, `1M` (default), `YTD` and `1Y`. Performance also
+accepts `1D`. Check the reported dates and observation count. Cumulative returns may be
 time-weighted (TWR) or money-weighted (MWR). A benchmark requires TWR and
 matching currency and closing dates. It compares price returns only.
 Risk requires at least two daily TWR observations and reports daily sample
 volatility, worst daily return and maximum drawdown as percentages.
+`risk.daily_observations` excludes any initial reference point.
 Cash and settled cash are separate. The optional `base_total` summarizes
 balances and should never be added to individual currency rows.
 
@@ -75,7 +83,8 @@ The lookback is 1–365 days, default 90. Reports accept up to 500 rows.
 {"name":"ibkr_dividends","arguments":{"account_id":"DU1234567","contract_id":"265598","currency":"USD"}}
 ```
 
-Client Portal supplies recorded transactions. Check each amount's currency
+Client Portal supplies [recorded transactions](https://www.interactivebrokers.com/docs/web-api/v1/endpoints/portfolio-analyst/transaction-history).
+Check each amount's currency
 and `includes_real_time` when present. Dividends total recognized dividend
 entries by currency. The demo covers contract `265598` in USD.
 
@@ -103,9 +112,19 @@ It requires at least three aligned bars, at most 1,000 bars per instrument
 and nonconstant returns. Check `aligned_bars` and `currencies` before using
 the result. The calculation does no currency conversion.
 
+Choose a supported [historical interval](https://www.interactivebrokers.com/docs/web-api/v1/endpoints/market-data/historical-market-data).
+
+| Duration | Bar sizes |
+|----------|-----------|
+| `1d` | `1min`, `5min`, `15min`, `30min`, `1h` |
+| `1w` | `15min`, `30min`, `1h`, `1d` |
+| `1m` | `1h`, `1d` |
+| `3m`, `6m`, `1y` | `1d` |
+
 The event calendar returns normalized dates for upcoming company events,
 analyst meetings, earnings and other events on one stock. Client Portal
-requires a Wall Street Horizon subscription. Missing dates do not establish
+requires [Wall Street Horizon data](https://www.interactivebrokers.com/docs/web-api/v1/endpoints/market-data/market-data-fields).
+Missing dates do not establish
 that no event is scheduled. The demo supplies fictional dates for contracts
 `265598` and `8314`.
 
@@ -114,9 +133,9 @@ that no event is scheduled. The demo supplies fictional dates for contracts
 Use `ibkr:options:read` and supply 1–20 distinct option positions with signed
 nonzero quantities and positive multipliers in one uppercase currency. The
 caller supplies the position set. Direct Client Portal reads verify each
-multiplier and currency. The tool sums delta, gamma, theta and vega weighted
-by quantity and multiplier. Group positions by underlying before interpreting
-the totals and check the data status of each observation.
+multiplier and currency. Each basket must have one verified underlying.
+The tool sums delta, gamma, theta and vega weighted by quantity and multiplier.
+Check the underlying ID and data status of each observation.
 
 ```jsonl
 {"name":"ibkr_portfolio_greeks","arguments":{"positions":[{"contract_id":"700001","quantity":"2","multiplier":"100","currency":"USD"}]}}
@@ -133,8 +152,9 @@ ID or the original order request's idempotency key for the same account.
 ```
 
 Impact requires `ibkr:orders:preview` and `ibkr:marketdata:read`. Client Portal
-checks a quote and the selected account before estimating commission and
-changes in initial and maintenance margin. Currency can be unspecified.
+checks a quote and the selected account before
+[estimating commission and margin changes](https://www.interactivebrokers.com/docs/web-api/v1/endpoints/orders/preview-order-what-if-order).
+Currency can be unspecified.
 Check `warning_present` in `broker_estimate`. The demo returns local cost only.
 The tool neither submits an order nor creates an approval.
 

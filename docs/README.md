@@ -18,6 +18,9 @@ generate a client profile, run diagnostics and query the sample portfolio.
 
 ## Feature Guides
 
+- [Agent Analytics](agent-analytics.md) covers portfolio reports, market
+  observations, order impact and reconciliation with example MCP calls.
+
 - [Client Portal Gateway](ibkr-client-portal-gateway.md): local broker session
   expectations and troubleshooting.
 - [Read and Tool Commands](tools.md): read-only data, MCP maturity tools,

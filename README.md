@@ -107,8 +107,11 @@ Use `--live-broker client-portal` with a Client Portal Gateway config to call
 the bundled broker adapter — see
 [docs/production-readiness.md](docs/production-readiness.md).
 
-The registry has 45 standard tools and one optional offline simulation tool.
-Discovery depends on permissions and writer capabilities. The full tool and scope matrix is documented in
+The registry has 62 standard tools and one optional offline simulation tool.
+Try the [agent analytics examples](docs/agent-analytics.md) with the research
+profile to compare returns, check exposure, monitor prices or estimate order
+impact. Discovery depends on permissions, backend support and enabled policies.
+The full tool and scope matrix is documented in
 [docs/mcp-local.md](docs/mcp-local.md) and [docs/scopes.md](docs/scopes.md).
 
 ## Safety Model 🛡️
