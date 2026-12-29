@@ -15,16 +15,81 @@ use wiremock::{
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 const TOKEN: &str = "synthetic-sidecar-role-credential-32bytes";
 
+fn daemon_settings(server: &MockServer) -> serde_json::Result<DaemonSettings> {
+    serde_json::from_value(json!({
+        "enabled":true, "sidecar_id":"device","remote_instance_id":"instance",
+        "relay_url":server.uri(), "sidecar_token_env":"LOCAL",
+        "local_client_portal_base_url":"https://127.0.0.1:5000/",
+        "max_concurrent_reads":1
+    }))
+}
+
+#[tokio::test]
+async fn daemon_checks_configuration_and_credentials_before_handshake() -> TestResult {
+    use ibkr_agent_gateway::testing::sidecar::network::http::WireClient;
+    let server = MockServer::start().await;
+    for (enabled, token) in [(false, TOKEN), (true, "short")] {
+        let mut settings = daemon_settings(&server)?;
+        settings.enabled = enabled;
+        let backend = Arc::new(FakeBackend::new(FakeFixtureStore::new(
+            "tests/fixtures/cpapi",
+        )));
+        let denied = daemon::run(settings, token, backend, std::future::ready(())).await;
+        assert_eq!(
+            denied.err().map(|error| error.code),
+            Some(ErrorCode::ConfigInvalid)
+        );
+    }
+    let unsupported = WireClient::new(format!("{}/private/", server.uri()).parse()?, TOKEN);
+    assert_eq!(
+        unsupported.err().map(|error| error.code),
+        Some(ErrorCode::ConfigInvalid)
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .ok_or("no history")?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_shutdown_interrupts_an_unanswered_handshake() -> TestResult {
+    let server = MockServer::start().await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let signal = started.clone();
+    Mock::given(method("POST"))
+        .and(path("/v1/session"))
+        .respond_with(move |_: &wiremock::Request| {
+            signal.notify_one();
+            ResponseTemplate::new(503).set_delay(Duration::from_secs(10))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let backend = Arc::new(FakeBackend::new(FakeFixtureStore::new(
+        "tests/fixtures/cpapi",
+    )));
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        daemon::run(
+            daemon_settings(&server)?,
+            TOKEN,
+            backend,
+            started.notified(),
+        ),
+    )
+    .await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn token_denial_is_terminal_at_handshake_renewal_poll_and_result_delivery() -> TestResult {
     for denied in ["session", "renew", "poll", "result"] {
         let server = MockServer::start().await;
-        let settings: DaemonSettings = serde_json::from_value(json!({
-            "enabled":true, "sidecar_id":"device","remote_instance_id":"instance",
-            "relay_url":server.uri(), "sidecar_token_env":"LOCAL",
-            "local_client_portal_base_url":"https://127.0.0.1:5000/",
-            "max_concurrent_reads":1
-        }))?;
+        let settings = daemon_settings(&server)?;
         let proof = json!({"session_id":"fixture"});
         for (endpoint, body) in [
             ("session", proof.clone()),
@@ -190,6 +255,51 @@ async fn overload_and_transient_failures_are_retryable_without_a_json_body() -> 
         assert!(error.retryable);
         assert!(!error.message.contains("private backend"));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn relay_startup_refuses_shared_credentials_and_an_occupied_port() -> TestResult {
+    let root = std::env::temp_dir().join(format!("ibkr-start-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let config = root.join("relay.json");
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let settings = json!({
+        "enabled":true, "sidecar_id":"device","remote_instance_id":"instance",
+        "database_url":format!("sqlite://{}?mode=rwc", root.join("relay.sqlite").display()),
+        "sidecar_token_env":"LOCAL", "gateway_token_env":"GATEWAY","audit_key_env":"AUDIT",
+        "bind_address":occupied.local_addr()?.to_string()
+    });
+    std::fs::write(&config, serde_json::to_vec(&settings)?)?;
+    for (gateway_token, expected) in [
+        (TOKEN, "CONFIG_INVALID"),
+        (
+            "synthetic-gateway-token-for-local-test",
+            "SIDECAR_UNAVAILABLE",
+        ),
+    ] {
+        let output = tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+                .args(["--json", "sidecar", "serve", "--settings"])
+                .arg(&config)
+                .env("AUDIT", "synthetic-audit-key-for-local-test")
+                .env("LOCAL", TOKEN)
+                .env("GATEWAY", gateway_token)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        assert!(!output.status.success());
+        let diagnostics = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(diagnostics.contains(expected), "{diagnostics}");
+        assert!(!diagnostics.contains("synthetic-"));
+    }
+    std::fs::remove_dir_all(root)?;
     Ok(())
 }
 
