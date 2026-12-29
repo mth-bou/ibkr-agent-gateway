@@ -578,3 +578,14 @@ async fn upgrade_keeps_cancel_idempotency_but_only_reserves_exposure_for_writes(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn non_file_sources_leave_no_restore_artifacts() -> TestResult {
+    let dir = Temp::new()?;
+    let destination = dir.file("unsafe.sqlite");
+    let result = restore_state(&dir.0, &destination, Arc::new(AuditHmacKey::ephemeral()?)).await;
+    assert!(result.is_err());
+    assert!(!destination.exists());
+    assert_eq!(std::fs::read_dir(&dir.0)?.count(), 0);
+    Ok(())
+}
