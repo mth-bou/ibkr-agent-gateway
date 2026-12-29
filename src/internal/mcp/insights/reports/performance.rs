@@ -8,11 +8,16 @@ use rust_decimal::{Decimal, MathematicalOps};
 use serde_json::{Value, json};
 use time::{Date, macros::format_description};
 
-const PERIODS: [&str; 6] = ["1D", "7D", "MTD", "1M", "YTD", "1Y"];
+fn periods(risk: bool) -> impl Iterator<Item = &'static str> {
+    ["1D", "7D", "MTD", "1M", "YTD", "1Y"]
+        .into_iter()
+        .filter(move |period| !risk || *period != "1D")
+}
 
 pub(super) fn schema(risk: bool) -> Value {
     let mut schema = crate::internal::mcp::schemas::object_schema(&["account_id"]);
-    schema["properties"]["period"] = json!({"type":"string","enum":PERIODS,"default":"1M"});
+    schema["properties"]["period"] =
+        json!({"type":"string","enum":periods(risk).collect::<Vec<_>>(),"default":"1M"});
     if !risk {
         schema["properties"]["include_series"] = json!({"type":"boolean","default":false});
         schema["properties"]["benchmark_contract_id"] = super::contract_schema();
@@ -127,14 +132,25 @@ impl Series {
 
     // Consecutive cumulative TWR factors give each observation's simple return.
     fn risk(&self) -> Result<Value> {
-        if self.measure != "TWR" || self.returns.len() < 2 {
+        let mut returns = self.returns.iter();
+        // A cumulative series may include its starting value before the first full day.
+        if self
+            .baseline
+            .is_some_and(|(day, _)| self.dates.first() == Some(&day))
+        {
+            let initial = returns.next().ok_or_else(invalid)?;
+            if !initial.is_zero() {
+                return Err(invalid());
+            }
+        }
+        if self.measure != "TWR" || returns.len() < 2 {
             return Err(unavailable());
         }
         let mut previous = Decimal::ONE;
         let mut peak = previous;
         let mut drawdown = Decimal::ZERO;
-        let mut changes = Vec::with_capacity(self.returns.len());
-        for value in &self.returns {
+        let mut changes = Vec::with_capacity(returns.len());
+        for value in returns {
             let wealth = Decimal::ONE
                 .checked_add(*value)
                 .filter(|v| !v.is_sign_negative())
@@ -164,10 +180,12 @@ impl Series {
             })
             .and_then(|sum| sum.checked_div(count - Decimal::ONE))
             .ok_or_else(invalid)?;
-        Ok(
-            json!({"max_drawdown_pct":pct(drawdown)?, "daily_sample_volatility_pct":pct(variance.sqrt().ok_or_else(invalid)?)?,
-            "worst_day_pct":pct(*changes.iter().min().ok_or_else(invalid)?)?}),
-        )
+        Ok(json!({
+            "daily_observations": changes.len(),
+            "max_drawdown_pct": pct(drawdown)?,
+            "daily_sample_volatility_pct": pct(variance.sqrt().ok_or_else(invalid)?)?,
+            "worst_day_pct": pct(*changes.iter().min().ok_or_else(invalid)?)?,
+        }))
     }
 
     async fn benchmark(
@@ -259,7 +277,7 @@ pub(super) async fn report(
     risk: bool,
 ) -> Result<Value> {
     let period = args["period"].as_str().unwrap_or("1M");
-    if !PERIODS.contains(&period) {
+    if !periods(risk).any(|allowed| allowed == period) {
         return Err(unavailable());
     }
     let data = if let ReportSource::ClientPortal(client) = source {

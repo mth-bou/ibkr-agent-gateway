@@ -24,7 +24,7 @@ fn args() -> Value {
     json!({"account_id":DEMO_ACCOUNT, "contract_id":CONTRACT.to_string(), "currency":"USD"})
 }
 
-fn portal(server: &MockServer) -> TestResult<ClientPortalBackend> {
+pub(super) fn portal(server: &MockServer) -> TestResult<ClientPortalBackend> {
     let base = format!("{}/v1/api/", server.uri()).parse()?;
     Ok(ClientPortalBackend::new(
         ClientPortalClient::new(base, true)?,

@@ -1,11 +1,6 @@
-use super::super::{DEMO_ACCOUNT, execute};
+use super::super::{DEMO_ACCOUNT, execute, tests::portal};
 use super::*;
-use crate::internal::{
-    audit::AuditHmacKey,
-    backend::{ClientPortalBackend, factory::create_demo_backend},
-    cpapi::ClientPortalClient,
-};
-use std::sync::Arc;
+use crate::internal::backend::factory::create_demo_backend;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{body_json, method, path},
@@ -38,6 +33,59 @@ fn rejects_mismatched_accounts_dates_lengths_and_malformed_nav() {
         }
         assert!(Series::parse(&bad, DEMO_ACCOUNT).is_err(), "{field}");
     }
+}
+
+#[test]
+fn risk_counts_complete_days_and_rejects_an_ambiguous_baseline() -> TestResult {
+    let mut sample = demo(DEMO_ACCOUNT, "7D");
+    sample["nav"]["data"][0]["startNAV"]["date"] = json!("20260511");
+    sample["nav"]["dates"] = json!(["20260511", "20260512", "20260513"]);
+    sample["cps"]["dates"] = sample["nav"]["dates"].clone();
+    sample["nav"]["data"][0]["navs"] = json!([100000, 110000, 132000]);
+    sample["cps"]["data"][0]["returns"] = json!(["0", "0.10", "0.32"]);
+    let risk = Series::parse(&sample, DEMO_ACCOUNT)?.risk()?;
+    assert_eq!(risk["daily_observations"], 2);
+    assert_eq!(risk["worst_day_pct"], "10");
+    assert_eq!(risk["daily_sample_volatility_pct"], "7.07106781");
+
+    sample["cps"]["data"][0]["returns"][0] = json!("0.01");
+    assert!(Series::parse(&sample, DEMO_ACCOUNT)?.risk().is_err());
+
+    sample["nav"]["dates"] = json!(["20260511", "20260512"]);
+    sample["cps"]["dates"] = sample["nav"]["dates"].clone();
+    sample["nav"]["data"][0]["navs"] = json!([100000, 110000]);
+    sample["cps"]["data"][0]["returns"] = json!(["0", "0.10"]);
+    assert!(Series::parse(&sample, DEMO_ACCOUNT)?.risk().is_err());
+
+    // A flat first day after the baseline is a valid observation.
+    sample["nav"]["data"][0]["startNAV"]["date"] = json!("20260508");
+    let risk = Series::parse(&sample, DEMO_ACCOUNT)?.risk()?;
+    assert_eq!(risk["daily_observations"], 2);
+    assert_eq!(risk["worst_day_pct"], "0");
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_day_is_only_available_for_performance() -> TestResult {
+    let input = json!({"account_id":DEMO_ACCOUNT, "period":"1D"});
+    let risk = jsonschema::validator_for(&schema(true))?;
+    assert!(!risk.is_valid(&input));
+    assert!(risk.is_valid(&json!({"account_id":DEMO_ACCOUNT,"period":"7D"})));
+    assert!(jsonschema::validator_for(&schema(false))?.is_valid(&input));
+    let server = MockServer::start().await;
+    let backend = portal(&server)?;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(demo(DEMO_ACCOUNT, "7D")))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let account = AccountId::from_static(DEMO_ACCOUNT);
+    assert!(
+        execute(&backend, "ibkr_portfolio_risk", &account, &input)
+            .await
+            .is_err()
+    );
+    Ok(())
 }
 
 #[test]
@@ -111,10 +159,7 @@ async fn demo_compares_only_aligned_prices_in_the_same_currency() -> TestResult 
 #[tokio::test]
 async fn performance_preserves_ibkr_return_instead_of_dividing_nav_after_deposits() -> TestResult {
     let server = MockServer::start().await;
-    let backend = ClientPortalBackend::new(
-        ClientPortalClient::new(format!("{}/v1/api/", server.uri()).parse()?, true)?,
-        Arc::new(AuditHmacKey::ephemeral()?),
-    );
+    let backend = portal(&server)?;
     let mut sample = demo(DEMO_ACCOUNT, "7D");
     sample["nav"]["data"][0]["navs"][3] = json!(150000);
     sample["extra"] = json!("private");
