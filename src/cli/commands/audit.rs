@@ -81,24 +81,13 @@ pub async fn verify(
     }
 }
 
-/// CLI audit commands only read existing rows; verification requires the
-/// original write-time key, which is operator-supplied configuration not yet
-/// wired into the CLI. Use an ephemeral key so the writer can still load and
-/// surface stored events even though it cannot itself verify chain integrity.
+/// External tail and export read existing rows without verifying their HMAC.
+/// External verification always loads the original key separately.
 fn cli_audit_key() -> Result<Arc<AuditHmacKey>, GatewayError> {
     Ok(Arc::new(AuditHmacKey::ephemeral()?))
 }
 
-fn audit_key_from_env(env_name: &str) -> Result<Arc<AuditHmacKey>, GatewayError> {
-    let value = std::env::var(env_name).map_err(|_| {
-        GatewayError::new(
-            ErrorCode::ConfigInvalid,
-            format!("Required audit HMAC env var is not set: {env_name}"),
-            false,
-            Some(format!(
-                "Set {env_name} before verifying this audit database"
-            )),
-        )
-    })?;
+pub(super) fn audit_key_from_env(env_name: &str) -> Result<Arc<AuditHmacKey>, GatewayError> {
+    let value = crate::cli::runtime::secret_from_env(env_name, "--hmac-secret-env")?;
     Ok(Arc::new(AuditHmacKey::new(value.into_bytes())?))
 }

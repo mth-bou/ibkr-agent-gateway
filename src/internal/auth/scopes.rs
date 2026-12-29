@@ -136,10 +136,10 @@ impl ScopeSet {
             .map(Into::into)
             .collect::<BTreeSet<String>>();
 
-        if let Some(scope) = scopes.iter().find(|scope| !is_read_scope(scope)) {
+        if scopes.iter().any(|scope| !is_read_scope(scope)) {
             return Err(GatewayError::new(
                 ErrorCode::AuthScopeNotAllowedInMvp,
-                format!("Scope is not allowed in a read-only scope set: {scope}"),
+                "Read-only configuration contains a disallowed scope",
                 false,
                 Some("Remove write, remote, sidecar, or live scopes".to_string()),
             ));
@@ -182,10 +182,10 @@ impl ScopeSet {
             .map(Into::into)
             .collect::<BTreeSet<String>>();
 
-        if let Some(scope) = scopes.iter().find(|scope| !allowed(scope)) {
+        if scopes.iter().any(|scope| !allowed(scope)) {
             return Err(GatewayError::new(
                 ErrorCode::AuthScopeNotAllowedInMvp,
-                format!("Scope is not allowed locally: {scope}"),
+                "Local configuration contains a disallowed scope",
                 false,
                 Some("Remove scopes outside the selected local capability tier".to_string()),
             ));

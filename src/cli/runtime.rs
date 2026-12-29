@@ -221,7 +221,7 @@ impl CliRuntimeConfig {
         if !path.is_file() {
             return Err(GatewayError::new(
                 ErrorCode::ConfigInvalid,
-                format!("Config file does not exist: {}", path.display()),
+                "CLI configuration file is missing or inaccessible",
                 false,
                 Some("Pass a valid --config path".to_string()),
             ));
@@ -230,11 +230,19 @@ impl CliRuntimeConfig {
         let file_config = config::Config::builder()
             .add_source(config::File::from(path))
             .build()
-            .and_then(config::Config::try_deserialize::<CliConfigFile>)
-            .map_err(|error| {
+            .map_err(|_| {
                 GatewayError::new(
                     ErrorCode::ConfigInvalid,
-                    format!("Unable to load CLI config: {error}"),
+                    "Unable to read or parse CLI configuration",
+                    false,
+                    Some("Check file permissions and YAML syntax".to_string()),
+                )
+            })?
+            .try_deserialize::<CliConfigFile>()
+            .map_err(|_| {
+                GatewayError::new(
+                    ErrorCode::ConfigInvalid,
+                    "Invalid CLI configuration fields",
                     false,
                     Some("Check the YAML config shape and values".to_string()),
                 )
@@ -256,7 +264,9 @@ impl CliRuntimeConfig {
             validate_client_portal_url(base_url, verify_tls)?;
         }
         let audit_database_url = sqlite_url_from_config_path(&file_config.audit.sqlite_path)?;
-        let audit_hmac_secret = secret_from_env(&file_config.audit.hmac_secret_env)?;
+        let audit_hmac_secret =
+            secret_from_env(&file_config.audit.hmac_secret_env, "audit.hmac_secret_env")?
+                .into_bytes();
         let scopes = ScopeSet::local_with_live(file_config.auth.enabled_scopes)?;
         let safety_live_enabled = file_config.safety.live_trading_enabled;
         let remote_mcp_safety_enabled = file_config.safety.remote_mcp_enabled;
@@ -529,16 +539,10 @@ impl RemoteMcpConfigFile {
             self.token_id_hmac_secret_env.as_deref(),
             self.token_id_hmac_secret,
         ) {
-            (Some(env_name), _) if !env_name.trim().is_empty() => {
-                Some(String::from_utf8(secret_from_env(env_name)?).map_err(|_| {
-                    GatewayError::new(
-                        ErrorCode::ConfigInvalid,
-                        "remote_mcp token HMAC secret must be UTF-8",
-                        false,
-                        Some("Use a UTF-8 compatible deployment secret".to_string()),
-                    )
-                })?)
-            }
+            (Some(env_name), _) if !env_name.trim().is_empty() => Some(secret_from_env(
+                env_name,
+                "remote_mcp.token_id_hmac_secret_env",
+            )?),
             (_, Some(secret)) if !secret.trim().is_empty() => Some(secret),
             _ => None,
         };
@@ -616,9 +620,9 @@ fn parse_backend(value: &str) -> Result<BrokerBackendKind, GatewayError> {
         "sidecar_relay" => Ok(BrokerBackendKind::SidecarRelay),
         _ => Err(GatewayError::new(
             ErrorCode::ConfigInvalid,
-            format!("Unsupported broker backend: {value}"),
+            "Unsupported broker backend",
             false,
-            Some("Use broker.backend: fake or client_portal_gateway".to_string()),
+            Some("Set broker.backend to fake, client_portal_gateway or sidecar_relay".to_string()),
         )),
     }
 }
@@ -657,70 +661,43 @@ fn parse_optional_url(value: Option<String>, field: &str) -> Result<Option<Url>,
         .transpose()
 }
 
-fn secret_from_env(env_name: &str) -> Result<Vec<u8>, GatewayError> {
-    let value = std::env::var(env_name).map_err(|_| {
+pub(super) fn secret_from_env(
+    env_name: &str,
+    setting: &'static str,
+) -> Result<String, GatewayError> {
+    std::env::var(env_name).map_err(|_| {
         GatewayError::new(
             ErrorCode::ConfigInvalid,
-            format!("Required secret env var is not set: {env_name}"),
+            format!("The environment variable configured by {setting} is unavailable"),
             false,
-            Some(format!("Set {env_name} before using this config")),
+            Some("Set the configured environment variable to a UTF-8 value".to_string()),
         )
-    })?;
-    Ok(value.into_bytes())
+    })
 }
 
 fn sqlite_url_from_config_path(value: &str) -> Result<String, GatewayError> {
-    if value.starts_with("sqlite:") {
-        create_sqlite_parent_if_needed(value)?;
-        Ok(value.to_string())
-    } else {
-        sqlite_url_from_path(Path::new(value))
-    }
+    let Some(path) = value.strip_prefix("sqlite:") else {
+        return sqlite_url_from_path(Path::new(value));
+    };
+    let path = path.strip_prefix("//").unwrap_or(path);
+    let path = path.split_once('?').map_or(path, |(path, _)| path);
+    create_sqlite_parent(Path::new(path))?;
+    Ok(value.to_string())
 }
 
 fn sqlite_url_from_path(path: &Path) -> Result<String, GatewayError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            GatewayError::new(
-                ErrorCode::ConfigInvalid,
-                format!(
-                    "Unable to create audit directory {}: {error}",
-                    parent.display()
-                ),
-                true,
-                Some("Create the audit directory or change audit.sqlite_path".to_string()),
-            )
-        })?;
-    }
+    create_sqlite_parent(path)?;
     Ok(format!("sqlite://{}?mode=rwc", path.display()))
 }
 
-fn create_sqlite_parent_if_needed(database_url: &str) -> Result<(), GatewayError> {
-    if database_url == "sqlite::memory:" {
-        return Ok(());
-    }
-    let path = database_url
-        .strip_prefix("sqlite://")
-        .or_else(|| database_url.strip_prefix("sqlite:"));
-    let Some(path) = path else {
-        return Ok(());
-    };
-    if path.is_empty() || path == ":memory:" {
-        return Ok(());
-    }
-    let path = Path::new(path);
+fn create_sqlite_parent(path: &Path) -> Result<(), GatewayError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).map_err(|error| {
+        std::fs::create_dir_all(parent).map_err(|_| {
             GatewayError::new(
                 ErrorCode::ConfigInvalid,
-                format!(
-                    "Unable to create audit directory {}: {error}",
-                    parent.display()
-                ),
+                "Unable to create the audit directory",
                 true,
                 Some("Create the audit directory or change audit.sqlite_path".to_string()),
             )
@@ -888,6 +865,54 @@ mod tests {
         };
 
         assert_eq!(error.code, ErrorCode::AuditWriteFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn configuration_errors_do_not_echo_paths_or_untrusted_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let marker = format!("private-{}", uuid::Uuid::new_v4());
+        let path = std::env::temp_dir().join(format!("{marker}.yaml"));
+        let check = |error: crate::internal::domain::GatewayError| {
+            assert_eq!(error.code, ErrorCode::ConfigInvalid);
+            assert!(!format!("{error:?}").contains(&marker));
+            assert!(error.user_action.is_some());
+        };
+        let load = || {
+            super::CliRuntimeConfig::from_file(&path)
+                .err()
+                .ok_or("accepted invalid config")
+        };
+        check(load()?);
+        for broker in [
+            format!("backend: fake\n  allow_insecure_tls_for_localhost: {marker}"),
+            format!("backend: {marker}"),
+            "backend: fake".into(),
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    "broker:\n  {broker}\nauth:\n  enabled_scopes: []\naudit:\n  sqlite_path: 'sqlite::memory:'\n  hmac_secret_env: {marker}\n"
+                ),
+            )?;
+            let error = load()?;
+            std::fs::remove_file(&path)?;
+            check(error);
+        }
+        std::fs::write(&path, "not a directory")?;
+        let error = super::sqlite_url_from_path(&path.join("audit.db"))
+            .err()
+            .ok_or("accepted invalid parent")?;
+        std::fs::remove_file(&path)?;
+        check(error);
+        for result in [
+            super::ScopeSet::read_only([&marker]),
+            super::ScopeSet::local_with_live([&marker]),
+        ] {
+            let error = result.err().ok_or("accepted unknown scope")?;
+            assert_eq!(error.code, ErrorCode::AuthScopeNotAllowedInMvp);
+            assert!(!format!("{error:?}").contains(&marker));
+        }
         Ok(())
     }
 

@@ -3,11 +3,10 @@
 use crate::{
     cli::{StateCommand, output::print_output},
     internal::{
-        audit::{AuditHmacKey, backup_state_file, restore_state},
+        audit::{backup_state_file, restore_state},
         domain::{ErrorCode, GatewayError},
     },
 };
-use std::sync::Arc;
 
 pub async fn run(command: &StateCommand, json: bool) -> Result<(), GatewayError> {
     let name = match command {
@@ -30,18 +29,7 @@ pub async fn run(command: &StateCommand, json: bool) -> Result<(), GatewayError>
             None,
         ));
     }
-    let key = Arc::new(AuditHmacKey::new(
-        std::env::var(name)
-            .map_err(|_| {
-                GatewayError::new(
-                    ErrorCode::ConfigInvalid,
-                    "State maintenance requires its configured HMAC environment variable",
-                    false,
-                    None,
-                )
-            })?
-            .into_bytes(),
-    )?);
+    let key = super::audit::audit_key_from_env(name)?;
     match command {
         StateCommand::Backup {
             database, output, ..
