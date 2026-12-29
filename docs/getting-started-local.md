@@ -100,7 +100,11 @@ separate setup. The Client Portal paper profile can send paper orders.
 4. Run `doctor` with the intended configuration. Check the client's exact
    [startup flags and visible tools](mcp-local.md#local-stdio) before resuming.
    The gateway now hides unsupported operations and inactive trading tools.
+   Outside the fake backend, missing `--paper-broker` or `--live-broker`
+   options refuse writes. Check [paper](paper-orders.md) and
+   [live](live-runbook.md) settings before selecting a writer.
 5. Recreate [previews without a recorded account mode](order-preview.md#account-mode)
    before an estimate, approval or new submission. Existing receipts remain
-   readable. Reconcile any uncertain order with the broker before another
-   submission.
+   readable. Recreate trailing previews to use the nullable cost estimate.
+   [Reconcile uncertain orders](live-runbook.md#resolve-an-uncertain-write)
+   with the broker before another submission.

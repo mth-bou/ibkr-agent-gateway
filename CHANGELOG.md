@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Retire an independently verified unapplied live operation with
+  [`state resolve-live`](docs/live-runbook.md#resolve-an-uncertain-write).
+  Monitor [recent audit links](docs/audit-log.md#review-and-export) with
+  `audit tail --recent-only`. Default verification still covers the full log.
+- Preview trailing percentages and GTC orders from the CLI and MCP.
+  Trailing previews report an unknown cost. SDK callers can use
+  `create_order_preview_with_optional_cost`.
 - Add 17 [MCP analytics tools](docs/agent-analytics.md) for portfolio
   performance and risk, positions and scenarios, cash and transactions,
   market observations, preview impact and order reconciliation.
@@ -37,11 +44,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCP discovery describes effects, filters unavailable simulated paper
   brackets and reports visible tool names. Invalid arguments and execution
   failures provide redacted recovery guidance.
-- MCP transport inspection skips order recovery. Generated live client
-  settings use a refusing writer until the operator explicitly changes it.
+- MCP transport inspection skips order recovery. Outside the fake backend,
+  paper and live writes now default to `refusing`. Receipts record simulation
+  and broker dispatch. Older receipts can have unknown provenance.
+- Legacy sidecar commands identify simulations. Use `sidecar revoke` for a
+  durable revocation. Empty polls and successful renewals skip audit writes.
+- SQLite preview reads now return a nullable `estimated_cost`. Update SDK
+  callers to handle `None` and recreate older trailing previews.
 
 ### Security
 
+- Reject nonbinding limits on stop and trailing stop orders. Keep cancelled
+  tickets unavailable for modification even after a late broker response.
+- Refresh cached signing keys on an unknown key ID with a bounded retry
+  interval. Avoid logging broker values in JSON decoding errors.
 - Portfolio snapshots omit position reads without `ibkr:positions:read`.
   Benchmarks and order impact require market data permission.
 
@@ -57,6 +73,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep separately authorized cancellations available during uncertain live
+  writes. Distinguish connection failures before dispatch from ambiguous
+  outcomes and recover session exposure from matching approved previews.
+- Use Web API stop and trailing fields for order estimates, placement and
+  modification. Distinguish failed broker reads from missing order matches.
+- Drive stdio maintenance during requests to avoid SQLite starvation.
+  Include the previous benchmark close, retry incomplete quote preflight
+  once and apply the freshness policy to individual option Greeks.
 - Resolve paper or live account mode for CLI and MCP previews, including
   bracket orders. Verify the saved mode for estimates, approvals and order
   execution. Recreate older previews that lack an account mode.
