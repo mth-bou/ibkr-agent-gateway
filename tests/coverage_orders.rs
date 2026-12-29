@@ -1024,6 +1024,19 @@ async fn mcp_bracket_parsing_approval_states_and_group_binding_fail_closed() -> 
         let preview = ibkr_agent_gateway::testing::orders::create_bracket_order_preview(&group)?;
         if expected == ErrorCode::InputUnauthorizedAccount {
             group.account_id = AccountId::from_static("DU7654321");
+            error(
+                db.append_order_group(&preview, &group).await,
+                ErrorCode::OrderValidationFailed,
+            );
+            // An internally consistent foreign group must still fail the MCP
+            // account check against the three individually approved previews.
+            for leg in [
+                &mut group.parent,
+                &mut group.take_profit,
+                &mut group.stop_loss,
+            ] {
+                leg.account_id = group.account_id.clone();
+            }
         } else {
             group.take_profit.quantity = Quantity::new(Decimal::TEN);
         }
