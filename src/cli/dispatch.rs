@@ -193,8 +193,16 @@ pub(super) async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(
         }
         Command::Orders { command } => execute_orders(command, runtime, cli.json).await,
         Command::Executions {
-            command: ExecutionsCommand::List { account, from: _ },
-        } => commands::orders::executions(runtime.backend.as_ref(), account, cli.json).await,
+            command: ExecutionsCommand::List { account, from },
+        } => {
+            commands::orders::executions_from(
+                runtime.backend.as_ref(),
+                account,
+                from.as_deref(),
+                cli.json,
+            )
+            .await
+        }
         Command::Audit {
             command:
                 AuditCommand::Tail {

@@ -432,7 +432,7 @@ pub enum ExecutionsCommand {
         /// Account id.
         #[arg(long)]
         account: String,
-        /// Optional from timestamp.
+        /// Include executions at or after this RFC 3339 instant within the broker's returned history.
         #[arg(long)]
         from: Option<String>,
     },
