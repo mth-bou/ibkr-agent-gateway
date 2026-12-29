@@ -50,7 +50,7 @@ pub struct CliRuntime {
     pub remote_mcp_config: RemoteMcpConfig,
     /// Sidecar relay configuration loaded from the CLI config file.
     pub sidecar_config: SidecarConfig,
-    backend_kind: BrokerBackendKind,
+    pub(super) backend_kind: BrokerBackendKind,
     client_portal_base_url: Option<Url>,
     verify_tls: bool,
 }
@@ -64,16 +64,21 @@ impl CliRuntime {
         };
 
         let audit_hmac_key = Arc::new(AuditHmacKey::new(config.audit_hmac_secret)?);
-        let backend = create_backend_with_market_policy(
-            BackendFactoryConfig {
-                backend: config.backend,
-                fixture_root: config.fixture_root.clone(),
-                client_portal_base_url: config.client_portal_base_url.clone(),
-                verify_tls: config.verify_tls,
-                audit_hmac_key: audit_hmac_key.clone(),
-            },
-            config.market_data_policy,
-        )?;
+        let backend = if config.backend == BrokerBackendKind::Fake && config.fixture_root.is_none()
+        {
+            crate::internal::backend::factory::create_demo_backend(config.market_data_policy)?
+        } else {
+            create_backend_with_market_policy(
+                BackendFactoryConfig {
+                    backend: config.backend,
+                    fixture_root: config.fixture_root.unwrap_or_default(),
+                    client_portal_base_url: config.client_portal_base_url.clone(),
+                    verify_tls: config.verify_tls,
+                    audit_hmac_key: audit_hmac_key.clone(),
+                },
+                config.market_data_policy,
+            )?
+        };
         let audit_writer =
             SqliteAuditWriter::connect(&config.audit_database_url, audit_hmac_key.clone()).await?;
         Ok(Self {
@@ -160,7 +165,7 @@ impl CliRuntime {
 struct CliRuntimeConfig {
     market_data_policy: MarketDataPolicy,
     backend: BrokerBackendKind,
-    fixture_root: PathBuf,
+    fixture_root: Option<PathBuf>,
     client_portal_base_url: Option<Url>,
     verify_tls: bool,
     audit_database_url: String,
@@ -180,7 +185,7 @@ impl CliRuntimeConfig {
         Ok(Self {
             backend: BrokerBackendKind::Fake,
             market_data_policy: MarketDataPolicy::default(),
-            fixture_root: PathBuf::from("tests/fixtures/cpapi"),
+            fixture_root: None,
             client_portal_base_url: None,
             verify_tls: true,
             audit_database_url: sqlite_url_from_path(&audit_path)?,
@@ -288,11 +293,7 @@ impl CliRuntimeConfig {
         Ok(Self {
             backend,
             market_data_policy: file_config.market_data,
-            fixture_root: file_config
-                .broker
-                .fixture_root
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("tests/fixtures/cpapi")),
+            fixture_root: file_config.broker.fixture_root.map(PathBuf::from),
             client_portal_base_url,
             verify_tls,
             audit_database_url,

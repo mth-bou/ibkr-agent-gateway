@@ -126,56 +126,99 @@ impl PartialEq for FakeFixtureStore {
 
 impl Eq for FakeFixtureStore {}
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FixtureSource {
+    Embedded,
+    Directory(FakeFixtureStore),
+}
+
 /// Fake backend for offline validation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FakeBackend {
-    fixtures: FakeFixtureStore,
+    fixtures: FixtureSource,
 }
 
 impl FakeBackend {
     /// Creates a fake backend rooted at `fixtures`.
     #[must_use]
     pub const fn new(fixtures: FakeFixtureStore) -> Self {
-        Self { fixtures }
+        Self {
+            fixtures: FixtureSource::Directory(fixtures),
+        }
     }
+
+    /// The CLI demo has no filesystem dependency on a source checkout.
+    pub(super) const fn embedded() -> Self {
+        Self {
+            fixtures: FixtureSource::Embedded,
+        }
+    }
+
+    async fn load<T: DeserializeOwned>(
+        &self,
+        filename: &'static str,
+        embedded: &'static str,
+    ) -> BackendResult<T> {
+        match &self.fixtures {
+            FixtureSource::Directory(store) => store.load_json(filename).await,
+            FixtureSource::Embedded => serde_json::from_str(embedded).map_err(|_| {
+                GatewayError::new(
+                    ErrorCode::BrokerResponseInvalid,
+                    format!("Invalid embedded demo fixture: {filename}"),
+                    false,
+                    None,
+                )
+            }),
+        }
+    }
+}
+
+// One literal selects both the configured file and its compile-time demo copy.
+macro_rules! fixture {
+    ($backend:expr, $filename:literal) => {
+        $backend
+            .load(
+                $filename,
+                include_str!(concat!("../../../tests/fixtures/cpapi/", $filename)),
+            )
+            .await
+    };
 }
 
 #[async_trait]
 impl IbkrBackend for FakeBackend {
     async fn session_status(&self) -> BackendResult<BrokerSessionStatus> {
-        self.fixtures.load_json("session_status_usable.json").await
+        fixture!(self, "session_status_usable.json")
     }
 
     async fn keepalive(&self) -> BackendResult<BrokerSessionStatus> {
-        self.fixtures.load_json("tickle_success.json").await
+        fixture!(self, "tickle_success.json")
     }
 
     async fn list_accounts(&self) -> BackendResult<Vec<BrokerAccount>> {
-        self.fixtures.load_json("accounts_success.json").await
+        fixture!(self, "accounts_success.json")
     }
 
     async fn account_summary(&self, account_id: &AccountId) -> BackendResult<serde_json::Value> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("portfolio_snapshot.json").await
+        fixture!(self, "portfolio_snapshot.json")
     }
 
     async fn portfolio_snapshot(&self, account_id: &AccountId) -> BackendResult<serde_json::Value> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("portfolio_snapshot.json").await
+        fixture!(self, "portfolio_snapshot.json")
     }
 
     async fn positions(&self, account_id: &AccountId) -> BackendResult<Vec<serde_json::Value>> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("positions_list.json").await
+        fixture!(self, "positions_list.json")
     }
 
     async fn search_contracts(&self, query: &str) -> BackendResult<Vec<ContractCandidate>> {
         if query.eq_ignore_ascii_case("AMBIG") {
-            return self.fixtures.load_json("contracts_ambiguous.json").await;
+            return fixture!(self, "contracts_ambiguous.json");
         }
-        self.fixtures
-            .load_json("contracts_search_stock_etf.json")
-            .await
+        fixture!(self, "contracts_search_stock_etf.json")
     }
 
     async fn resolve_contract(&self, query: &str) -> BackendResult<ContractCandidate> {
@@ -184,19 +227,19 @@ impl IbkrBackend for FakeBackend {
     }
 
     async fn market_snapshot(&self, _contract_id: &ContractId) -> BackendResult<MarketSnapshot> {
-        self.fixtures.load_json("market_snapshot_live.json").await
+        fixture!(self, "market_snapshot_live.json")
     }
 
     async fn historical_bars(
         &self,
         _request: &HistoricalBarsRequest,
     ) -> BackendResult<Vec<HistoricalBar>> {
-        self.fixtures.load_json("historical_bars.json").await
+        fixture!(self, "historical_bars.json")
     }
 
     async fn orders(&self, account_id: &AccountId) -> BackendResult<Vec<ReadOnlyOrderRecord>> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("orders_list.json").await
+        fixture!(self, "orders_list.json")
     }
 
     async fn order_status(
@@ -205,27 +248,27 @@ impl IbkrBackend for FakeBackend {
         _order_lookup_id: &str,
     ) -> BackendResult<ReadOnlyOrderRecord> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("order_status.json").await
+        fixture!(self, "order_status.json")
     }
 
     async fn executions(&self, account_id: &AccountId) -> BackendResult<Vec<serde_json::Value>> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("executions_list.json").await
+        fixture!(self, "executions_list.json")
     }
 
     async fn pnl_daily(&self, account_id: &AccountId) -> BackendResult<PnlSnapshot> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("pnl_daily.json").await
+        fixture!(self, "pnl_daily.json")
     }
 
     async fn pnl_realtime(&self, account_id: &AccountId) -> BackendResult<PnlRealtime> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("pnl_realtime.json").await
+        fixture!(self, "pnl_realtime.json")
     }
 
     async fn orders_history(&self, request: &OrdersHistoryRequest) -> BackendResult<OrdersHistory> {
         validate_account_id(&request.account_id)?;
-        self.fixtures.load_json("orders_history.json").await
+        fixture!(self, "orders_history.json")
     }
 
     async fn account_metadata(
@@ -233,61 +276,61 @@ impl IbkrBackend for FakeBackend {
         account_id: &AccountId,
     ) -> BackendResult<AccountCapabilityProfile> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("account_metadata.json").await
+        fixture!(self, "account_metadata.json")
     }
 
     async fn options_chain(&self, symbol: &str) -> BackendResult<OptionChain> {
         validate_text("symbol", symbol)?;
-        self.fixtures.load_json("options_chain.json").await
+        fixture!(self, "options_chain.json")
     }
 
     async fn option_greeks(&self, _contract_id: &ContractId) -> BackendResult<OptionGreeks> {
-        self.fixtures.load_json("option_greeks.json").await
+        fixture!(self, "option_greeks.json")
     }
 
     async fn market_depth(&self, _contract_id: &ContractId) -> BackendResult<MarketDepth> {
-        self.fixtures.load_json("market_depth.json").await
+        fixture!(self, "market_depth.json")
     }
 
     async fn scanner_run(&self, scanner_code: &str) -> BackendResult<ScannerRun> {
         validate_text("scanner_code", scanner_code)?;
-        self.fixtures.load_json("scanner_run.json").await
+        fixture!(self, "scanner_run.json")
     }
 
     async fn news_list(&self, symbol: &str) -> BackendResult<NewsList> {
         validate_text("symbol", symbol)?;
-        self.fixtures.load_json("news_list.json").await
+        fixture!(self, "news_list.json")
     }
 
     async fn news_article(&self, article_id: &str) -> BackendResult<NewsArticle> {
         validate_text("article_id", article_id)?;
-        self.fixtures.load_json("news_article.json").await
+        fixture!(self, "news_article.json")
     }
 
     async fn fundamentals_get(&self, symbol: &str) -> BackendResult<FundamentalsReport> {
         validate_text("symbol", symbol)?;
-        self.fixtures.load_json("fundamentals_get.json").await
+        fixture!(self, "fundamentals_get.json")
     }
 
     async fn market_session(&self, exchange: &str) -> BackendResult<MarketSession> {
         validate_text("exchange", exchange)?;
-        self.fixtures.load_json("market_session.json").await
+        fixture!(self, "market_session.json")
     }
 
     async fn market_holidays(&self, exchange: &str) -> BackendResult<MarketHolidays> {
         validate_text("exchange", exchange)?;
-        self.fixtures.load_json("market_holidays.json").await
+        fixture!(self, "market_holidays.json")
     }
 
     async fn currency_rate(&self, base: &str, quote: &str) -> BackendResult<CurrencyRate> {
         validate_text("base", base)?;
         validate_text("quote", quote)?;
-        self.fixtures.load_json("currency_rate.json").await
+        fixture!(self, "currency_rate.json")
     }
 
     async fn transfer_history(&self, account_id: &AccountId) -> BackendResult<TransferHistory> {
         validate_account_id(account_id)?;
-        self.fixtures.load_json("transfer_history.json").await
+        fixture!(self, "transfer_history.json")
     }
 }
 

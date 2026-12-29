@@ -2,6 +2,77 @@ use serde_json::{Value, json};
 use std::process::{Command, Output};
 
 #[test]
+fn cli_demo_works_outside_the_repository_and_respects_explicit_fixture_roots()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("ibkr-demo-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let resolve = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+            .current_dir(&root)
+            .env("TMPDIR", &root)
+            .env("TEMP", &root)
+            .env("TMP", &root)
+            .env(
+                "TEST_DEMO_KEY",
+                "synthetic-offline-demo-audit-key-at-least-32-bytes",
+            )
+            .args(flags)
+            .args(["--json", "contracts", "resolve", "AAPL"])
+            .output()
+    };
+    let configure = |fixture_root: &str| {
+        std::fs::write(
+            root.join("config.yaml"),
+            format!(
+                "broker:\n  backend: fake\n{fixture_root}auth:\n  enabled_scopes: [ibkr:marketdata:read]\naudit:\n  sqlite_path: audit.sqlite3\n  hmac_secret_env: TEST_DEMO_KEY\n"
+            ),
+        )
+    };
+    let with_config = ["--config", "config.yaml"];
+    for flags in [&[][..], &with_config[..]] {
+        if !flags.is_empty() {
+            // A look-alike checkout below the working directory must not shadow the demo.
+            let shadow = root.join("tests/fixtures/cpapi");
+            std::fs::create_dir_all(&shadow)?;
+            std::fs::write(shadow.join("contracts_search_stock_etf.json"), "invalid")?;
+            configure("")?;
+        }
+        let output = resolve(flags)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout)?["contract_id"],
+            "265598"
+        );
+    }
+
+    configure("  fixture_root: fixtures\n")?;
+    for (contents, code) in [
+        (None, "BROKER_BACKEND_UNAVAILABLE"),
+        (Some("invalid"), "BROKER_RESPONSE_INVALID"),
+    ] {
+        if let Some(contents) = contents {
+            std::fs::create_dir(root.join("fixtures"))?;
+            std::fs::write(
+                root.join("fixtures/contracts_search_stock_etf.json"),
+                contents,
+            )?;
+        }
+        let output = resolve(&with_config)?;
+        assert!(!output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stderr)?["code"],
+            code
+        );
+    }
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn cli_contract_filters_narrow_candidates_before_unique_resolution()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("ibkr-contract-filters-{}", uuid::Uuid::new_v4()));
