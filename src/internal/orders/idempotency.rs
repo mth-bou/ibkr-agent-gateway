@@ -10,9 +10,18 @@ use time::{Duration, OffsetDateTime};
 const DEFAULT_MAX_RECORDS: usize = 10_000;
 const DEFAULT_TTL: Duration = Duration::hours(24);
 
-/// Idempotency key for paper submit/cancel requests.
+/// Non-empty idempotency key for order writes.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct IdempotencyKey(String);
+
+impl TryFrom<String> for IdempotencyKey {
+    type Error = GatewayError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
 
 impl IdempotencyKey {
     /// Creates a non-empty idempotency key.
@@ -287,6 +296,18 @@ pub fn stable_request_hash<T: Serialize>(
 #[cfg(test)]
 mod receipt_tests {
     use super::*;
+
+    #[test]
+    fn deserialized_keys_obey_constructor_validation() -> Result<(), Box<dyn std::error::Error>> {
+        for invalid in ["", " \t"] {
+            assert!(serde_json::from_value::<IdempotencyKey>(invalid.into()).is_err());
+        }
+        let key = IdempotencyKey::new("order-123")?;
+        let encoded = serde_json::to_string(&key)?;
+        assert_eq!(encoded, r#""order-123""#);
+        assert_eq!(serde_json::from_str::<IdempotencyKey>(&encoded)?, key);
+        Ok(())
+    }
 
     #[test]
     fn pending_writer_survives_expiry_and_capacity_pressure() -> Result<(), GatewayError> {
