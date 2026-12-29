@@ -256,6 +256,26 @@ fn remote_mcp_auth_preserves_valid_request_and_session_headers()
 }
 
 #[test]
+fn malformed_bearer_attempts_share_the_runtime_quota() -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = remote_oauth::remote_config()?;
+    config.rate_limit_max_requests = 1;
+    let runtime = HttpMcpRuntime::new(&config, &remote_oauth::jwks())?;
+    let request = HttpMcpRequest {
+        path: "/mcp".into(),
+        headers: BTreeMap::from([("authorization".into(), "Bearer malformed".into())]),
+        tool_name: Some("ibkr_accounts_list".into()),
+        body: serde_json::json!({}),
+    };
+    let denied = handle_http_mcp_request_with_runtime(&config, &runtime, &request);
+    assert_eq!(denied.status, 401);
+    assert_eq!(denied.body["error"], "AUTH_TOKEN_INVALID");
+    assert!(denied.headers.contains_key("www-authenticate"));
+    let limited = handle_http_mcp_request_with_runtime(&config, &runtime, &request);
+    assert_eq!(limited.status, 429);
+    Ok(())
+}
+
+#[test]
 fn remote_mcp_runtime_rate_limits_repeated_authorization_attempts()
 -> Result<(), Box<dyn std::error::Error>> {
     let config = remote_oauth::remote_config()?;

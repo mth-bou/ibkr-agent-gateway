@@ -2,7 +2,7 @@
 
 use super::{
     http_auth::{
-        RemoteMcpAuthVerifier, authorize_remote_request_with_verifier, bearer_token,
+        RemoteMcpAuthVerifier, authorize_remote_request_with_verifier,
         with_resource_metadata_challenge,
     },
     oauth_metadata::{is_protected_resource_metadata_path, protected_resource_metadata},
@@ -24,7 +24,7 @@ use time::OffsetDateTime;
 #[derive(Clone, Debug)]
 pub struct HttpMcpRuntime {
     auth_verifier: RemoteMcpAuthVerifier,
-    rate_limiter: Arc<Mutex<RateLimiter>>,
+    rate_limiter: HttpMcpRateLimiter,
 }
 
 impl HttpMcpRuntime {
@@ -35,7 +35,7 @@ impl HttpMcpRuntime {
     ) -> Result<Self, crate::internal::domain::GatewayError> {
         Ok(Self {
             auth_verifier: RemoteMcpAuthVerifier::new(config, jwks)?,
-            rate_limiter: Arc::new(Mutex::new(RateLimiter::from_config(config))),
+            rate_limiter: HttpMcpRateLimiter::from_config(config),
         })
     }
 }
@@ -310,10 +310,7 @@ pub fn handle_http_mcp_request_with_runtime(
             }),
         );
     };
-    if !has_structurally_valid_bearer_jwt(&request.headers) {
-        return bearer_token_invalid_response(config);
-    }
-    if !rate_limit_allows(&runtime.rate_limiter, "anonymous".to_string()) {
+    if !runtime.rate_limiter.allows(&request.headers) {
         return HttpMcpResponse::json(
             429,
             json!({
@@ -351,21 +348,6 @@ fn live_tools_enabled(config: &RemoteMcpConfig) -> bool {
 #[must_use]
 pub fn protected_resource_metadata_response(config: &RemoteMcpConfig) -> HttpMcpResponse {
     HttpMcpResponse::json(200, protected_resource_metadata(config))
-}
-
-fn has_structurally_valid_bearer_jwt(headers: &BTreeMap<String, String>) -> bool {
-    bearer_token(headers).is_none_or(|token| token.split('.').count() == 3)
-}
-
-fn bearer_token_invalid_response(config: &RemoteMcpConfig) -> HttpMcpResponse {
-    let response = HttpMcpResponse::json(
-        401,
-        json!({
-            "error": "AUTH_TOKEN_INVALID",
-            "message": "Authentication failed"
-        }),
-    );
-    with_resource_metadata_challenge(config, response)
 }
 
 fn rate_limit_allows(rate_limiter: &Arc<Mutex<RateLimiter>>, key: String) -> bool {

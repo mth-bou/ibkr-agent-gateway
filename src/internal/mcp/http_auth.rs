@@ -157,7 +157,7 @@ pub fn require_bearer_token<'a>(
     Ok(token)
 }
 
-pub(super) fn bearer_token(headers: &BTreeMap<String, String>) -> Option<&str> {
+fn bearer_token(headers: &BTreeMap<String, String>) -> Option<&str> {
     let mut credentials = headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"));
