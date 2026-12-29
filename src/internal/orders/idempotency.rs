@@ -73,7 +73,10 @@ pub enum IdempotencyDecision {
 enum EntryState {
     Marker,
     Pending,
-    Completed(serde_json::Value),
+    Completed {
+        payload: serde_json::Value,
+        completed_at: OffsetDateTime,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +98,7 @@ impl IdempotencyStore {
     ///
     /// Only standalone markers can be evicted early. New writes are refused
     /// if every slot holds a pending attempt or an unexpired receipt.
+    /// The receipt TTL starts when the writer result is stored.
     /// Unresolved writer attempts remain protected for the store's lifetime.
     #[must_use]
     pub const fn bounded(max_records: usize, ttl: Duration) -> Self {
@@ -185,7 +189,7 @@ impl IdempotencyStore {
             IdempotencyDecision::New => Ok(None),
             IdempotencyDecision::Replayed => {
                 let Some(Entry {
-                    state: EntryState::Completed(payload),
+                    state: EntryState::Completed { payload, .. },
                     ..
                 }) = self.records.get(key.as_str())
                 else {
@@ -236,14 +240,19 @@ impl IdempotencyStore {
             ));
         };
         entry.record.result_hash = Some(stable_request_hash("receipt", result)?);
-        entry.state = EntryState::Completed(payload);
+        entry.state = EntryState::Completed {
+            payload,
+            completed_at: OffsetDateTime::now_utc(),
+        };
         Ok(())
     }
 
     fn purge_expired(&mut self, now: OffsetDateTime) {
         let ttl = self.ttl;
-        self.records.retain(|_, entry| {
-            matches!(entry.state, EntryState::Pending) || now - entry.record.created_at <= ttl
+        self.records.retain(|_, entry| match &entry.state {
+            EntryState::Marker => now - entry.record.created_at <= ttl,
+            EntryState::Pending => true,
+            EntryState::Completed { completed_at, .. } => now - *completed_at <= ttl,
         });
     }
 
@@ -325,6 +334,26 @@ mod receipt_tests {
             store
                 .begin_or_replay::<String>(key, "request".to_string())
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn slow_writer_preserves_the_full_receipt_lifetime() -> Result<(), Box<dyn std::error::Error>> {
+        let mut store = IdempotencyStore::bounded(1, Duration::minutes(1));
+        let key = IdempotencyKey::new("slow")?;
+        store.begin_or_replay::<String>(key.clone(), "request".into())?;
+        let entry = store
+            .records
+            .get_mut(key.as_str())
+            .ok_or("missing reservation")?;
+        entry.record.created_at -= Duration::minutes(2);
+        store.complete(&key, &"receipt")?;
+        assert_eq!(
+            store
+                .begin_or_replay::<String>(key, "request".into())?
+                .as_deref(),
+            Some("receipt")
         );
         Ok(())
     }
