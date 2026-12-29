@@ -726,25 +726,33 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
     }
     let runtime = CliRuntime::load(cli.config.as_deref()).await?;
     let audit_metadata = command_audit_metadata(&cli.command);
-    if let Some(metadata) = audit_metadata
+    let result = if let Some(metadata) = audit_metadata
         && !runtime.scopes.contains(metadata.scope)
     {
-        let error = GatewayError::new(
+        Err(GatewayError::new(
             ErrorCode::AuthMissingScope,
             format!("Missing required scope: {}", metadata.scope),
             false,
             Some("Enable the required local scope in config".to_string()),
-        );
-        let result = Err(error);
-        let audit_event_id = record_command_audit(&runtime, &metadata, &result).await?;
-        return attach_audit_event_id(result, audit_event_id);
-    }
+        ))
+    } else {
+        execute_command(&cli, &runtime).await
+    };
 
+    if let Some(metadata) = audit_metadata {
+        let id = record_command_audit(&runtime, &metadata, &result).await?;
+        return result.map_err(|error| error.with_audit_event_id(id));
+    }
+    result
+}
+
+// Keep early returns and `?` inside the command's audit boundary.
+async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayError> {
     // Never delay an operator stop behind broker I/O or a backlog scan.
     if !matches!(cli.command, Command::KillSwitch { .. }) {
         runtime.recover_orders().await?;
     }
-    let result = match &cli.command {
+    match &cli.command {
         Command::State { command } => commands::state::run(command, cli.json).await,
         Command::CompatProbe {
             endpoint,
@@ -1230,14 +1238,7 @@ pub async fn run(cli: Cli) -> Result<(), crate::internal::domain::GatewayError> 
             payload_json,
             cli.json,
         ),
-    };
-
-    if let Some(metadata) = audit_metadata {
-        let audit_event_id = record_command_audit(&runtime, &metadata, &result).await?;
-        return attach_audit_event_id(result, audit_event_id);
     }
-
-    result
 }
 
 #[derive(Clone, Copy)]
@@ -1487,16 +1488,6 @@ async fn record_command_audit(
     let audit_event_id = event.event_id.clone();
     runtime.audit_writer.append(&event).await?;
     Ok(audit_event_id)
-}
-
-fn attach_audit_event_id(
-    result: Result<(), GatewayError>,
-    audit_event_id: crate::internal::domain::AuditEventId,
-) -> Result<(), GatewayError> {
-    match result {
-        Ok(()) => Ok(()),
-        Err(error) => Err(error.with_audit_event_id(audit_event_id)),
-    }
 }
 
 const fn audit_result_status_for_error(error: &GatewayError) -> AuditResultStatus {

@@ -248,7 +248,7 @@ async fn cli_paper_client_portal_submit_cancel_and_replay_use_real_selected_writ
         "client-portal".to_string(),
     ];
     for _ in 0..2 {
-        let output = run_paper_cli(&config_path, secret, submit_args.clone()).await?;
+        let output = run_configured_cli(&config_path, secret, submit_args.clone()).await?;
         assert!(
             output.status.success(),
             "{}",
@@ -274,7 +274,7 @@ async fn cli_paper_client_portal_submit_cancel_and_replay_use_real_selected_writ
         .map(str::to_string)
         .to_vec()
     };
-    let output = run_paper_cli(&config_path, secret, cancel_args("cli-real-cancel")).await?;
+    let output = run_configured_cli(&config_path, secret, cancel_args("cli-real-cancel")).await?;
     assert!(
         output.status.success(),
         "{}",
@@ -291,11 +291,12 @@ async fn cli_paper_client_portal_submit_cancel_and_replay_use_real_selected_writ
         ibkr_agent_gateway::testing::orders::PaperOrderLifecycleStatus::PendingCancel
     );
     std::fs::write(&config_path, config(false, "DU1234567"))?;
-    let disabled = run_paper_cli(&config_path, secret, cancel_args("cli-disabled-cancel")).await?;
+    let disabled =
+        run_configured_cli(&config_path, secret, cancel_args("cli-disabled-cancel")).await?;
     assert!(!disabled.status.success());
     assert!(String::from_utf8_lossy(&disabled.stderr).contains("PAPER_TRADING_DISABLED"));
     std::fs::write(&config_path, config(true, "DU9999999"))?;
-    let denied = run_paper_cli(&config_path, secret, cancel_args("cli-other-cancel")).await?;
+    let denied = run_configured_cli(&config_path, secret, cancel_args("cli-other-cancel")).await?;
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("PAPER_TRADING_DISABLED"));
     assert_eq!(server.received_requests().await.ok_or("requests")?.len(), 2);
@@ -303,7 +304,55 @@ async fn cli_paper_client_portal_submit_cancel_and_replay_use_real_selected_writ
     Ok(())
 }
 
-async fn run_paper_cli(
+#[tokio::test]
+async fn early_cli_errors_are_audited_once_and_correlated_with_the_response()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = std::env::temp_dir().join(format!("ibkr-cli-audit-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory)?;
+    let config = directory.join("config.yaml");
+    let secret = "local-test-key-for-cli-audit-errors-0001";
+    std::fs::write(
+        &config,
+        format!(
+            "broker:\n  backend: fake\nauth:\n  enabled_scopes: [ibkr:orders:live:submit, ibkr:orders:paper:submit, ibkr:audit:read]\naudit:\n  sqlite_path: {}\n  hmac_secret_env: IBKR_PAPER_CLI_TEST_SECRET\n",
+            directory.join("audit.db").display()
+        ),
+    )?;
+    let mut errors = Vec::new();
+    for (args, code) in [
+        (
+            "approvals create --account DU1234567 --preview-id unused --live-submit",
+            "LIVE_TRADING_DISABLED",
+        ),
+        (
+            "orders submit --account DU1234567 --approval-id unused --idempotency-key example --enable-paper --paper-broker client-portal",
+            "CONFIG_INVALID",
+        ),
+        ("accounts list", "AUTH_MISSING_SCOPE"),
+    ] {
+        let args = args.split_whitespace().map(str::to_owned).collect();
+        let output = run_configured_cli(&config, secret, args).await?;
+        assert!(!output.status.success());
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(error["code"], code, "{error}");
+        assert!(error["audit_event_id"].is_string(), "{error}");
+        errors.push(error);
+    }
+    let tail = run_configured_cli(&config, secret, vec!["audit".into(), "tail".into()]).await?;
+    assert!(tail.status.success());
+    assert!(!String::from_utf8_lossy(&tail.stdout).contains("DU1234567"));
+    let audit: serde_json::Value = serde_json::from_slice(&tail.stdout)?;
+    let events = audit["events"].as_array().ok_or("missing events")?;
+    assert_eq!(events.len(), errors.len());
+    for (record, error) in events.iter().zip(errors.iter().rev()) {
+        assert_eq!(record["event"]["event_id"], error["audit_event_id"]);
+        assert_eq!(record["event"]["error_code"], error["code"]);
+    }
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+async fn run_configured_cli(
     config: &std::path::Path,
     secret: &str,
     args: Vec<String>,
