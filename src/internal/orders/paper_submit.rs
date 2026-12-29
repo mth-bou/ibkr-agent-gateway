@@ -71,6 +71,14 @@ pub async fn submit_paper_order(
         "A matching approved preview is required",
         "Approve the preview before paper submit",
     )?;
+    if request.order.expires_at <= now {
+        return Err(GatewayError::new(
+            ErrorCode::PaperApprovalRequired,
+            "Paper submit cannot use an expired preview",
+            false,
+            Some("Create and approve a fresh paper preview".to_string()),
+        ));
+    }
 
     let request_hash = stable_request_hash(
         "paper.submit",
