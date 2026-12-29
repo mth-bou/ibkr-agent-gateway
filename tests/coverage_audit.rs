@@ -59,6 +59,30 @@ fn assert_error<T>(result: Result<T, GatewayError>, code: ErrorCode) {
     assert!(matches!(result, Err(error) if error.code == code));
 }
 
+fn replay_input(input_event: AuditEvent) -> ReplayCase {
+    ReplayCase {
+        case_id: "audit-fixture".into(),
+        input_event,
+        expected_decision: AuditDecision::Allow,
+        expected_output_shape: "decision::allow".into(),
+        secret_scan_expectation: SecretScanExpectation::Pass,
+    }
+}
+
+fn assert_unsafe_for_replay_and_export(input: AuditEvent) {
+    assert_error(
+        replay_case(&replay_input(input.clone())),
+        ErrorCode::OutputUnsafe,
+    );
+    let tail = AuditTail {
+        events: vec![AuditTailRecord {
+            sequence_id: 1,
+            event: input,
+        }],
+    };
+    assert_error(export_audit_tail_jsonl(&tail, 1), ErrorCode::OutputUnsafe);
+}
+
 #[test]
 fn audit_event_names_are_stable_for_every_workflow_kind() -> TestResult {
     use AuditEventType::*;
@@ -106,13 +130,7 @@ async fn recorder_export_and_replay_preserve_redacted_decisions() -> TestResult 
     assert!(exported.payload_jsonl.ends_with('\n'));
     let record: AuditTailRecord = serde_json::from_str(exported.payload_jsonl.trim())?;
     assert_eq!(record.event.event_id, event.event_id);
-    let mut case = ReplayCase {
-        case_id: "safe-fixture".into(),
-        input_event: event,
-        expected_decision: AuditDecision::Allow,
-        expected_output_shape: "decision::allow".into(),
-        secret_scan_expectation: SecretScanExpectation::Pass,
-    };
+    let mut case = replay_input(event);
     assert!(replay_case(&case)?.matched);
     case.expected_decision = AuditDecision::Deny;
     assert!(!replay_case(&case)?.matched);
@@ -127,10 +145,51 @@ async fn recorder_export_and_replay_preserve_redacted_decisions() -> TestResult 
     Ok(())
 }
 
+#[tokio::test]
+async fn replay_and_export_require_sensitive_fields_to_be_redacted() -> TestResult {
+    let (writer, _) = database().await?;
+    let mut input = event();
+    input
+        .metadata
+        .insert("nested".into(), json!([{"X-Api-Key": "fixture-only"}]));
+    assert_unsafe_for_replay_and_export(input.clone());
+
+    input
+        .metadata
+        .insert("refresh_token".into(), json!("fixture-only"));
+    writer.append(&input).await?;
+    let exported = writer.export_jsonl(AuditTailRequest::new(1)).await?;
+    assert!(!exported.payload_jsonl.contains("fixture-only"));
+    let record: AuditTailRecord = serde_json::from_str(exported.payload_jsonl.trim())?;
+    assert_eq!(
+        record.event.metadata["nested"][0]["X-Api-Key"],
+        "[REDACTED]"
+    );
+    assert_eq!(record.event.metadata["refresh_token"], "[REDACTED]");
+    assert_eq!(record.event.redactions.len(), 2);
+    assert!(replay_case(&replay_input(record.event))?.matched);
+    Ok(())
+}
+
 #[test]
 fn replay_and_export_refuse_secret_like_content_even_in_noncredential_fields() -> TestResult {
+    let mut invalid_timestamp = event();
+    invalid_timestamp.timestamp = OffsetDateTime::UNIX_EPOCH.replace_year(-1)?;
+    assert_unsafe_for_replay_and_export(invalid_timestamp);
+    let mut unsafe_tool = event();
+    unsafe_tool.tool_name = Some("Basic fixture-only".into());
+    assert_unsafe_for_replay_and_export(unsafe_tool);
+    let mut unsafe_case = replay_input(event());
+    unsafe_case.case_id = "Bearer fixture-only".into();
+    assert_error(replay_case(&unsafe_case), ErrorCode::OutputUnsafe);
     for marker in [
         "Bearer fixture-only",
+        "Basic fixture-only",
+        "ACCESS_TOKEN=fixture",
+        "Authorization: fixture",
+        "Password: fixture",
+        "api_key=fixture",
+        "/Users/fixture",
         "client_secret",
         "cookie=fixture",
         "refresh_token",
@@ -140,21 +199,7 @@ fn replay_and_export_refuse_secret_like_content_even_in_noncredential_fields() -
     ] {
         let mut input = event();
         input.metadata.insert("description".into(), json!(marker));
-        let case = ReplayCase {
-            case_id: "unsafe".into(),
-            input_event: input.clone(),
-            expected_decision: AuditDecision::Allow,
-            expected_output_shape: "decision::allow".into(),
-            secret_scan_expectation: SecretScanExpectation::Pass,
-        };
-        assert_error(replay_case(&case), ErrorCode::OutputUnsafe);
-        let tail = AuditTail {
-            events: vec![AuditTailRecord {
-                sequence_id: 1,
-                event: input,
-            }],
-        };
-        assert_error(export_audit_tail_jsonl(&tail, 1), ErrorCode::OutputUnsafe);
+        assert_unsafe_for_replay_and_export(input);
     }
     let a = AuditHmacKey::new(vec![1; 32])?;
     assert_ne!(a, AuditHmacKey::new(vec![1; 33])?);

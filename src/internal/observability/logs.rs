@@ -1,6 +1,6 @@
 //! Secret-safe structured log helpers.
 
-use crate::internal::audit::is_sensitive_field_name;
+use crate::internal::audit::{is_sensitive_field_name, redaction::contains_secret_material};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -30,22 +30,11 @@ pub fn sanitize_log_fields(fields: BTreeMap<String, String>) -> BTreeMap<String,
     fields
         .into_iter()
         .map(|(key, value)| {
-            if is_sensitive_field_name(&key) || is_secret_like_value(&value) {
+            if is_sensitive_field_name(&key) || contains_secret_material(&value) {
                 (key, "[REDACTED]".to_string())
             } else {
                 (key, value)
             }
         })
         .collect()
-}
-
-fn is_secret_like_value(value: &str) -> bool {
-    let lowered = value.to_ascii_lowercase();
-    lowered.contains("bearer ")
-        || lowered.contains("cookie=")
-        || lowered.contains("client_secret")
-        || lowered.contains("refresh_token")
-        || lowered.contains("password=")
-        || lowered.contains("/home/")
-        || lowered.contains("\\users\\")
 }

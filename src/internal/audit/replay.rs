@@ -1,5 +1,6 @@
 //! Replay fixture models for CI-safe audit regression checks.
 
+use super::redaction::{contains_secret_material, contains_unsafe_event};
 use super::{AuditDecision, AuditEvent};
 use crate::internal::domain::{ErrorCode, GatewayError};
 use serde::{Deserialize, Serialize};
@@ -63,7 +64,8 @@ fn output_shape_for_event(event: &AuditEvent) -> String {
 }
 
 fn assert_replay_secret_safe(case: &ReplayCase) -> Result<(), GatewayError> {
-    let rendered = serde_json::to_string(case).map_err(|_| {
+    // Keep rejecting unserializable fixtures without retaining a second copy.
+    serde_json::to_writer(std::io::sink(), case).map_err(|_| {
         GatewayError::new(
             ErrorCode::OutputUnsafe,
             "Failed to serialize replay fixture",
@@ -71,26 +73,16 @@ fn assert_replay_secret_safe(case: &ReplayCase) -> Result<(), GatewayError> {
             Some("Inspect replay fixture serialization".to_string()),
         )
     })?;
-    let lowered = rendered.to_ascii_lowercase();
-
-    for marker in [
-        "bearer ",
-        "client_secret",
-        "cookie=",
-        "refresh_token",
-        "password=",
-        "/home/",
-        "\\users\\",
-    ] {
-        if lowered.contains(marker) {
-            return Err(GatewayError::new(
-                ErrorCode::OutputUnsafe,
-                "Replay fixture contains secret-like material",
-                false,
-                Some("Use redacted audit fixtures only".to_string()),
-            ));
-        }
+    if contains_unsafe_event(&case.input_event)
+        || contains_secret_material(&case.case_id)
+        || contains_secret_material(&case.expected_output_shape)
+    {
+        return Err(GatewayError::new(
+            ErrorCode::OutputUnsafe,
+            "Replay fixture contains secret-like material",
+            false,
+            Some("Use redacted audit fixtures only".to_string()),
+        ));
     }
-
     Ok(())
 }

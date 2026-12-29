@@ -1,6 +1,6 @@
 //! Redaction and HMAC-SHA256 helpers.
 
-use super::event::RedactionRecord;
+use super::event::{AuditEvent, RedactionRecord};
 use crate::internal::encoding::bytes_to_lower_hex;
 use hmac::{Hmac, Mac};
 use serde_json::Value;
@@ -9,17 +9,13 @@ use std::collections::BTreeMap;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Sensitive field names that must not be stored raw.
+/// Normalized substrings. For example, `token` covers both `access_token`
+/// and `refreshToken`. Normalize each incoming key only once.
 pub const SENSITIVE_FIELD_NAMES: &[&str] = &[
     "token",
-    "access_token",
-    "api_key",
     "apikey",
-    "private_key",
-    "client_secret",
-    "refresh_token",
+    "privatekey",
     "cookie",
-    "set-cookie",
     "authorization",
     "password",
     "credential",
@@ -51,14 +47,9 @@ pub fn is_sensitive_field_name(name: &str) -> bool {
         .filter(char::is_ascii_alphanumeric)
         .map(|character| character.to_ascii_lowercase())
         .collect();
-    SENSITIVE_FIELD_NAMES.iter().any(|sensitive| {
-        let needle: String = sensitive
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .map(|character| character.to_ascii_lowercase())
-            .collect();
-        normalized.contains(&needle)
-    })
+    SENSITIVE_FIELD_NAMES
+        .iter()
+        .any(|needle| normalized.contains(needle))
 }
 
 /// Scrubs an audit metadata map by name and returns the scrubbed map plus a
@@ -67,22 +58,18 @@ pub fn is_sensitive_field_name(name: &str) -> bool {
 /// shape stability while never seeing the raw value.
 #[must_use]
 pub fn scrub_audit_metadata(
-    metadata: BTreeMap<String, Value>,
+    mut metadata: BTreeMap<String, Value>,
 ) -> (BTreeMap<String, Value>, Vec<RedactionRecord>) {
     let mut redactions = Vec::new();
-    let scrubbed = metadata
-        .into_iter()
-        .map(|(key, mut value)| {
-            scrub_value(
-                &mut value,
-                &format!("metadata.{key}"),
-                is_sensitive_field_name(&key),
-                &mut redactions,
-            );
-            (key, value)
-        })
-        .collect();
-    (scrubbed, redactions)
+    for (key, value) in &mut metadata {
+        scrub_value(
+            value,
+            &format!("metadata.{key}"),
+            is_sensitive_field_name(key),
+            &mut redactions,
+        );
+    }
+    (metadata, redactions)
 }
 
 /// Scrubs nested JSON at an output or persistence boundary while preserving safe identifiers.
@@ -103,14 +90,20 @@ pub fn scrub_text(value: &str) -> String {
     }
 }
 
-fn contains_sensitive_value(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
+pub(crate) fn contains_sensitive_value(value: &str) -> bool {
+    contains_credential_or_path(&value.to_ascii_lowercase())
+}
+
+fn contains_credential_or_path(lower: &str) -> bool {
     [
         "bearer ",
         "basic ",
         "password=",
         "password:",
         "access_token=",
+        "api_key=",
+        "api-key=",
+        "apikey=",
         "refresh_token=",
         "client_secret=",
         "cookie=",
@@ -123,14 +116,71 @@ fn contains_sensitive_value(value: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
+/// Keep the conservative marker-only checks used for exported text and diagnostics.
+pub(crate) fn contains_secret_material(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.contains("client_secret")
+        || lower.contains("refresh_token")
+        || contains_credential_or_path(&lower)
+}
+
+/// Inspect untrusted event data separately from its redaction trail. A label
+/// like `metadata.client_secret` is expected in the trail even after scrubbing.
+pub(super) fn contains_unsafe_event(event: &AuditEvent) -> bool {
+    let attributes = [
+        Some(event.user_id.as_str()),
+        event.account_id_hash.as_ref().map(|hash| hash.as_str()),
+        event.tool_name.as_deref(),
+        event.input_hash.as_deref(),
+        event.output_hash.as_deref(),
+    ];
+    attributes
+        .into_iter()
+        .flatten()
+        .any(contains_secret_material)
+        || event
+            .scopes
+            .iter()
+            .any(|scope| contains_secret_material(scope))
+        || event.redactions.iter().any(|entry| {
+            contains_sensitive_value(&entry.field_path) || contains_secret_material(&entry.reason)
+        })
+        || event
+            .metadata
+            .iter()
+            .any(|(key, value)| sensitive_entry(key, value, true))
+}
+
+fn sensitive_entry(key: &str, value: &Value, allow_redacted: bool) -> bool {
+    if contains_sensitive_value(key) {
+        return true;
+    }
+    if is_sensitive_field_name(key) {
+        return !allow_redacted || value != "[REDACTED]";
+    }
+    sensitive_json(value, allow_redacted)
+}
+
+fn sensitive_json(value: &Value, allow_redacted: bool) -> bool {
+    match value {
+        Value::Object(entries) => entries
+            .iter()
+            .any(|(key, value)| sensitive_entry(key, value, allow_redacted)),
+        Value::Array(values) => values
+            .iter()
+            .any(|value| sensitive_json(value, allow_redacted)),
+        Value::String(text) => contains_secret_material(text),
+        _ => false,
+    }
+}
+
 fn scrub_value(
     value: &mut Value,
     path: &str,
     sensitive_name: bool,
     redactions: &mut Vec<RedactionRecord>,
 ) {
-    let sensitive_value = value.as_str().is_some_and(contains_sensitive_value);
-    if sensitive_name || sensitive_value {
+    if sensitive_name || value.as_str().is_some_and(contains_sensitive_value) {
         *value = Value::String("[REDACTED]".to_string());
         redactions.push(RedactionRecord {
             field_path: path.to_string(),

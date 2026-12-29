@@ -22,6 +22,25 @@ fn structured_logs_redact_tokens_cookies_and_local_paths() {
 }
 
 #[test]
+fn logs_and_metrics_apply_the_same_secret_value_policy() {
+    for value in [
+        "Basic fixture-only",
+        "ACCESS_TOKEN=fixture",
+        "Authorization: fixture",
+        "Password: fixture",
+        "api_key=fixture",
+        "/Users/fixture",
+        "client_secret",
+        "refresh_token",
+    ] {
+        let fields = BTreeMap::from([("detail".to_owned(), value.to_owned())]);
+        let event = StructuredLogEvent::new("broker_request", fields.clone());
+        assert_eq!(event.fields["detail"], "[REDACTED]");
+        assert!(MetricEvent::new("ibkr_tool_latency_ms", fields, 42.0).is_err());
+    }
+}
+
+#[test]
 fn metric_labels_reject_account_ids_and_tokens() {
     let labels = BTreeMap::from([
         ("tool".to_string(), "ibkr_orders_list".to_string()),

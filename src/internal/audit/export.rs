@@ -2,7 +2,7 @@
 
 use super::{
     query::{AuditTail, AuditTailRecord},
-    redaction::sha256_hex,
+    redaction::{contains_unsafe_event, sha256_hex},
 };
 use crate::internal::domain::{AuditEventId, ErrorCode, GatewayError};
 use serde::{Deserialize, Serialize};
@@ -69,6 +69,14 @@ pub fn export_audit_tail_jsonl(
 fn render_jsonl(records: &[AuditTailRecord]) -> Result<String, GatewayError> {
     let mut output = String::with_capacity(records.len().saturating_mul(256));
     for record in records {
+        if contains_unsafe_event(&record.event) {
+            return Err(GatewayError::new(
+                ErrorCode::OutputUnsafe,
+                "Audit export contains secret-like material",
+                false,
+                Some("Redact audit payloads before export".to_string()),
+            ));
+        }
         let line = serde_json::to_string(record).map_err(|_| {
             GatewayError::new(
                 ErrorCode::OutputUnsafe,
@@ -77,32 +85,8 @@ fn render_jsonl(records: &[AuditTailRecord]) -> Result<String, GatewayError> {
                 Some("Inspect audit export serialization".to_string()),
             )
         })?;
-        assert_secret_safe_line(&line)?;
         output.push_str(&line);
         output.push('\n');
     }
     Ok(output)
-}
-
-fn assert_secret_safe_line(line: &str) -> Result<(), GatewayError> {
-    let lowered = line.to_ascii_lowercase();
-    for marker in [
-        "bearer ",
-        "client_secret",
-        "cookie=",
-        "refresh_token",
-        "password=",
-        "/home/",
-        "\\users\\",
-    ] {
-        if lowered.contains(marker) {
-            return Err(GatewayError::new(
-                ErrorCode::OutputUnsafe,
-                "Audit export contains secret-like material",
-                false,
-                Some("Redact audit payloads before export".to_string()),
-            ));
-        }
-    }
-    Ok(())
 }
