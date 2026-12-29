@@ -423,3 +423,37 @@ fn invalid_transport_flags_leave_the_durable_live_switch_closed() -> TestResult 
     );
     Ok(())
 }
+
+#[test]
+fn oversized_input_closes_stdio_before_following_commands_can_run() -> TestResult {
+    use std::{fs::File, io::Write, process::Stdio};
+    let profile = Profile::new()?;
+    let path = profile.dir.join("frames");
+    let mut frames = File::create(&path)?;
+    frames.write_all(&vec![b' '; 1024 * 1024 + 1])?;
+    writeln!(
+        frames,
+        "\n{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ibkr_health"}})
+    )?;
+    drop(frames);
+    let output = profile
+        .command()
+        .args(["mcp", "serve", "--transport", "stdio"])
+        .stdin(Stdio::from(File::open(path)?))
+        .output()?;
+    assert_eq!(output.status.code(), Some(7));
+    assert!(output.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&output.stderr)?;
+    assert_eq!(error["code"], "CONFIG_INVALID");
+    assert!(
+        error["message"]
+            .as_str()
+            .ok_or("message")?
+            .contains("maximum size")
+    );
+    let events = profile.tail()?.events;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event.tool_name.as_deref(), Some("ibkr_mcp_serve"));
+    Ok(())
+}

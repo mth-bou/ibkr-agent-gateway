@@ -624,40 +624,35 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; MAX_BODY + 1]))
             .mount(&server)
             .await;
-        assert!(
-            body(Client::new().get(server.uri()).send().await?)
-                .await
-                .is_err()
+        let client = probe_client().https_only(false).build()?;
+        assert!(body(client.get(server.uri()).send().await?).await.is_err());
+        let oversized = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            MAX_BODY + 1,
+            "x".repeat(MAX_BODY + 1)
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let task = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await?;
-            if socket.read(&mut [0; 4096]).await? == 0 {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
-            }
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-                )
-                .await?;
-            socket
-                .write_all(format!("{:x}\r\n", MAX_BODY + 1).as_bytes())
-                .await?;
-            socket.write_all(&vec![b'x'; MAX_BODY + 1]).await?;
-            socket.write_all(b"\r\n0\r\n\r\n").await?;
-            Ok::<_, std::io::Error>(())
-        });
-        let response = Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(3))
-            .build()?
-            .get(format!("http://{address}"))
-            .send()
-            .await?;
-        assert!(response.content_length().is_none());
-        assert!(body(response).await.is_err());
-        task.await??;
+        let truncated =
+            "HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: close\r\n\r\nprivate-value";
+        for (frame, message) in [
+            (oversized, "size limit"),
+            (truncated.to_string(), "Unable to read"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let task = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await?;
+                assert_ne!(socket.read(&mut [0; 4096]).await?, 0);
+                socket.write_all(frame.as_bytes()).await
+            });
+            let response = client.get(format!("http://{address}")).send().await?;
+            let error = body(response)
+                .await
+                .err()
+                .ok_or("invalid probe response accepted")?;
+            task.await??;
+            assert!(error.message.contains(message), "{}", error.message);
+            assert!(!error.message.contains("private-value"));
+        }
         Ok(())
     }
 
