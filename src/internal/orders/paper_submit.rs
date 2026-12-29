@@ -39,27 +39,7 @@ pub async fn submit_paper_order(
     writer: &dyn PaperOrderWriter,
     idempotency_store: &mut IdempotencyStore,
 ) -> Result<PaperSubmitResult, GatewayError> {
-    if !request.paper_config.enabled {
-        return Err(GatewayError::new(
-            ErrorCode::PaperTradingDisabled,
-            "Paper trading is disabled",
-            false,
-            Some("Enable paper trading explicitly".to_string()),
-        ));
-    }
-
-    if !request
-        .paper_config
-        .allowed_accounts
-        .contains(&request.order.account_id)
-    {
-        return Err(GatewayError::new(
-            ErrorCode::PaperTradingDisabled,
-            "Account is not in the paper trading allowlist",
-            false,
-            Some("Use an allowlisted paper account".to_string()),
-        ));
-    }
+    super::approval_gate::validate_paper_account(&request.paper_config, &request.order.account_id)?;
 
     let now = OffsetDateTime::now_utc();
     super::approval_gate::validate_approved_preview(

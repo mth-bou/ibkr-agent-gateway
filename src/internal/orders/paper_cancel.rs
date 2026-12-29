@@ -36,27 +36,7 @@ pub async fn cancel_paper_order(
     writer: &dyn PaperOrderWriter,
     idempotency_store: &mut IdempotencyStore,
 ) -> Result<PaperCancelResult, GatewayError> {
-    if !request.paper_config.enabled {
-        return Err(GatewayError::new(
-            ErrorCode::PaperTradingDisabled,
-            "Paper trading is disabled",
-            false,
-            Some("Enable paper trading explicitly".to_string()),
-        ));
-    }
-
-    if !request
-        .paper_config
-        .allowed_accounts
-        .contains(&request.account_id)
-    {
-        return Err(GatewayError::new(
-            ErrorCode::PaperTradingDisabled,
-            "Account is not in the paper trading allowlist",
-            false,
-            Some("Use an allowlisted paper account".to_string()),
-        ));
-    }
+    super::approval_gate::validate_paper_account(&request.paper_config, &request.account_id)?;
 
     let request_hash = stable_request_hash(
         "paper.cancel",

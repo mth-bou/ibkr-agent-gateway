@@ -5,7 +5,7 @@ use super::{
 };
 use crate::internal::config::PaperTradingConfig;
 use crate::internal::domain::{
-    ErrorCode, GatewayError, OrderGroupLifecycle, OrderGroupStatus, ValidatedOrderGroup,
+    GatewayError, OrderGroupLifecycle, OrderGroupStatus, ValidatedOrderGroup,
 };
 
 /// Paper group submit request.
@@ -25,26 +25,7 @@ pub async fn submit_paper_group_order(
     writer: &dyn PaperOrderGroupWriter,
     idempotency_store: &mut IdempotencyStore,
 ) -> Result<OrderGroupLifecycle, GatewayError> {
-    if !request.paper_config.enabled {
-        return Err(GatewayError::new(
-            ErrorCode::PaperTradingDisabled,
-            "Paper group trading is disabled",
-            false,
-            Some("Enable paper trading explicitly".to_string()),
-        ));
-    }
-    if !request
-        .paper_config
-        .allowed_accounts
-        .contains(&request.group.account_id)
-    {
-        return Err(GatewayError::new(
-            ErrorCode::PaperTradingDisabled,
-            "Account is not in the paper trading allowlist",
-            false,
-            Some("Use an allowlisted paper account".to_string()),
-        ));
-    }
+    super::approval_gate::validate_paper_account(&request.paper_config, &request.group.account_id)?;
     let request_hash = stable_request_hash("paper.group.submit", &request.group)?;
     if let Some(result) =
         idempotency_store.begin_or_replay(request.idempotency_key.clone(), request_hash)?
