@@ -343,3 +343,83 @@ fn invalid_safety_settings_stop_before_audit_startup() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn stdio_invalid_requests_and_forbidden_writes_cannot_change_the_next_reply() -> TestResult {
+    use std::{io::Write, process::Stdio};
+    let profile = Profile::new()?;
+    let mut child = profile
+        .command()
+        .args(["mcp", "serve", "--transport", "stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or("stdin")?;
+    for request in [
+        json!([]),
+        json!({"jsonrpc":"2.0","id":2}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":[]}),
+        json!({"jsonrpc":"2.0","id":4,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ibkr_order_submit"}}),
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"ping"}),
+    ] {
+        writeln!(input, "{request}")?;
+    }
+    drop(input);
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    let replies = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(replies.len(), 6);
+    for (reply, code) in replies.iter().zip([-32600, -32600, -32600, -32602, -32602]) {
+        assert_eq!(reply["error"]["code"], code);
+    }
+    assert_eq!(replies[5]["id"], 6);
+    assert_eq!(replies[5]["result"], json!({}));
+    let tail = profile.tail()?;
+    let refusal = tail
+        .events
+        .iter()
+        .find(|row| row.event.error_code == Some(ErrorCode::ReadonlyWriteForbidden))
+        .ok_or("missing refusal")?;
+    assert_eq!(
+        refusal.event.tool_name.as_deref(),
+        Some("ibkr_order_submit")
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_transport_flags_leave_the_durable_live_switch_closed() -> TestResult {
+    let profile = Profile::new()?;
+    for (args, code) in [
+        (
+            &["--transport", "stdio", "--open-live-kill-switch"][..],
+            ErrorCode::ConfigInvalid,
+        ),
+        (
+            &["--transport", "http", "--enable-remote-mcp"],
+            ErrorCode::ConfigRemoteMcpForbidden,
+        ),
+        (
+            &["--transport", "stdio", "--live-broker", "client-portal"],
+            ErrorCode::ConfigInvalid,
+        ),
+        (
+            &["--transport", "stdio", "--paper-broker", "client-portal"],
+            ErrorCode::ConfigInvalid,
+        ),
+    ] {
+        let mut command = vec!["mcp", "serve"];
+        command.extend_from_slice(args);
+        profile.run(&command, Some(code))?;
+    }
+    assert_eq!(
+        profile.run(&["kill-switch", "status"], None)?["state"],
+        "closed"
+    );
+    Ok(())
+}
