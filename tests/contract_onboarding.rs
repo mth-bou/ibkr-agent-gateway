@@ -197,6 +197,7 @@ fn local_profiles_select_scopes_and_writers_without_enabling_live_trading() -> T
     let mut keys = std::collections::BTreeSet::new();
     for (profile, backend) in [
         ("research", "fake"),
+        ("research", "client-portal"),
         ("paper", "fake"),
         ("paper", "client-portal"),
         ("live", "client-portal"),
@@ -255,6 +256,17 @@ fn local_profiles_select_scopes_and_writers_without_enabling_live_trading() -> T
             assert_eq!(report["stdio_tools"], tools.len());
         }
         assert!(tools.iter().any(|tool| tool == "ibkr_order_preview"));
+        for line in include_str!("../docs/agent-analytics.md")
+            .lines()
+            .filter(|line| line.starts_with("{\"name\":"))
+        {
+            let example: Value = serde_json::from_str(line)?;
+            let name = example["name"].as_str().ok_or("example name")?;
+            assert!(
+                tools.iter().any(|tool| tool == name),
+                "{backend} {profile}: {name}"
+            );
+        }
         assert!(!tools.iter().any(|tool| tool == "ibkr_limits_status"));
         for tool in ["ibkr_pnl_daily", "ibkr_pnl_realtime", "ibkr_orders_history"] {
             assert_eq!(
