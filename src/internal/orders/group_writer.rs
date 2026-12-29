@@ -1,7 +1,10 @@
 //! Group order writer boundaries.
 
 use super::{IdempotencyKey, LiveOrderWriter};
-use crate::internal::domain::{BrokerOrderId, ErrorCode, GatewayError, ValidatedOrderGroup};
+use crate::internal::domain::{
+    BrokerOrderId, ErrorCode, GatewayError, OrderGroupLifecycle, OrderGroupStatus,
+    ValidatedOrderGroup,
+};
 use async_trait::async_trait;
 
 /// Receipt returned by a grouped order writer.
@@ -9,6 +12,34 @@ use async_trait::async_trait;
 pub struct GroupSubmitReceipt {
     /// Broker order ids, one per bracket leg.
     pub broker_order_ids: Vec<BrokerOrderId>,
+}
+
+impl GroupSubmitReceipt {
+    pub(super) fn into_lifecycle(
+        self,
+        group: ValidatedOrderGroup,
+    ) -> Result<OrderGroupLifecycle, GatewayError> {
+        let ids = &self.broker_order_ids;
+        if ids.len() != 3
+            || ids
+                .iter()
+                .enumerate()
+                .any(|(index, id)| id.as_str().trim().is_empty() || ids[..index].contains(id))
+        {
+            return Err(GatewayError::new(
+                ErrorCode::BrokerResponseInvalid,
+                "Bracket receipt requires three distinct broker order ids",
+                false,
+                Some("Reconcile all three legs before retrying".into()),
+            ));
+        }
+        Ok(OrderGroupLifecycle {
+            group_id: group.group_id,
+            account_id: group.account_id,
+            broker_order_ids: self.broker_order_ids,
+            status: OrderGroupStatus::Submitted,
+        })
+    }
 }
 
 /// Paper group writer boundary.

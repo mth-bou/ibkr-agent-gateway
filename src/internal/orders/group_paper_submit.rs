@@ -4,9 +4,7 @@ use super::{
     IdempotencyKey, IdempotencyStore, PaperOrderGroupWriter, idempotency::stable_request_hash,
 };
 use crate::internal::config::PaperTradingConfig;
-use crate::internal::domain::{
-    GatewayError, OrderGroupLifecycle, OrderGroupStatus, ValidatedOrderGroup,
-};
+use crate::internal::domain::{GatewayError, OrderGroupLifecycle, ValidatedOrderGroup};
 
 /// Paper group submit request.
 #[derive(Clone, Debug)]
@@ -35,12 +33,7 @@ pub async fn submit_paper_group_order(
     let receipt = writer
         .submit_paper_group(&request.group, &request.idempotency_key)
         .await?;
-    let result = OrderGroupLifecycle {
-        group_id: request.group.group_id,
-        account_id: request.group.account_id,
-        broker_order_ids: receipt.broker_order_ids,
-        status: OrderGroupStatus::Submitted,
-    };
+    let result = receipt.into_lifecycle(request.group)?;
     idempotency_store.complete(&request.idempotency_key, &result)?;
     Ok(result)
 }
