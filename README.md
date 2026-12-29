@@ -36,7 +36,8 @@ ibkr-agent doctor
 The [v0.6.0 release](https://github.com/mth-bou/ibkr-agent-gateway/blob/v0.6.0/docs/getting-started-local.md)
 predates `init`, `doctor` and the embedded demo. To use that version instead,
 run `cargo install --locked ibkr-agent-gateway --version 0.6.0` and check the
-binary with `ibkr-agent health --json`.
+binary with `ibkr-agent health --json`. See [upgrading from v0.6.0](docs/getting-started-local.md#upgrading-from-v060)
+before moving an existing installation to this checkout.
 
 ## Connect an agent
 
@@ -54,8 +55,8 @@ The demo holds **10 shares of AAPL** in account `DU1234567`. Check the same
 data directly from the CLI with `ibkr-agent positions list --account DU1234567 --json`.
 
 Only `doctor` automatically loads `~/.ibkr-agent/gateway.json`. Generated client
-entries pass `--config` explicitly. Other CLI commands use the demo unless
-given `--config`.
+entries pass `--config` explicitly. Other broker commands use the demo unless
+given `--config`. See [troubleshooting](docs/troubleshooting.md) for missing tools.
 
 ## What can I ask?
 

@@ -1,24 +1,28 @@
-# Getting Started Locally
+# Getting started locally
 
 ## First connection
 
-An MCP client runs the gateway as a local process. The client handles model
-selection and provider sign-in. The gateway needs no LLM key or hosted OAuth
-service for stdio. The default profile uses embedded sample data and grants
-portfolio reads without order submission.
+The MCP client handles model selection and provider sign-in. The gateway runs
+as a local process over stdio. The offline demo needs no IBKR account, LLM
+key in the gateway or OAuth service.
 
-Install the current checkout and accept the default choices for an offline demo.
+Use Rust 1.94.1 and Cargo from the root of this checkout. The published
+[v0.6.0 CLI](https://github.com/mth-bou/ibkr-agent-gateway/blob/v0.6.0/docs/getting-started-local.md)
+predates `init`, `doctor` and the embedded sample data. Existing installations
+should follow the [upgrade steps](#upgrading-from-v060) first.
 
 ```bash
 cargo install --locked --path .
-ibkr-agent init
+ibkr-agent init --non-interactive
 ibkr-agent doctor
 ```
 
-Open the matching file in `~/.ibkr-agent/`. Merge its server entry into the
-client settings, then restart or reload the client. Keep other servers intact.
-The executable and configuration paths are absolute. If the executable moves,
-update its path in the client.
+`init` creates a new private directory at `~/.ibkr-agent/`. It refuses to
+overwrite an existing profile. Expect `doctor` to report simulated data,
+an available account and 19 local MCP tools for the default read-only demo.
+
+Open the file for your client in that directory. Merge the gateway entry
+into the existing settings, preserve other servers and reload the client.
 
 | Client | Generated file | Entry to import |
 |--------|----------------|-----------------|
@@ -29,64 +33,74 @@ update its path in the client.
 | Codex | `codex.toml` | `[mcp_servers.ibkr-agent-gateway]` in `config.toml` |
 | Other stdio client | `generic.json` | Executable and argument array |
 
-Try asking the client to list the sample accounts and summarize their
-positions. The default demo profile exposes 19 tools, including
-`ibkr_accounts_list` and `ibkr_positions_list`. The client may request
-permission to call tools. Only share data with an authorized model provider.
+Try these requests. The client may ask for permission to call tools.
+
+| Request | Expected demo result |
+|---------|----------------------|
+| “List the sample accounts and their holdings.” | `DU1234567` holds 10 shares of AAPL. |
+| “How would a 15% drop affect those USD positions?” | A USD 300 loss, excluding cash. |
 
 ## Profiles and diagnostics
 
-`init` prompts on a terminal. With `--non-interactive`, `--json` or redirected
-input it uses defaults for omitted options. It requires a new directory and
-never replaces client settings, gateway configuration or existing keys.
-Use `--client codex` or another client name to generate a single format.
-See [permission profiles](scopes.md#local-profiles),
-[agent analytics examples](agent-analytics.md) and
-[local paper simulation](mcp-local.md#offline-paper-simulation).
+For interactive setup, run `ibkr-agent init` in a terminal. To generate only a
+Codex entry for a separate [research profile](scopes.md#local-profiles), run
 
 ```bash
 ibkr-agent init --directory "$HOME/.ibkr-research" --client codex --profile research --non-interactive
-ibkr-agent --config "$HOME/.ibkr-research/gateway.json" doctor --json
+ibkr-agent --config "$HOME/.ibkr-research/gateway.json" doctor
 ```
 
-`doctor` reads `~/.ibkr-agent/gateway.json` unless given `--config`. If the
-default directory is absent, it checks the embedded demo. An incomplete
-installation fails closed. It verifies the local audit chain, checks the
-session and permitted account access, then reports the expected stdio tool
-count for the generated profile. It may create the SQLite database and append
-an audit event. It does not recover orders, test remote OAuth, authenticate a
-model or place orders. For custom MCP launch flags, inspect that exact
-command with `--describe --json`.
+Use the new `codex.toml` entry in place of the demo entry. Ask for AAPL
+dividends in USD. The sample total is USD 2.50. See the [analytics examples](agent-analytics.md)
+and [offline paper simulation](mcp-local.md#offline-paper-simulation).
 
-Other broker commands require an explicit `--config` to use an installed
-profile. Without it, the CLI runs the embedded demo with local temporary
-SQLite state. Standalone stdio defaults to portfolio reads.
+Only `doctor` looks for `~/.ibkr-agent/gateway.json` automatically. It checks
+the audit chain, session and permitted account access. It can create SQLite
+state and append an event. An absent default directory selects the demo.
+An incomplete profile fails validation. These checks cover the gateway only.
+Confirm that the client can discover and call `ibkr_accounts_list` to test
+the connection from the client.
 
-```bash
-ibkr-agent accounts list --json
-ibkr-agent positions list --account DU1234567 --json
-ibkr-agent mcp serve --transport stdio --describe --json
-```
+Other broker commands default to the demo with temporary SQLite state.
+Pass `--config` explicitly. Generated entries include absolute program
+and configuration paths. Update the entry if either moves.
 
 ## Connect a local broker
 
-Start Client Portal Gateway and sign in manually. Use a separate profile.
+Start Client Portal Gateway and sign in manually. The default API URL is
+`https://localhost:5000/v1/api/`. If necessary, add `--base-url` or
+`--ca-file /absolute/path/ca.pem` to `init` for a [trusted local CA](ibkr-client-portal-gateway.md#troubleshooting).
 
 ```bash
 ibkr-agent init --directory "$HOME/.ibkr-reads" --backend client-portal --profile read-only --non-interactive
-ibkr-agent --config "$HOME/.ibkr-reads/gateway.json" doctor
+config="$HOME/.ibkr-reads/gateway.json"
+ibkr-agent --config "$config" doctor
+ibkr-agent --config "$config" accounts list --json
 ```
 
-The default URL is `https://localhost:5000/v1/api/`. Pass `--base-url` to
-change it and `--ca-file /absolute/path/ca.pem` for a trusted private loopback
-CA. See [TLS and login troubleshooting](ibkr-client-portal-gateway.md).
-Import the new client entry only after checking the selected backend.
+Confirm that the diagnostic identifies Client Portal and that the listed
+accounts match IBKR. Keep the output private. Only then import the client
+entry from `~/.ibkr-reads/` and share data with an authorized provider.
+See [troubleshooting](troubleshooting.md) for missing tools or connection failures.
 
-The Client Portal paper profile requires a DU account via the prompt or
-`--paper-account`. Its generated client uses the broker paper writer.
-The live profile starts disabled with a refusing writer. See
-[paper orders](paper-orders.md) and the [live runbook](live-runbook.md).
+Keep the profile directory private and store a separate backup of `audit.key`.
+[Paper orders](paper-orders.md) and [live trading](live-runbook.md) require
+separate setup. The Client Portal paper profile can send paper orders.
 
-Protect the entire profile directory. Back up the audit key separately from
-the database. See [package operations](package-operations.md),
-[remote OAuth](remote-mcp-oauth.md) and [provider compatibility](provider-compatibility.md).
+## Upgrading from v0.6.0
+
+1. Stop older writers. [Back up the workflow database](package-operations.md)
+   and preserve its original audit key and configuration.
+2. Install this checkout with the command above. Keep the existing profile
+   and database together. Running `init` creates independent state.
+3. Review stdio permissions. Without `--config`, stdio now defaults to
+   portfolio reads. Existing `auth.enabled_scopes` lists retain their grants.
+   Use either that list or `auth.profile`. Transaction history and dividends
+   require `ibkr:transactions:read`.
+4. Run `doctor` with the intended configuration. Check the client's exact
+   [startup flags and visible tools](mcp-local.md#local-stdio) before resuming.
+   The gateway now hides unsupported operations and inactive trading tools.
+5. Recreate [previews without a recorded account mode](order-preview.md#account-mode)
+   before an estimate, approval or new submission. Existing receipts remain
+   readable. Reconcile any uncertain order with the broker before another
+   submission.

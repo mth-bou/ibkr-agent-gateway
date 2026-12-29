@@ -1,60 +1,45 @@
 # Interactive Brokers Client Portal Gateway
 
-Retail Client Portal Gateway authentication is handled outside this project by
-the local Interactive Brokers gateway process.
+[Set up read-only access](getting-started-local.md#connect-a-local-broker)
+after signing in through the local Client Portal Gateway. Broker credentials
+and session cookies stay there. MCP authorization and model sign-in are separate.
 
-The local gateway reports whether the broker session is usable, requires manual
-action, expired, or unavailable. It must not return broker cookies,
-credentials, raw headers, local secret paths, or raw session material to CLI,
-MCP, logs, or audit records.
+## Session states
 
-## Session States
+Check the configured session without sending account data to a model.
 
-Session and keepalive outcomes map into safe statuses:
+```bash
+ibkr-agent --config "$HOME/.ibkr-reads/gateway.json" backend status --json
+```
 
-- `usable`: read-only account discovery may proceed.
-- `manual_action_required`: the user must complete or refresh broker login
-  outside this gateway.
-- `unavailable`: the local Client Portal Gateway cannot be reached.
+| Status | Next step |
+|--------|-----------|
+| `usable` | List accounts and verify the intended account. |
+| `manual_action_required` | Complete or renew the login in Client Portal Gateway. |
+| `unavailable` | Check the process, URL and certificate settings. |
 
-The fake backend covers connected, missing-session, expired-session,
-keepalive-success, and keepalive-expired fixtures so session behavior can be
-validated offline before any live broker session is used.
+If keepalive fails, recheck the session before relying on broker data.
 
-## Contextual Read Endpoints
+## Contextual read endpoints
 
-The contextual read adapter includes fixture-backed and wiremock-covered paths
-for options, greeks, market depth, scanners, news, fundamentals,
-calendar/session, FX, and transfer history. These tests lock the gateway client
-contract only. Interactive Brokers can vary Client Portal Gateway endpoint
-availability and naming by Gateway build and entitlement, so validate every
-contextual read against the exact deployed IBKR Gateway before relying on it in
-production.
+The [tool registry](mcp-local.md#tool-registry) distinguishes supported
+adapters from sample data. For example, Client Portal can request greeks for
+a known option contract. Options-chain discovery, market depth, scanners,
+news, fundamentals and transfer history are available only in the demo.
+Subscriptions and the selected account can further restrict broker results.
 
 ## Troubleshooting
 
-- If `backend status` reports manual action required, complete or refresh the
-  broker login in the Interactive Brokers Client Portal Gateway UI.
-- If keepalive fails, broker-backed read tools must be treated as unavailable
-  until manual login is restored.
-- If the local gateway is unreachable, check that the Client Portal Gateway
-  process is running and that the configured URL is local.
-- HTTPS always verifies the certificate chain and hostname. Keep
-  `broker.allow_insecure_tls_for_localhost: false` and `verify_broker_tls: true`
-  for the sidecar. Omit `with_verify_tls(false)` in SDK clients.
-- For a private CA on `localhost` or a loopback IP, pass `--ca-file` to
-  [init](getting-started-local.md#connect-a-local-broker). The resulting
-  `broker.local_ca_file` takes precedence over `IBKR_CPAPI_LOCAL_CA_FILE` for
-  CLI and MCP reads and writes. The SDK can use the environment variable.
-  Supply a trusted PEM CA bundle of at most 64 KiB.
-  The file replaces public roots for that local broker client only. Use a
-  certificate with a subject alternative name matching the configured host.
-  Loopback calls bypass proxies. HTTP is restricted to loopback.
-- Broker cookies, raw headers, tokens, credential file paths, and raw session
-  material must never appear in CLI, MCP, logs, fixtures, or audit output.
+- Compare the configured host, port and API path with the running gateway.
+  Loopback requests bypass proxies. Plain HTTP is restricted to loopback.
+- HTTPS verifies both the certificate chain and hostname. The certificate
+  must cover the configured host. Keep `broker.allow_insecure_tls_for_localhost`
+  false and the sidecar's `verify_broker_tls` true.
+- For a private CA on loopback HTTPS, use `--ca-file` during setup. Supply
+  a trusted PEM certificate bundle of at most 64 KiB. It replaces the public
+  roots for this broker client only. CLI and MCP prioritize
+  `broker.local_ca_file` over `IBKR_CPAPI_LOCAL_CA_FILE`. The [Rust SDK](public-api.md#gatewayconfig)
+  accepts the environment variable.
 
-For offline checks, run the fake fixture test suite with:
-
-```bash
-cargo test --workspace --features unstable-internal-test-support
-```
+See [connection diagnostics](troubleshooting.md) and [broker qualification](broker-qualification.md)
+for additional checks.
