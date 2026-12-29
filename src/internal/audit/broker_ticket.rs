@@ -1,7 +1,7 @@
 //! Durable complete broker tickets. Reservations survive process termination.
 
 use super::SqliteAuditWriter;
-use super::sqlite::map_audit_error;
+use super::sqlite::AuditContext;
 use crate::internal::domain::{AccountId, BrokerOrderId, ErrorCode, GatewayError, ValidatedOrder};
 use crate::internal::orders::IdempotencyKey;
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ impl SqliteAuditWriter {
         query("INSERT INTO broker_order_tickets (account_hash, broker_order_id, payload_json, state) VALUES (?1, ?2, ?3, ?4)")
             .bind(hash.as_str()).bind(broker_order_id.as_str()).bind(payload)
             .bind(if ready { "ready" } else { "blocked" })
-            .execute(&self.pool).await.map_err(|e| map_audit_error(e, "save broker ticket"))?;
+            .execute(&self.pool).await.audit_context("save broker ticket")?;
         Ok(())
     }
 
@@ -50,11 +50,11 @@ impl SqliteAuditWriter {
         .bind(broker_order_id.as_str())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| map_audit_error(e, "reserve broker ticket"))?
+        .audit_context("reserve broker ticket")?
         .ok_or_else(ticket_unavailable)?;
         let payload: String = row
             .try_get("payload_json")
-            .map_err(|e| map_audit_error(e, "decode broker ticket"))?;
+            .audit_context("decode broker ticket")?;
         let ticket: BrokerOrderTicket =
             serde_json::from_str(&payload).map_err(|_| ticket_unavailable())?;
         if ticket.order.account_id != *account_id {
@@ -74,7 +74,7 @@ impl SqliteAuditWriter {
         let payload = serde_json::to_string(ticket).map_err(|_| ticket_unavailable())?;
         let result = query("UPDATE broker_order_tickets SET payload_json = ?3, state = 'ready' WHERE account_hash = ?1 AND broker_order_id = ?2 AND state = 'modifying'")
             .bind(hash.as_str()).bind(broker_order_id.as_str()).bind(payload)
-            .execute(&self.pool).await.map_err(|e| map_audit_error(e, "complete broker ticket"))?;
+            .execute(&self.pool).await.audit_context("complete broker ticket")?;
         if result.rows_affected() != 1 {
             return Err(ticket_unavailable());
         }
@@ -95,7 +95,7 @@ impl SqliteAuditWriter {
         };
         query("INSERT INTO broker_ticket_cancellations (account_hash, broker_order_id, attempt_id) VALUES (?1,?2,?3)")
             .bind(&cancellation.account_hash).bind(broker_order_id.as_str()).bind(&cancellation.attempt_id)
-            .execute(&self.pool).await.map_err(|e|map_audit_error(e,"reserve cancellation"))?;
+            .execute(&self.pool).await.audit_context("reserve cancellation")?;
         Ok(cancellation)
     }
 
@@ -105,7 +105,7 @@ impl SqliteAuditWriter {
     ) -> Result<(), GatewayError> {
         query("DELETE FROM broker_ticket_cancellations WHERE account_hash=?1 AND broker_order_id=?2 AND attempt_id=?3")
             .bind(cancellation.account_hash).bind(cancellation.broker_order_id.as_str()).bind(cancellation.attempt_id)
-            .execute(&self.pool).await.map_err(|e|map_audit_error(e,"release unsent cancellation"))?;
+            .execute(&self.pool).await.audit_context("release unsent cancellation")?;
         Ok(())
     }
 }

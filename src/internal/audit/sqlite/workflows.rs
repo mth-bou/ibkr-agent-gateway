@@ -1,9 +1,9 @@
 //! Order evidence, writer reservations, replay and atomic completion.
 
 use super::{
-    OrderEvidence, OrderIdempotencyOperation, OrderIdempotencyRecoveryContext,
+    AuditContext, OrderEvidence, OrderIdempotencyOperation, OrderIdempotencyRecoveryContext,
     OrderIdempotencyWorkflow, PendingOrderIdempotencyRecord, SqliteAuditWriter,
-    deserialize_audit_payload, live_status_name, map_audit_error, serialize_audit_payload,
+    deserialize_audit_payload, live_status_name, serialize_audit_payload,
 };
 use crate::internal::approval::ApprovalRecord;
 use crate::internal::audit::sha256_hex;
@@ -37,7 +37,7 @@ impl SqliteAuditWriter {
         .bind(account.as_str())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|err| map_audit_error(err, "inspect order workflow"))?;
+        .audit_context("inspect order workflow")?;
         payload
             .as_deref()
             .map(|value| deserialize_audit_payload(value, "order evidence", "idempotency"))
@@ -58,14 +58,14 @@ impl SqliteAuditWriter {
         .bind(idempotency_key.as_str())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|err| map_audit_error(err, "load order idempotency record"))?;
+        .audit_context("load order idempotency record")?;
 
         let Some(row) = row else {
             return Ok(None);
         };
         let stored_hash = row
             .try_get::<String, _>("request_hash")
-            .map_err(|err| map_audit_error(err, "decode idempotency request_hash"))?;
+            .audit_context("decode idempotency request_hash")?;
         if stored_hash != request_hash {
             return Err(GatewayError::new(
                 ErrorCode::PaperIdempotencyConflict,
@@ -76,7 +76,7 @@ impl SqliteAuditWriter {
         }
         let status = row
             .try_get::<String, _>("status")
-            .map_err(|err| map_audit_error(err, "decode idempotency status"))?;
+            .audit_context("decode idempotency status")?;
         match status.as_str() {
             "submitted" => {}
             "resolved_not_applied" => return Err(retired_key()),
@@ -100,7 +100,7 @@ impl SqliteAuditWriter {
         }
         let payload_json = row
             .try_get::<String, _>("payload_json")
-            .map_err(|err| map_audit_error(err, "decode idempotency payload_json"))?;
+            .audit_context("decode idempotency payload_json")?;
         deserialize_audit_payload(&payload_json, "idempotency result", "idempotency").map(Some)
     }
 
@@ -151,11 +151,11 @@ impl SqliteAuditWriter {
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
-            .map_err(|err| map_audit_error(err, "begin approval reservation"))?;
+            .audit_context("begin approval reservation")?;
         if query("SELECT 1 FROM gateway_controls WHERE control_name = 'restoration_quarantine'")
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|err| map_audit_error(err, "read restoration quarantine"))?
+            .audit_context("read restoration quarantine")?
             .is_some()
         {
             return Err(crate::internal::audit::state_backup::quarantine_error());
@@ -163,19 +163,19 @@ impl SqliteAuditWriter {
         for approval in approvals {
             let row = query("SELECT status, expires_at, account_id_hash FROM approval_records WHERE approval_id = ?1")
                 .bind(approval.approval_id.as_uuid().to_string()).fetch_optional(&mut *tx).await
-                .map_err(|err| map_audit_error(err, "load approval for reservation"))?;
+                .audit_context("load approval for reservation")?;
             let Some(row) = row else {
                 return Err(approval_reservation_error());
             };
             let status: String = row
                 .try_get("status")
-                .map_err(|err| map_audit_error(err, "decode approval status"))?;
+                .audit_context("decode approval status")?;
             let expires_at: i64 = row
                 .try_get("expires_at")
-                .map_err(|err| map_audit_error(err, "decode approval expiry"))?;
+                .audit_context("decode approval expiry")?;
             let account_hash: String = row
                 .try_get("account_id_hash")
-                .map_err(|err| map_audit_error(err, "decode approval account"))?;
+                .audit_context("decode approval account")?;
             if status != "approved"
                 || expires_at <= now
                 || account_hash
@@ -188,7 +188,7 @@ impl SqliteAuditWriter {
             }
             let inserted = query("INSERT OR IGNORE INTO approval_reservations (approval_id, idempotency_key, reserved_at) VALUES (?1, ?2, ?3)")
                 .bind(approval.approval_id.as_uuid().to_string()).bind(idempotency_key.as_str()).bind(now)
-                .execute(&mut *tx).await.map_err(|err| map_audit_error(err, "reserve one-use approval"))?;
+                .execute(&mut *tx).await.audit_context("reserve one-use approval")?;
             if inserted.rows_affected() != 1 {
                 return Err(approval_reservation_error());
             }
@@ -201,7 +201,7 @@ impl SqliteAuditWriter {
         {
             let hash = self.compute_account_id_hash(context.account_id.as_str())?;
             let claim = query("INSERT OR IGNORE INTO live_execution_reservations(account_id_hash,idempotency_key) VALUES (?1,?2)")
-                .bind(hash.as_str()).bind(idempotency_key.as_str()).execute(&mut *tx).await.map_err(|err|map_audit_error(err,"reserve live account execution"))?;
+                .bind(hash.as_str()).bind(idempotency_key.as_str()).execute(&mut *tx).await.audit_context("reserve live account execution")?;
             if claim.rows_affected() != 1 {
                 return Err(GatewayError::new(
                     ErrorCode::LiveLimitRefused,
@@ -216,7 +216,7 @@ impl SqliteAuditWriter {
         }
         query("INSERT INTO order_idempotency_records (idempotency_key, request_hash, result_hash, created_at, payload_json, status, updated_at, failure_json) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, NULL)")
             .bind(idempotency_key.as_str()).bind(request_hash).bind(now).bind(payload_json).bind("pending_writer").bind(now)
-            .execute(&mut *tx).await.map_err(|err| map_audit_error(err, "insert pending order idempotency record"))?;
+            .execute(&mut *tx).await.audit_context("insert pending order idempotency record")?;
         if let Some(context) = recovery_context {
             let kind = match context.workflow {
                 OrderIdempotencyWorkflow::Paper => "paper",
@@ -227,11 +227,11 @@ impl SqliteAuditWriter {
                 OrderIdempotencyOperation::Modify => "modify",
                 OrderIdempotencyOperation::Cancel => "cancel",
             };
-            query("UPDATE order_idempotency_records SET workflow_kind = ?1, operation = ?3 WHERE idempotency_key = ?2").bind(kind).bind(idempotency_key.as_str()).bind(operation).execute(&mut *tx).await.map_err(|err|map_audit_error(err,"classify order workflow"))?;
+            query("UPDATE order_idempotency_records SET workflow_kind = ?1, operation = ?3 WHERE idempotency_key = ?2").bind(kind).bind(idempotency_key.as_str()).bind(operation).execute(&mut *tx).await.audit_context("classify order workflow")?;
         }
         tx.commit()
             .await
-            .map_err(|err| map_audit_error(err, "commit approval reservation"))?;
+            .audit_context("commit approval reservation")?;
         Ok(())
     }
 
@@ -241,18 +241,18 @@ impl SqliteAuditWriter {
         key: &IdempotencyKey,
     ) -> Result<Vec<ApprovalRecord>, GatewayError> {
         let rows = query("SELECT r.approval_id, a.payload_json FROM approval_reservations r LEFT JOIN approval_records a ON a.approval_id = r.approval_id WHERE r.idempotency_key = ?1")
-            .bind(key.as_str()).fetch_all(&self.pool).await.map_err(|err| map_audit_error(err, "load reserved approvals"))?;
+            .bind(key.as_str()).fetch_all(&self.pool).await.audit_context("load reserved approvals")?;
         rows.into_iter()
             .map(|row| {
                 let payload: Option<&str> = row
                     .try_get("payload_json")
-                    .map_err(|err| map_audit_error(err, "decode reserved approval"))?;
+                    .audit_context("decode reserved approval")?;
                 let record: ApprovalRecord =
                     serde_json::from_str(payload.ok_or_else(approval_reservation_error)?)
                         .map_err(|_| approval_reservation_error())?;
                 let expected: &str = row
                     .try_get("approval_id")
-                    .map_err(|err| map_audit_error(err, "decode reserved id"))?;
+                    .audit_context("decode reserved id")?;
                 if record.approval_id.as_uuid().to_string() != expected {
                     return Err(approval_reservation_error());
                 }
@@ -271,25 +271,25 @@ impl SqliteAuditWriter {
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
-            .map_err(|err| map_audit_error(err, "begin pre-writer cleanup"))?;
+            .audit_context("begin pre-writer cleanup")?;
         let deleted = query("DELETE FROM order_idempotency_records WHERE idempotency_key = ?1 AND request_hash = ?2 AND status = ?3")
             .bind(idempotency_key.as_str()).bind(request_hash).bind("pending_writer").execute(&mut *tx).await
-            .map_err(|err| map_audit_error(err, "delete pending workflow"))?;
+            .audit_context("delete pending workflow")?;
         if deleted.rows_affected() == 1 {
             query("DELETE FROM live_execution_reservations WHERE idempotency_key = ?1")
                 .bind(idempotency_key.as_str())
                 .execute(&mut *tx)
                 .await
-                .map_err(|err| map_audit_error(err, "release pre-writer account reservation"))?;
+                .audit_context("release pre-writer account reservation")?;
             query("DELETE FROM approval_reservations WHERE idempotency_key = ?1")
                 .bind(idempotency_key.as_str())
                 .execute(&mut *tx)
                 .await
-                .map_err(|err| map_audit_error(err, "release pre-writer approvals"))?;
+                .audit_context("release pre-writer approvals")?;
         }
         tx.commit()
             .await
-            .map_err(|err| map_audit_error(err, "commit pre-writer cleanup"))?;
+            .audit_context("commit pre-writer cleanup")?;
         Ok(())
     }
 
@@ -312,7 +312,7 @@ impl SqliteAuditWriter {
         .bind("pending_writer")
         .execute(&self.pool)
         .await
-        .map_err(|err| map_audit_error(err, "mark order idempotency failed after writer"))?;
+        .audit_context("mark order idempotency failed after writer")?;
         Ok(())
     }
 
@@ -328,17 +328,17 @@ impl SqliteAuditWriter {
         .bind("failed_after_writer")
         .fetch_all(&self.pool)
         .await
-        .map_err(|err| map_audit_error(err, "list pending order idempotency records"))?;
+        .audit_context("list pending order idempotency records")?;
 
         let mut records = Vec::new();
         for row in rows {
             let recovery_context = decode_recovery_context(
                 &row.try_get::<String, _>("payload_json")
-                    .map_err(|err| map_audit_error(err, "decode pending payload_json"))?,
+                    .audit_context("decode pending payload_json")?,
             )?;
             let status = row
                 .try_get::<String, _>("status")
-                .map_err(|err| map_audit_error(err, "decode pending status"))?;
+                .audit_context("decode pending status")?;
             if status == "failed_after_writer"
                 && !matches!(
                     recovery_context.as_ref().map(|context| context.operation),
@@ -350,16 +350,16 @@ impl SqliteAuditWriter {
             records.push(PendingOrderIdempotencyRecord {
                 idempotency_key: row
                     .try_get::<String, _>("idempotency_key")
-                    .map_err(|err| map_audit_error(err, "decode pending idempotency key"))?,
+                    .audit_context("decode pending idempotency key")?,
                 request_hash: row
                     .try_get::<String, _>("request_hash")
-                    .map_err(|err| map_audit_error(err, "decode pending request hash"))?,
+                    .audit_context("decode pending request hash")?,
                 created_at: row
                     .try_get::<i64, _>("created_at")
-                    .map_err(|err| map_audit_error(err, "decode pending created_at"))?,
+                    .audit_context("decode pending created_at")?,
                 updated_at: row
                     .try_get::<i64, _>("updated_at")
-                    .map_err(|err| map_audit_error(err, "decode pending updated_at"))?,
+                    .audit_context("decode pending updated_at")?,
                 recovery_context,
             });
         }
@@ -422,7 +422,7 @@ impl SqliteAuditWriter {
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
-            .map_err(|err| map_audit_error(err, "begin order workflow transaction"))?;
+            .audit_context("begin order workflow transaction")?;
 
         // SQLx queues rollback on Drop. Wait for it before reporting failure so
         // another connection can immediately inspect or recover the reservation.
@@ -441,11 +441,11 @@ impl SqliteAuditWriter {
             Ok(()) => tx
                 .commit()
                 .await
-                .map_err(|e| map_audit_error(e, "commit order workflow transaction")),
+                .audit_context("commit order workflow transaction"),
             Err(error) => {
                 tx.rollback()
                     .await
-                    .map_err(|e| map_audit_error(e, "roll back order workflow transaction"))?;
+                    .audit_context("roll back order workflow transaction")?;
                 Err(error)
             }
         }
@@ -467,17 +467,17 @@ impl SqliteAuditWriter {
         .bind(idempotency_key.as_str())
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|error| map_audit_error(error, "load order idempotency record for completion"))?;
+        .audit_context("load order idempotency record for completion")?;
         if let Some(row) = row {
             let state = row
                 .try_get::<&str, _>("status")
-                .map_err(|e| map_audit_error(e, "decode workflow status"))?;
+                .audit_context("decode workflow status")?;
             if state == "resolved_not_applied" {
                 return Err(retired_key());
             }
             let stored_hash: String = row
                 .try_get("request_hash")
-                .map_err(|error| map_audit_error(error, "decode idempotency request_hash"))?;
+                .audit_context("decode idempotency request_hash")?;
             if stored_hash != request_hash {
                 return Err(GatewayError::new(
                     ErrorCode::PaperIdempotencyConflict,
@@ -493,7 +493,7 @@ impl SqliteAuditWriter {
                 "submitted" => {
                     let stored = row
                         .try_get::<&str, _>("payload_json")
-                        .map_err(|e| map_audit_error(e, "decode completed receipt"))?;
+                        .audit_context("decode completed receipt")?;
                     return if stored == payload_json {
                         Ok(())
                     } else {
@@ -521,7 +521,7 @@ impl SqliteAuditWriter {
             .bind(idempotency_key.as_str())
             .execute(&mut *tx)
             .await
-            .map_err(|error| map_audit_error(error, "complete order idempotency record"))?;
+            .audit_context("complete order idempotency record")?;
         } else {
             query(
                 "INSERT INTO order_idempotency_records
@@ -536,7 +536,7 @@ impl SqliteAuditWriter {
             .bind(payload_json)
             .execute(&mut *tx)
             .await
-            .map_err(|error| map_audit_error(error, "insert completed order idempotency record"))?;
+            .audit_context("insert completed order idempotency record")?;
         }
 
         if let Some(lifecycle) = live_lifecycle {
@@ -547,7 +547,7 @@ impl SqliteAuditWriter {
             .bind(idempotency_key.as_str())
             .execute(&mut *tx)
             .await
-            .map_err(|err| map_audit_error(err, "classify completed live workflow"))?;
+            .audit_context("classify completed live workflow")?;
             let live_result = if lifecycle.status.is_terminal() {
                 query("DELETE FROM live_orders_pending WHERE account_id = ?1 AND broker_order_id = ?2")
                     .bind(lifecycle.account_id.as_str())
@@ -570,7 +570,7 @@ impl SqliteAuditWriter {
                 .execute(&mut *tx)
                 .await
             };
-            live_result.map_err(|error| map_audit_error(error, "update pending live order"))?;
+            live_result.audit_context("update pending live order")?;
         }
 
         // A missing leg, a duplicate or an approval from another writer must roll
@@ -581,7 +581,7 @@ impl SqliteAuditWriter {
         .bind(idempotency_key.as_str())
         .fetch_one(&mut *tx)
         .await
-        .map_err(|err| map_audit_error(err, "count reserved approvals"))?;
+        .audit_context("count reserved approvals")?;
         if usize::try_from(reserved).ok() != Some(approvals.len()) {
             return Err(approval_reservation_error());
         }
@@ -598,7 +598,7 @@ impl SqliteAuditWriter {
             .bind(idempotency_key.as_str())
             .execute(&mut *tx)
             .await
-            .map_err(|error| map_audit_error(error, "mark approval consumed"))?;
+            .audit_context("mark approval consumed")?;
             if result.rows_affected() != 1 {
                 return Err(approval_reservation_error());
             }
@@ -608,7 +608,7 @@ impl SqliteAuditWriter {
             .bind(idempotency_key.as_str())
             .execute(&mut *tx)
             .await
-            .map_err(|err| map_audit_error(err, "release completed account reservation"))?;
+            .audit_context("release completed account reservation")?;
 
         Ok(())
     }

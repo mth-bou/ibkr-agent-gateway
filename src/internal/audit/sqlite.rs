@@ -200,7 +200,7 @@ impl SqliteAuditWriter {
         )
         .fetch_optional(&self.pool)
         .await
-        .map_err(|err| map_audit_error(err, "read live kill switch"))?;
+        .audit_context("read live kill switch")?;
         match row {
             None => Ok(crate::internal::orders::KillSwitch::closed(
                 crate::internal::domain::LocalUserId::from_static("gateway"),
@@ -209,7 +209,7 @@ impl SqliteAuditWriter {
             Some(row) => {
                 let payload: String = row
                     .try_get("payload_json")
-                    .map_err(|err| map_audit_error(err, "decode live kill switch"))?;
+                    .audit_context("decode live kill switch")?;
                 serde_json::from_str(&payload).map_err(|_| {
                     GatewayError::new(
                         ErrorCode::AuditWriteFailed,
@@ -232,7 +232,7 @@ impl SqliteAuditWriter {
         }
         let payload = serialize_audit_payload(value, "serialize live kill switch")?;
         query("INSERT INTO gateway_controls (control_name, payload_json) VALUES ('live_kill_switch', ?1) ON CONFLICT(control_name) DO UPDATE SET payload_json = excluded.payload_json")
-            .bind(payload).execute(&self.pool).await.map_err(|err| map_audit_error(err, "set live kill switch"))?;
+            .bind(payload).execute(&self.pool).await.audit_context("set live kill switch")?;
         Ok(())
     }
 
@@ -248,11 +248,11 @@ impl SqliteAuditWriter {
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
-            .map_err(|err| map_audit_error(err, "begin audit append transaction"))?;
+            .audit_context("begin audit append transaction")?;
         self.append_in(&mut tx, event).await?;
         tx.commit()
             .await
-            .map_err(|e| map_audit_error(e, "commit audit append transaction"))
+            .audit_context("commit audit append transaction")
     }
 
     async fn append_in(
@@ -290,7 +290,7 @@ impl SqliteAuditWriter {
             .bind(event.timestamp.unix_timestamp())
             .bind(payload).bind(&chain_hash)
             .execute(&mut *connection).await
-            .map_err(|err| map_audit_error(err, "insert audit event"))?;
+            .audit_context("insert audit event")?;
         Ok(())
     }
 
@@ -302,16 +302,16 @@ impl SqliteAuditWriter {
         .bind(i64::from(request.normalized_limit()))
         .fetch_all(&self.pool)
         .await
-        .map_err(|err| map_audit_error(err, "tail audit events"))?;
+        .audit_context("tail audit events")?;
 
         let mut events = Vec::with_capacity(rows.len());
         for row in rows {
             let sequence_id = row
                 .try_get::<i64, _>("sequence_id")
-                .map_err(|err| map_audit_error(err, "decode audit sequence_id"))?;
+                .audit_context("decode audit sequence_id")?;
             let payload_json = row
                 .try_get::<String, _>("payload_json")
-                .map_err(|err| map_audit_error(err, "decode audit payload_json"))?;
+                .audit_context("decode audit payload_json")?;
             let event = serde_json::from_str::<AuditEvent>(&payload_json).map_err(|err| {
                 error!(
                     target: "audit",
@@ -386,7 +386,7 @@ impl SqliteAuditWriter {
             .pool
             .begin()
             .await
-            .map_err(|err| map_audit_error(err, "begin audit verification"))?;
+            .audit_context("begin audit verification")?;
         self.scan_chain_in(&mut tx, visit).await
     }
 
@@ -405,7 +405,7 @@ impl SqliteAuditWriter {
                 .bind(after)
                 .fetch_all(&mut *tx)
                 .await
-                .map_err(|err| map_audit_error(err, "read audit verification batch"))?;
+                .audit_context("read audit verification batch")?;
             if rows.is_empty() {
                 break;
             }
@@ -413,16 +413,16 @@ impl SqliteAuditWriter {
                 events_scanned += 1;
                 let sequence_id = row
                     .try_get::<i64, _>("sequence_id")
-                    .map_err(|err| map_audit_error(err, "decode audit sequence_id"))?;
+                    .audit_context("decode audit sequence_id")?;
                 let event_id = row
                     .try_get::<String, _>("event_id")
-                    .map_err(|err| map_audit_error(err, "decode audit event_id"))?;
+                    .audit_context("decode audit event_id")?;
                 let payload_json = row
                     .try_get::<String, _>("payload_json")
-                    .map_err(|err| map_audit_error(err, "decode audit payload_json"))?;
+                    .audit_context("decode audit payload_json")?;
                 let stored_chain_hash = row
                     .try_get::<String, _>("chain_hash")
-                    .map_err(|err| map_audit_error(err, "decode audit chain_hash"))?;
+                    .audit_context("decode audit chain_hash")?;
                 let expected =
                     compute_chain_hash(&self.audit_hmac_key, &prev, &event_id, &payload_json)?;
                 if expected != stored_chain_hash {
@@ -472,13 +472,13 @@ async fn load_last_chain_hash<'e>(
     let row = query("SELECT chain_hash FROM audit_events ORDER BY sequence_id DESC LIMIT 1")
         .fetch_optional(executor)
         .await
-        .map_err(|err| map_audit_error(err, "load last chain_hash"))?;
+        .audit_context("load last chain_hash")?;
 
     let Some(row) = row else {
         return Ok(String::new());
     };
     row.try_get::<String, _>("chain_hash")
-        .map_err(|err| map_audit_error(err, "decode last chain_hash"))
+        .audit_context("decode last chain_hash")
 }
 
 /// Computes `HMAC(key, prev_chain_hash || ":" || event_id || ":" || sha256(payload_json))`.
@@ -590,7 +590,18 @@ const fn live_status_name(status: LiveOrderLifecycleStatus) -> &'static str {
     }
 }
 
-pub(super) fn map_audit_error(error: SqlxError, operation: &'static str) -> GatewayError {
+/// Keep the operation name at the SQL call site and the redaction policy here.
+pub(super) trait AuditContext<T> {
+    fn audit_context(self, operation: &'static str) -> Result<T, GatewayError>;
+}
+
+impl<T> AuditContext<T> for Result<T, SqlxError> {
+    fn audit_context(self, operation: &'static str) -> Result<T, GatewayError> {
+        self.map_err(|error| map_audit_error(error, operation))
+    }
+}
+
+fn map_audit_error(error: SqlxError, operation: &'static str) -> GatewayError {
     // Keep SQLite diagnostics (e.g. FULL, BUSY, constraint codes) without
     // emitting driver messages that can contain file paths or data.
     let sqlite_code = error

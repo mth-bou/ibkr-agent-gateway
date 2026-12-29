@@ -1,8 +1,8 @@
 //! Explicit bounded monitoring. Full verification remains the default.
 
 use super::{
-    AuditTail, AuditTailRecord, AuditTailRequest, ErrorCode, GatewayError, SqliteAuditWriter,
-    compute_chain_hash, deserialize_audit_payload, map_audit_error,
+    AuditContext, AuditTail, AuditTailRecord, AuditTailRequest, ErrorCode, GatewayError,
+    SqliteAuditWriter, compute_chain_hash, deserialize_audit_payload,
 };
 use sqlx_core::{query::query, row::Row};
 
@@ -16,19 +16,24 @@ impl SqliteAuditWriter {
         // never a claim that the prefix itself was verified.
         let rows=query("SELECT sequence_id,event_id,payload_json,chain_hash FROM audit_events ORDER BY sequence_id DESC LIMIT ?1")
             .bind(i64::from(request.normalized_limit())+1)
-            .fetch_all(&self.pool).await.map_err(|e|map_audit_error(e,"read recent audit links"))?;
-        let decode = |e| map_audit_error(e, "decode recent audit link");
+            .fetch_all(&self.pool).await.audit_context("read recent audit links")?;
         let mut events = Vec::with_capacity(rows.len().min(limit));
         for (index, row) in rows.iter().take(limit).enumerate() {
             let prev = rows
                 .get(index + 1)
                 .map(|p| p.try_get::<&str, _>("chain_hash"))
                 .transpose()
-                .map_err(decode)?
+                .audit_context("decode recent audit link")?
                 .unwrap_or_default();
-            let id: &str = row.try_get("event_id").map_err(decode)?;
-            let payload: &str = row.try_get("payload_json").map_err(decode)?;
-            let stored: &str = row.try_get("chain_hash").map_err(decode)?;
+            let id: &str = row
+                .try_get("event_id")
+                .audit_context("decode recent audit link")?;
+            let payload: &str = row
+                .try_get("payload_json")
+                .audit_context("decode recent audit link")?;
+            let stored: &str = row
+                .try_get("chain_hash")
+                .audit_context("decode recent audit link")?;
             if stored != compute_chain_hash(&self.audit_hmac_key, prev, id, payload)? {
                 return Err(GatewayError::new(
                     ErrorCode::AuditChainInvalid,
@@ -38,7 +43,9 @@ impl SqliteAuditWriter {
                 ));
             }
             events.push(AuditTailRecord {
-                sequence_id: row.try_get("sequence_id").map_err(decode)?,
+                sequence_id: row
+                    .try_get("sequence_id")
+                    .audit_context("decode recent audit link")?,
                 event: deserialize_audit_payload(payload, "recent audit event", "audit")?,
             });
         }

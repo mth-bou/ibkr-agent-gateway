@@ -1,7 +1,7 @@
 //! Live reconciliation backlog and account counters.
 
 use super::{
-    LiveRateCounts, PendingLiveOrderRecord, SqliteAuditWriter, live_status_name, map_audit_error,
+    AuditContext, LiveRateCounts, PendingLiveOrderRecord, SqliteAuditWriter, live_status_name,
 };
 use crate::internal::audit::AuditEvent;
 use crate::internal::domain::{AccountId, BrokerOrderId, CurrencyCode, ErrorCode, GatewayError};
@@ -21,7 +21,7 @@ impl SqliteAuditWriter {
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
-            .map_err(|e| map_audit_error(e, "begin reconciliation"))?;
+            .audit_context("begin reconciliation")?;
         let statement = if status.is_terminal() {
             query(
                 "DELETE FROM live_orders_pending WHERE account_id=?1 AND broker_order_id=?2 AND last_status=?3 AND last_polled_at=?4",
@@ -42,16 +42,14 @@ impl SqliteAuditWriter {
         let result = statement
             .execute(&mut *tx)
             .await
-            .map_err(|e| map_audit_error(e, "apply reconciliation"))?;
+            .audit_context("apply reconciliation")?;
         if result.rows_affected() != 1 {
             return Ok(false);
         }
         if let Some(event) = event {
             self.append_in(&mut tx, event).await?;
         }
-        tx.commit()
-            .await
-            .map_err(|e| map_audit_error(e, "commit reconciliation"))?;
+        tx.commit().await.audit_context("commit reconciliation")?;
         Ok(true)
     }
 
@@ -83,7 +81,7 @@ impl SqliteAuditWriter {
         .bind(now)
         .execute(&self.pool)
         .await
-        .map_err(|err| map_audit_error(err, "upsert pending live order"))?;
+        .audit_context("upsert pending live order")?;
         Ok(())
     }
 
@@ -98,7 +96,7 @@ impl SqliteAuditWriter {
             .bind(broker_order_id.as_str())
             .execute(&self.pool)
             .await
-            .map_err(|err| map_audit_error(err, "remove pending live order"))?;
+            .audit_context("remove pending live order")?;
         Ok(())
     }
 
@@ -111,19 +109,19 @@ impl SqliteAuditWriter {
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(|err| map_audit_error(err, "list pending live orders"))?;
+        .audit_context("list pending live orders")?;
 
         rows.into_iter()
             .map(|row| {
                 let account_id = row
                     .try_get::<String, _>("account_id")
-                    .map_err(|err| map_audit_error(err, "decode live order account_id"))?;
+                    .audit_context("decode live order account_id")?;
                 let broker_order_id = row
                     .try_get::<String, _>("broker_order_id")
-                    .map_err(|err| map_audit_error(err, "decode live order broker_order_id"))?;
+                    .audit_context("decode live order broker_order_id")?;
                 let last_status = row
                     .try_get::<String, _>("last_status")
-                    .map_err(|err| map_audit_error(err, "decode live order last_status"))?;
+                    .audit_context("decode live order last_status")?;
                 Ok(PendingLiveOrderRecord {
                     account_id: AccountId::new(account_id).ok_or_else(|| {
                         GatewayError::new(
@@ -144,10 +142,10 @@ impl SqliteAuditWriter {
                     last_status: parse_live_status(&last_status)?,
                     created_at: row
                         .try_get::<i64, _>("created_at")
-                        .map_err(|err| map_audit_error(err, "decode live order created_at"))?,
+                        .audit_context("decode live order created_at")?,
                     last_polled_at: row
                         .try_get::<i64, _>("last_polled_at")
-                        .map_err(|err| map_audit_error(err, "decode live order last_polled_at"))?,
+                        .audit_context("decode live order last_polled_at")?,
                 })
             })
             .collect()
@@ -166,14 +164,14 @@ impl SqliteAuditWriter {
                 .pool
                 .begin_with("BEGIN IMMEDIATE")
                 .await
-                .map_err(|e| map_audit_error(e, "begin backlog migration"))?;
+                .audit_context("begin backlog migration")?;
             let first_upgrade = query(
                 "INSERT OR IGNORE INTO gateway_controls(control_name,payload_json)
                 VALUES ('typed_backlog_v1','true')",
             )
             .execute(&mut *tx)
             .await
-            .map_err(|e| map_audit_error(e, "record backlog upgrade"))?;
+            .audit_context("record backlog upgrade")?;
             if first_upgrade.rows_affected() == 1 {
                 // Older rebuilds treated paper receipts as live. Preserve mixed and
                 // unclassified evidence, and never modify the original receipts.
@@ -181,7 +179,7 @@ impl SqliteAuditWriter {
                     SELECT json_extract(payload_json,'$.account_id'), json_extract(payload_json,'$.broker_order_id')
                     FROM order_idempotency_records WHERE status='submitted' AND json_valid(payload_json)
                     GROUP BY 1,2 HAVING MIN(workflow_kind IS 'paper')=1
-                )").execute(&mut *tx).await.map_err(|e|map_audit_error(e,"retire paper-only tracking entries"))?;
+                )").execute(&mut *tx).await.audit_context("retire paper-only tracking entries")?;
             }
             let rows = query(
                 "SELECT rowid, payload_json, created_at FROM order_idempotency_records
@@ -190,17 +188,15 @@ impl SqliteAuditWriter {
             )
             .fetch_all(&mut *tx)
             .await
-            .map_err(|e| map_audit_error(e, "read legacy receipts"))?;
+            .audit_context("read legacy receipts")?;
             for row in &rows {
                 let payload: &str = row
                     .try_get("payload_json")
-                    .map_err(|e| map_audit_error(e, "decode legacy receipt"))?;
-                let rowid: i64 = row
-                    .try_get("rowid")
-                    .map_err(|e| map_audit_error(e, "decode legacy row"))?;
+                    .audit_context("decode legacy receipt")?;
+                let rowid: i64 = row.try_get("rowid").audit_context("decode legacy row")?;
                 let created: i64 = row
                     .try_get("created_at")
-                    .map_err(|e| map_audit_error(e, "decode legacy time"))?;
+                    .audit_context("decode legacy time")?;
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload)
                     && !simulation_outside_demo(&value)
                     && value.get("execution_correlation").is_some()
@@ -209,23 +205,23 @@ impl SqliteAuditWriter {
                     if order.status.is_terminal() {
                         query("DELETE FROM live_orders_pending WHERE account_id=?1 AND broker_order_id=?2 AND last_polled_at<=?3")
                         .bind(order.account_id.as_str()).bind(order.broker_order_id.as_str()).bind(created)
-                        .execute(&mut *tx).await.map_err(|e|map_audit_error(e,"retire legacy order"))?;
+                        .execute(&mut *tx).await.audit_context("retire legacy order")?;
                     } else {
                         query("INSERT INTO live_orders_pending(account_id,broker_order_id,last_status,created_at,last_polled_at)
                           VALUES(?1,?2,?3,?4,?4) ON CONFLICT(account_id,broker_order_id) DO UPDATE SET last_status=excluded.last_status,last_polled_at=excluded.last_polled_at WHERE last_polled_at<=excluded.last_polled_at")
                         .bind(order.account_id.as_str()).bind(order.broker_order_id.as_str()).bind(live_status_name(order.status)).bind(created)
-                        .execute(&mut *tx).await.map_err(|e|map_audit_error(e,"track legacy order"))?;
+                        .execute(&mut *tx).await.audit_context("track legacy order")?;
                     }
                 }
                 query("UPDATE order_idempotency_records SET tracking_indexed=1 WHERE rowid=?1")
                     .bind(rowid)
                     .execute(&mut *tx)
                     .await
-                    .map_err(|e| map_audit_error(e, "mark migrated order"))?;
+                    .audit_context("mark migrated order")?;
             }
             tx.commit()
                 .await
-                .map_err(|e| map_audit_error(e, "commit backlog migration"))?;
+                .audit_context("commit backlog migration")?;
             if rows.len() < 256 {
                 break;
             }
@@ -234,7 +230,7 @@ impl SqliteAuditWriter {
             sqlx_core::query_scalar::query_scalar("SELECT COUNT(*) FROM live_orders_pending")
                 .fetch_one(&self.pool)
                 .await
-                .map_err(|e| map_audit_error(e, "count pending orders"))?;
+                .audit_context("count pending orders")?;
         Ok(usize::try_from(count).unwrap_or(usize::MAX))
     }
 

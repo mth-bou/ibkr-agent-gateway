@@ -1,5 +1,5 @@
 //! Incremental projection of completed receipts. Amounts remain exact decimals.
-use super::{LiveRateCounts, SqliteAuditWriter, sqlite::map_audit_error};
+use super::{LiveRateCounts, SqliteAuditWriter, sqlite::AuditContext};
 use crate::internal::{
     domain::{AccountId, CurrencyCode, ErrorCode, GatewayError, Money, OrderGroupLifecycle},
     orders::{
@@ -88,21 +88,21 @@ impl SqliteAuditWriter {
                 .pool
                 .begin()
                 .await
-                .map_err(|e| map_audit_error(e, "begin usage snapshot"))?;
-            if query("SELECT 1 FROM order_idempotency_records WHERE status='submitted' AND usage_count IS NULL LIMIT 1").fetch_optional(&mut *snapshot).await.map_err(|e|map_audit_error(e,"check usage projection"))?.is_none(){break snapshot;}
+                .audit_context("begin usage snapshot")?;
+            if query("SELECT 1 FROM order_idempotency_records WHERE status='submitted' AND usage_count IS NULL LIMIT 1").fetch_optional(&mut *snapshot).await.audit_context("check usage projection")?.is_none(){break snapshot;}
             drop(snapshot);
             let mut tx = self
                 .pool
                 .begin_with("BEGIN IMMEDIATE")
                 .await
-                .map_err(|e| map_audit_error(e, "begin usage projection"))?;
+                .audit_context("begin usage projection")?;
             let rows = query(
                 "SELECT rowid,workflow_kind,operation,payload_json FROM order_idempotency_records
                 WHERE status='submitted' AND usage_count IS NULL LIMIT 256",
             )
             .fetch_all(&mut *tx)
             .await
-            .map_err(|e| map_audit_error(e, "read unindexed usage"))?;
+            .audit_context("read unindexed usage")?;
 
             for row in rows {
                 let usage = project(
@@ -115,15 +115,13 @@ impl SqliteAuditWriter {
                     .bind(usage.count).bind(usage.account.as_ref().map(AccountId::as_str))
                     .bind(usage.notional.as_ref().map(|m|m.currency.as_str()))
                     .bind(usage.notional.map(|m|m.amount.to_string())).bind(rowid)
-                    .execute(&mut *tx).await.map_err(|e|map_audit_error(e,"project live usage"))?;
+                    .execute(&mut *tx).await.audit_context("project live usage")?;
             }
-            tx.commit()
-                .await
-                .map_err(|e| map_audit_error(e, "commit usage projection"))?;
+            tx.commit().await.audit_context("commit usage projection")?;
         };
         let row=query("SELECT COALESCE(SUM(usage_count) FILTER(WHERE created_at>=?2),0), COALESCE(SUM(usage_count) FILTER(WHERE created_at>=?3),0)
                     FROM order_idempotency_records WHERE status='submitted' AND usage_count>0 AND usage_account=?1 AND created_at>=min(?2,?3)")
-            .bind(account.as_str()).bind(window).bind(start).fetch_one(&mut *tx).await.map_err(|e|map_audit_error(e,"read live usage"))?;
+            .bind(account.as_str()).bind(window).bind(start).fetch_one(&mut *tx).await.audit_context("read live usage")?;
         let mut counts = LiveRateCounts {
             submitted_in_window: row.try_get(0).map_err(|_| invalid_usage())?,
             submitted_in_session: row.try_get(1).map_err(|_| invalid_usage())?,
@@ -138,11 +136,7 @@ impl SqliteAuditWriter {
             .bind(account.as_str())
             .bind(start)
             .fetch(&mut *tx);
-            while let Some(row) = rows
-                .try_next()
-                .await
-                .map_err(|e| map_audit_error(e, "read live amounts"))?
-            {
+            while let Some(row) = rows.try_next().await.audit_context("read live amounts")? {
                 let stored: &str = row.try_get(0).map_err(|_| invalid_usage())?;
                 let amount = Decimal::from_str_exact(row.try_get(1).map_err(|_| invalid_usage())?)
                     .map_err(|_| invalid_usage())?;

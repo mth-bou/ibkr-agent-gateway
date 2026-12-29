@@ -1,6 +1,6 @@
 //! Offline disposition of one externally verified, unapplied live operation.
 
-use super::{AuditEvent, AuditHmacKey, SqliteAuditWriter, map_audit_error};
+use super::{AuditContext, AuditEvent, AuditHmacKey, SqliteAuditWriter};
 use crate::internal::{
     audit::{AuditResultStatus, hmac_sha256_hex, state_backup::quarantine_error},
     domain::{AccountId, AuditEventId, ErrorCode, GatewayError},
@@ -38,7 +38,7 @@ impl SqliteAuditWriter {
             .max_connections(1)
             .connect_with(options)
             .await
-            .map_err(|e| map_audit_error(e, "open existing workflow database"))?;
+            .audit_context("open existing workflow database")?;
         let writer = Self::snapshot_reader(pool, key);
         let result = writer.resolve_unapplied(account, id, evidence).await;
         writer.pool.close().await;
@@ -56,11 +56,11 @@ impl SqliteAuditWriter {
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
-            .map_err(|e| map_audit_error(e, "start offline resolution"))?;
+            .audit_context("start offline resolution")?;
         let controls = query("SELECT
             EXISTS(SELECT 1 FROM gateway_controls WHERE control_name='restoration_quarantine'),
             (SELECT json_extract(payload_json, '$.state') FROM gateway_controls WHERE control_name='live_kill_switch')")
-            .fetch_one(&mut *tx).await.map_err(|e|map_audit_error(e,"read operator controls"))?;
+            .fetch_one(&mut *tx).await.audit_context("read operator controls")?;
         if controls.try_get::<bool, _>(0).map_err(|_| refused())? {
             return Err(quarantine_error());
         }
@@ -82,7 +82,7 @@ impl SqliteAuditWriter {
               AND json_extract(i.payload_json, '$.workflow')='live'
               AND (i.status='failed_after_writer' OR (i.status='pending_writer' AND i.updated_at<=?4))")
             .bind(id.as_str()).bind(hash.as_str()).bind(account.as_str()).bind(now-60)
-            .fetch_optional(&mut *tx).await.map_err(|e|map_audit_error(e,"verify unresolved operation"))?
+            .fetch_optional(&mut *tx).await.audit_context("verify unresolved operation")?
             .ok_or_else(refused)?;
         if !self.scan_chain_in(&mut tx, |_, _| {}).await?.chain_valid {
             return Err(GatewayError::new(
@@ -123,15 +123,15 @@ impl SqliteAuditWriter {
         // Retain the key and all approval reservations permanently. No retry
         // or reopening of the kill switch is implied by releasing this lock.
         query("UPDATE order_idempotency_records SET status='resolved_not_applied', updated_at=?1 WHERE idempotency_key=?2")
-            .bind(now).bind(id.as_str()).execute(&mut *tx).await.map_err(|e|map_audit_error(e,"retire unresolved operation"))?;
+            .bind(now).bind(id.as_str()).execute(&mut *tx).await.audit_context("retire unresolved operation")?;
         query("DELETE FROM live_execution_reservations WHERE idempotency_key=?1")
             .bind(id.as_str())
             .execute(&mut *tx)
             .await
-            .map_err(|e| map_audit_error(e, "release resolved account reservation"))?;
+            .audit_context("release resolved account reservation")?;
         tx.commit()
             .await
-            .map_err(|e| map_audit_error(e, "commit offline resolution"))?;
+            .audit_context("commit offline resolution")?;
         Ok(event.event_id)
     }
 }

@@ -1,6 +1,6 @@
 //! SQLite connection policy and durable workflow migrations.
 
-use super::{AuditHmacKey, SqliteAuditWriter, load_last_chain_hash, map_audit_error};
+use super::{AuditContext, AuditHmacKey, SqliteAuditWriter, load_last_chain_hash};
 use crate::internal::domain::GatewayError;
 use sqlx_core::{query::query, row::Row};
 use sqlx_sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -18,59 +18,59 @@ impl SqliteAuditWriter {
     ) -> Result<Self, GatewayError> {
         let options = database_url
             .parse::<SqliteConnectOptions>()
-            .map_err(|err| map_audit_error(err, "parse audit SQLite options"))?
+            .audit_context("parse audit SQLite options")?
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
             .await
-            .map_err(|err| map_audit_error(err, "open audit sqlite pool"))?;
+            .audit_context("open audit sqlite pool")?;
 
         let mut schema = pool
             .begin_with("BEGIN IMMEDIATE")
             .await
-            .map_err(|e| map_audit_error(e, "begin schema upgrade"))?;
+            .audit_context("begin schema upgrade")?;
         query(include_str!("../migrations/0001_audit_events.sql"))
             .execute(&mut *schema)
             .await
-            .map_err(|err| map_audit_error(err, "apply audit schema migration"))?;
+            .audit_context("apply audit schema migration")?;
         query(include_str!("../migrations/0002_paper_orders.sql"))
             .execute(&mut *schema)
             .await
-            .map_err(|err| map_audit_error(err, "apply order workflow schema migration"))?;
+            .audit_context("apply order workflow schema migration")?;
         query(include_str!(
             "../migrations/0003_live_orders_reconciliation.sql"
         ))
         .execute(&mut *schema)
         .await
-        .map_err(|err| map_audit_error(err, "apply live reconciliation schema migration"))?;
+        .audit_context("apply live reconciliation schema migration")?;
         query(include_str!("../migrations/0004_order_groups.sql"))
             .execute(&mut *schema)
             .await
-            .map_err(|err| map_audit_error(err, "apply order group schema migration"))?;
+            .audit_context("apply order group schema migration")?;
         query(include_str!("../migrations/0005_approval_reservations.sql"))
             .execute(&mut *schema)
             .await
-            .map_err(|err| map_audit_error(err, "apply approval reservation migration"))?;
+            .audit_context("apply approval reservation migration")?;
         query(include_str!("../migrations/0006_gateway_controls.sql"))
             .execute(&mut *schema)
             .await
-            .map_err(|err| map_audit_error(err, "apply runtime control migration"))?;
+            .audit_context("apply runtime control migration")?;
         query(include_str!(
             "../migrations/0007_live_execution_reservations.sql"
         ))
         .execute(&mut *schema)
         .await
-        .map_err(|err| map_audit_error(err, "apply live execution reservation migration"))?;
+        .audit_context("apply live execution reservation migration")?;
         query(include_str!("../migrations/0008_broker_order_tickets.sql"))
             .execute(&mut *schema)
             .await
-            .map_err(|err| map_audit_error(err, "apply broker ticket migration"))?;
+            .audit_context("apply broker ticket migration")?;
         query(include_str!("../migrations/0009_ticket_cancellations.sql"))
             .execute(&mut *schema)
             .await
-            .map_err(|err| map_audit_error(err, "apply ticket cancellation migration"))?;
+            .audit_context("apply ticket cancellation migration")?;
         ensure_order_idempotency_columns(&mut schema).await?;
         // Older versions also locked the account for a pending cancellation.
         // Leave the per-request record intact to prevent a duplicate DELETE.
@@ -82,11 +82,11 @@ impl SqliteAuditWriter {
         )
         .execute(&mut *schema)
         .await
-        .map_err(|e| map_audit_error(e, "release legacy account-wide cancel reservations"))?;
+        .audit_context("release legacy account-wide cancel reservations")?;
         schema
             .commit()
             .await
-            .map_err(|e| map_audit_error(e, "commit schema upgrade"))?;
+            .audit_context("commit schema upgrade")?;
 
         load_last_chain_hash(&pool).await?;
 
@@ -104,11 +104,11 @@ async fn ensure_order_idempotency_columns(
     let columns = query("PRAGMA table_info(order_idempotency_records)")
         .fetch_all(&mut *tx)
         .await
-        .map_err(|e| map_audit_error(e, "inspect receipt columns"))?
+        .audit_context("inspect receipt columns")?
         .into_iter()
         .map(|row| row.try_get::<String, _>("name"))
         .collect::<Result<std::collections::BTreeSet<_>, _>>()
-        .map_err(|e| map_audit_error(e, "decode receipt columns"))?;
+        .audit_context("decode receipt columns")?;
     for (name, ddl) in [
         (
             "status",
@@ -155,7 +155,7 @@ async fn ensure_order_idempotency_columns(
             query(ddl)
                 .execute(&mut *tx)
                 .await
-                .map_err(|err| map_audit_error(err, "add order idempotency column"))?;
+                .audit_context("add order idempotency column")?;
         }
     }
 
@@ -169,11 +169,11 @@ async fn ensure_order_idempotency_columns(
         query(statement)
             .execute(&mut *tx)
             .await
-            .map_err(|e| map_audit_error(e, "index order receipts"))?;
+            .audit_context("index order receipts")?;
     }
     query("UPDATE order_idempotency_records SET updated_at = created_at WHERE updated_at IS NULL")
         .execute(&mut *tx)
         .await
-        .map_err(|err| map_audit_error(err, "backfill order idempotency updated_at"))?;
+        .audit_context("backfill order idempotency updated_at")?;
     Ok(())
 }

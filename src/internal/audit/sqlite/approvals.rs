@@ -1,8 +1,8 @@
 //! Validated previews, group candidates and one-use approvals.
 
 use super::{
-    OrderGroupRecord, OrderPreviewRecord, SqliteAuditWriter, approval_status_name,
-    deserialize_audit_payload, map_audit_error, serialize_audit_payload,
+    AuditContext, OrderGroupRecord, OrderPreviewRecord, SqliteAuditWriter, approval_status_name,
+    deserialize_audit_payload, serialize_audit_payload,
 };
 use crate::internal::approval::{ApprovalRecord, ApprovalStatus};
 use crate::internal::domain::{
@@ -32,7 +32,7 @@ impl SqliteAuditWriter {
         .bind(payload)
         .execute(&self.pool)
         .await
-        .map_err(|err| map_audit_error(err, "insert approval record"))?;
+        .audit_context("insert approval record")?;
         Ok(())
     }
 
@@ -103,7 +103,7 @@ impl SqliteAuditWriter {
         .bind(payload)
         .execute(&self.pool)
         .await
-        .map_err(|err| map_audit_error(err, "insert order preview record"))?;
+        .audit_context("insert order preview record")?;
         Ok(())
     }
 
@@ -143,7 +143,7 @@ impl SqliteAuditWriter {
         .bind(time::OffsetDateTime::now_utc().unix_timestamp())
         .execute(&self.pool)
         .await
-        .map_err(|err| map_audit_error(err, "insert order group record"))?;
+        .audit_context("insert order group record")?;
         Ok(())
     }
 
@@ -157,12 +157,12 @@ impl SqliteAuditWriter {
         let rows = query("SELECT payload_json FROM order_groups ORDER BY created_at DESC")
             .fetch_all(&self.pool)
             .await
-            .map_err(|err| map_audit_error(err, "load order group records"))?;
+            .audit_context("load order group records")?;
 
         for row in rows {
             let payload_json = row
                 .try_get::<String, _>("payload_json")
-                .map_err(|err| map_audit_error(err, "decode order group payload_json"))?;
+                .audit_context("decode order group payload_json")?;
             let record: OrderGroupRecord =
                 deserialize_audit_payload(&payload_json, "order group record", "bracket preview")?;
             if &record.preview.parent.preview_id == parent_preview_id
@@ -184,14 +184,14 @@ impl SqliteAuditWriter {
             .bind(preview_id.as_uuid().to_string())
             .fetch_optional(&self.pool)
             .await
-            .map_err(|err| map_audit_error(err, "load order preview record"))?;
+            .audit_context("load order preview record")?;
 
         let Some(row) = row else {
             return Ok(None);
         };
         let payload_json = row
             .try_get::<String, _>("payload_json")
-            .map_err(|err| map_audit_error(err, "decode order preview payload_json"))?;
+            .audit_context("decode order preview payload_json")?;
         deserialize_audit_payload(&payload_json, "order preview record", "preview").map(Some)
     }
 
@@ -204,14 +204,14 @@ impl SqliteAuditWriter {
             .bind(approval_id.as_uuid().to_string())
             .fetch_optional(&self.pool)
             .await
-            .map_err(|err| map_audit_error(err, "load approval record"))?;
+            .audit_context("load approval record")?;
 
         let Some(row) = row else {
             return Ok(None);
         };
         let payload_json = row
             .try_get::<String, _>("payload_json")
-            .map_err(|err| map_audit_error(err, "decode approval payload_json"))?;
+            .audit_context("decode approval payload_json")?;
         deserialize_audit_payload(&payload_json, "approval record", "approval").map(Some)
     }
 
@@ -229,7 +229,7 @@ impl SqliteAuditWriter {
             .bind(consumed.approval_id.as_uuid().to_string())
             .execute(&self.pool)
             .await
-            .map_err(|err| map_audit_error(err, "mark approval consumed"))?;
+            .audit_context("mark approval consumed")?;
         Ok(())
     }
 }
