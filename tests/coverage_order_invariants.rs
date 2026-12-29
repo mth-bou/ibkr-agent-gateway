@@ -36,3 +36,195 @@ async fn stale_limit_context_cannot_authorize_a_different_instrument() -> TestRe
     }
     Ok(())
 }
+
+#[test]
+fn every_gate_must_be_open_for_live_access() {
+    use ibkr_agent_gateway::testing::risk::LiveTradingGate;
+    for bits in 0..1024_u16 {
+        let gate = LiveTradingGate {
+            feature_enabled: bits & 1 != 0,
+            account_allowlisted: bits & 2 != 0,
+            live_scope_granted: bits & 4 != 0,
+            preview_unexpired: bits & 8 != 0,
+            approval_record: bits & 16 != 0,
+            idempotency_key: bits & 32 != 0,
+            risk_policy_pass: bits & 64 != 0,
+            kill_switch_open: bits & 128 != 0,
+            audit_available: bits & 256 != 0,
+            paper_to_live_checklist: bits & 512 != 0,
+        };
+        assert_eq!(gate.is_open(), bits == 1023);
+        assert_eq!(gate.missing_gates().len(), 10 - bits.count_ones() as usize);
+    }
+}
+
+#[test]
+fn audit_correlation_and_approval_identity_survive_round_trip() -> TestResult {
+    use ibkr_agent_gateway::testing::{
+        approval::ApprovalId,
+        domain::{AuditEventId, LocalUserId},
+        orders::{KillSwitch, KillSwitchStore},
+    };
+    let id = ApprovalId::default();
+    assert_eq!(ApprovalId::from_uuid(id.as_uuid()), id);
+    assert_eq!(ApprovalId::parse(&id.as_uuid().to_string())?, id);
+    assert_ne!(ApprovalId::default(), id);
+    assert_eq!(
+        ApprovalId::parse("bad-approval")
+            .err()
+            .map(|error| error.code),
+        Some(ErrorCode::OrderValidationFailed)
+    );
+    let event = AuditEventId::new();
+    let operator = LocalUserId::from_static("operator");
+    let mut store = KillSwitchStore::new_closed(operator.clone(), "initial state");
+    let record = KillSwitch::open(operator, "operator action").with_audit_event_id(event.clone());
+    store.set(serde_json::from_value(serde_json::to_value(record)?)?);
+    assert!(store.current().is_open());
+    assert_eq!(store.current().audit_event_id, Some(event));
+    Ok(())
+}
+
+#[test]
+fn quote_availability_and_freshness_still_apply_without_a_price_collar() -> TestResult {
+    use ibkr_agent_gateway::testing::{
+        domain::MarketDataStatus,
+        risk::{RiskDecision, evaluate_live_limits},
+    };
+    let mut policy = live::live_limit_policy()?;
+    policy.max_price_deviation_bps = None;
+    let order = live::validated_order(live::account_id())?;
+    let mut context = live::live_limit_context()?;
+    assert!(matches!(
+        evaluate_live_limits(&order, &policy, &context),
+        RiskDecision::Allow { .. }
+    ));
+    context.market_snapshot.as_mut().ok_or("quote")?.data_status = MarketDataStatus::Unavailable;
+    assert!(
+        matches!(evaluate_live_limits(&order,&policy,&context),RiskDecision::Refuse{refusals} if refusals.iter().any(|r| r.code=="LIVE_MARKET_SNAPSHOT_MISSING"))
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_quantities_cannot_be_priced_including_unpriced_trailing_previews() -> TestResult {
+    use ibkr_agent_gateway::testing::{
+        domain::{AuditEventId, PreviewOrderType},
+        orders::{create_order_preview, create_order_preview_with_optional_cost},
+    };
+    use rust_decimal::Decimal;
+    let mut order = live::validated_order(live::account_id())?;
+    order.quantity.value = Decimal::ZERO;
+    assert_eq!(
+        create_order_preview(&order, AuditEventId::new(), None, None)
+            .err()
+            .map(|error| error.code),
+        Some(ErrorCode::OrderValidationFailed)
+    );
+    order.order_type = PreviewOrderType::TrailingStop;
+    order.trailing_amount = order.limit_price.take();
+    assert_eq!(
+        create_order_preview_with_optional_cost(&order, AuditEventId::new())
+            .err()
+            .map(|error| error.code),
+        Some(ErrorCode::OrderValidationFailed)
+    );
+    Ok(())
+}
+
+fn changes() -> ibkr_agent_gateway::testing::orders::OrderModifyFields {
+    use ibkr_agent_gateway::testing::orders::OrderModifyFields;
+    OrderModifyFields {
+        quantity: None,
+        limit_price: None,
+        stop_price: None,
+        trailing_amount: None,
+        trailing_percent: None,
+        time_in_force: None,
+    }
+}
+
+#[tokio::test]
+async fn empty_paper_changes_do_not_use_the_key_and_cancels_replay() -> TestResult {
+    use ibkr_agent_gateway::testing::{
+        config::PaperTradingConfig,
+        domain::{AccountId, BrokerOrderId},
+        orders::{
+            IdempotencyKey, LocalCandidatePaperWriter, PaperCancelRequest, PaperModifyRequest,
+            RefusingPaperWriter, cancel_paper_order, modify_paper_order,
+        },
+    };
+    let mut store = IdempotencyStore::default();
+    let account_id = AccountId::from_static("DU1234567");
+    let cancel = PaperCancelRequest {
+        paper_config: PaperTradingConfig {
+            enabled: true,
+            allowed_accounts: vec![account_id.clone()],
+        },
+        account_id,
+        broker_order_id: BrokerOrderId::from_static("123"),
+        idempotency_key: IdempotencyKey::new("order")?,
+    };
+    let modify = PaperModifyRequest {
+        paper_config: cancel.paper_config.clone(),
+        account_id: cancel.account_id.clone(),
+        broker_order_id: cancel.broker_order_id.clone(),
+        idempotency_key: cancel.idempotency_key.clone(),
+        changes: changes(),
+    };
+    let result = modify_paper_order(modify, &LocalCandidatePaperWriter, &mut store).await;
+    assert_eq!(
+        result.err().map(|error| error.code),
+        Some(ErrorCode::OrderValidationFailed)
+    );
+    assert!(store.is_empty());
+    let first = cancel_paper_order(cancel.clone(), &LocalCandidatePaperWriter, &mut store).await?;
+    assert_eq!(
+        cancel_paper_order(cancel, &RefusingPaperWriter, &mut store).await?,
+        first
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_modification_replays_the_receipt_without_dispatching_again() -> TestResult {
+    use ibkr_agent_gateway::testing::{
+        approval::ApprovalPurpose,
+        domain::BrokerOrderId,
+        orders::{LiveModifyRequest, RefusingLiveWriter, modify_live_order},
+    };
+    let submit = live::live_submit_request()?;
+    let broker_order_id = BrokerOrderId::from_static("123");
+    let mut approval = submit.approval;
+    approval.purpose = ApprovalPurpose::LiveModify(broker_order_id.clone());
+    let mut changes = changes();
+    changes.quantity = Some(submit.order.quantity.clone());
+    let request = LiveModifyRequest {
+        account_id: submit.order.account_id.clone(),
+        broker_order_id,
+        changes,
+        approved_order: submit.order,
+        approval,
+        idempotency_key: submit.idempotency_key,
+        live_config: submit.live_config,
+        live_scope_granted: true,
+        kill_switch: submit.kill_switch,
+        audit_available: true,
+        live_limit_context: submit.live_limit_context,
+        migration_checklist: submit.migration_checklist,
+    };
+    let mut store = IdempotencyStore::default();
+    let registry = live::live_policy_registry()?;
+    let first = modify_live_order(
+        request.clone(),
+        &LocalCandidateLiveWriter,
+        &registry,
+        &mut store,
+    )
+    .await?;
+    assert_eq!(
+        modify_live_order(request, &RefusingLiveWriter, &registry, &mut store).await?,
+        first
+    );
+    Ok(())
+}
