@@ -87,3 +87,44 @@ fn overflow_is_an_error_and_empty_books_have_no_artificial_totals() -> Result<()
     assert_eq!(exposure(&account(), &Book::new())?["currencies"], json!([]));
     Ok(())
 }
+
+#[test]
+fn stress_applies_combined_filters_and_signed_changes() -> Result<()> {
+    let book = parse(&rows(), &account())?;
+    let shock = Decimal::from(-20);
+    let all = stress(&book, shock, &json!({}))?;
+    assert_eq!(all["currencies"][0]["change"], "-100");
+    assert_eq!(all["currencies"][1]["change"], "-16.1");
+    let args = json!({"currency":"USD","contract_id":"234"});
+    let selected = stress(&book, shock, &args)?;
+    assert_eq!(selected["currencies"].as_array().map(Vec::len), Some(1));
+    assert_eq!(selected["currencies"][0]["change"], "1.95");
+    assert_eq!(
+        selected["currencies"][0]["positions"][0]["shocked_market_value"],
+        "-7.8"
+    );
+    assert!(stress(&book, shock, &json!({"currency":"EUR","contract_id":"123"})).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stress_validates_range_and_scope_of_the_shock()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let demo = create_demo_backend(Default::default())?;
+    let input = jsonschema::validator_for(&schema(STRESS))?;
+    let mut args = json!({"account_id":ACCOUNT,"shock_pct":"-100","currency":"USD"});
+    assert!(input.is_valid(&args));
+    let out = execute(demo.as_ref(), STRESS, &account(), &args).await?;
+    assert_eq!(out["currencies"][0]["change"], "-2000");
+    assert_eq!(out["simulation"], true);
+    for value in [json!("100.001"), json!("-101"), json!("2.56789"), json!(10)] {
+        args["shock_pct"] = value;
+        assert!(!input.is_valid(&args));
+        assert!(
+            execute(demo.as_ref(), STRESS, &account(), &args)
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}

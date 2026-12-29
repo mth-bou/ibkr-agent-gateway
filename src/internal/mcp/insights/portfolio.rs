@@ -3,7 +3,7 @@ use crate::internal::{
     backend::IbkrBackend,
     cpapi::mapper::wire_id,
     domain::{AccountId, CurrencyCode, ErrorCode, GatewayError},
-    mcp::schemas::object_schema,
+    mcp::schemas::{object_schema, object_schema_with_optional},
 };
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 const MAX_POSITIONS: usize = 500;
 const EXPOSURE: &str = "ibkr_portfolio_exposure";
+const STRESS: &str = "ibkr_portfolio_stress_test";
 type Result<T> = std::result::Result<T, GatewayError>;
 type Holdings = BTreeMap<String, Holding>; // contract id -> holding
 type Book = BTreeMap<String, Holdings>; // currency -> holdings
@@ -18,6 +19,18 @@ type Book = BTreeMap<String, Holdings>; // currency -> holdings
 pub(crate) fn schema(name: &str) -> Value {
     match name {
         EXPOSURE => object_schema(&["account_id"]),
+        STRESS => {
+            let mut input = object_schema_with_optional(
+                &["account_id", "shock_pct"],
+                &["contract_id", "currency"],
+            );
+            input["properties"]["contract_id"] = contract_schema();
+            input["properties"]["shock_pct"] = json!({
+                "type":"string","pattern":r"^[+-]?(?:100(?:\.0{1,4})?|[0-9]{1,2}(?:\.[0-9]{1,4})?)$",
+                "description":"Uniform change to signed market values, -100 to 100 percent. Optional contract and currency filters apply together."
+            });
+            input
+        }
         _ => Value::Bool(false),
     }
 }
@@ -26,12 +39,62 @@ pub(crate) async fn execute(
     backend: &dyn IbkrBackend,
     name: &str,
     account: &AccountId,
-    _args: &Value,
+    args: &Value,
 ) -> Result<Value> {
     match name {
         EXPOSURE => exposure(account, &positions(backend, account).await?),
+        STRESS => {
+            let shock = percentage(&args["shock_pct"], -Decimal::ONE_HUNDRED)?;
+            stress(&positions(backend, account).await?, shock, args)
+        }
         _ => Err(invalid("Unknown portfolio analysis")),
     }
+}
+
+fn contract_schema() -> Value {
+    json!({"type":"string","pattern":"^[1-9][0-9]{0,18}$"})
+}
+
+fn percentage(value: &Value, minimum: Decimal) -> Result<Decimal> {
+    value.as_str().and_then(|v| Decimal::from_str_exact(v).ok())
+        .filter(|pct| pct.scale() <= 4 && *pct >= minimum && *pct <= Decimal::ONE_HUNDRED)
+        .ok_or_else(|| invalid("Supply a percentage string within the allowed range with at most four decimal places"))
+}
+
+fn stress(book: &Book, shock: Decimal, args: &Value) -> Result<Value> {
+    let contract = args["contract_id"].as_str();
+    let currency = args["currency"].as_str();
+    let factor = shock
+        .checked_div(Decimal::ONE_HUNDRED)
+        .ok_or_else(overflow)?;
+    let mut currencies = Vec::new();
+    for (code, holdings) in book {
+        if currency.is_some_and(|c| c != code) {
+            continue;
+        }
+        let mut lines = Vec::new();
+        let mut impact = Decimal::ZERO;
+        for (id, h) in holdings {
+            if contract.is_some_and(|c| c != id) {
+                continue;
+            }
+            let change = h.value.checked_mul(factor).ok_or_else(overflow)?;
+            let after = h.value.checked_add(change).ok_or_else(overflow)?;
+            impact = impact.checked_add(change).ok_or_else(overflow)?;
+            lines.push(json!({"contract_id":id,"market_value":h.value,"change":change.normalize(),"shocked_market_value":after.normalize()}));
+        }
+        if !lines.is_empty() {
+            currencies.push(json!({"currency":code,"change":impact.normalize(),"positions":lines}));
+        }
+    }
+    if currencies.is_empty() {
+        return Err(invalid("No positions match the stress scenario"));
+    }
+    Ok(json!({
+        "simulation":true,"shock_pct":shock,"currencies":currencies,
+        "basis":"linear change in selected position values, excluding cash, FX, margin and derivative repricing",
+        "freshness":"unverified"
+    }))
 }
 
 fn invalid(message: &'static str) -> GatewayError {
