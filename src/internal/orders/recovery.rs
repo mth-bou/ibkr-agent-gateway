@@ -96,6 +96,16 @@ async fn recover(
             continue;
         }
         let approvals = audit_writer.reserved_approvals(&idempotency_key).await?;
+        // A single client order ID cannot establish the fate of all three
+        // bracket legs. Keep every approval reserved for operator review.
+        if approvals.len() > 1
+            || approvals
+                .iter()
+                .any(|approval| approval.purpose == ApprovalPurpose::LiveBracket)
+        {
+            report.unresolved += 1;
+            continue;
+        }
         let notional = if context.workflow == OrderIdempotencyWorkflow::Live {
             approved_notional(audit_writer, &approvals, &order).await?
         } else {
@@ -638,6 +648,63 @@ mod tests {
                 .map(|e| e.code),
             Some(ErrorCode::AuditWriteFailed)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_matching_leg_cannot_complete_a_bracket_reservation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::internal::approval::{ApprovalPurpose, ApprovalService};
+        use crate::internal::domain::{LocalUserId, OrderPreviewId};
+        for (workflow, account, purpose) in [
+            (
+                OrderIdempotencyWorkflow::Live,
+                "U1234567",
+                ApprovalPurpose::LiveBracket,
+            ),
+            (
+                OrderIdempotencyWorkflow::Paper,
+                "DU1234567",
+                ApprovalPurpose::Paper,
+            ),
+        ] {
+            let writer =
+                SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                    .await?;
+            let context = OrderIdempotencyRecoveryContext {
+                workflow,
+                operation: OrderIdempotencyOperation::Submit,
+                account_id: AccountId::from_static(account),
+                broker_order_id: None,
+            };
+            let mut service = ApprovalService::default();
+            let mut approvals = Vec::new();
+            for _ in 0..3 {
+                let approval = service.create_for(
+                    OrderPreviewId::new(),
+                    context.account_id.clone(),
+                    LocalUserId::from_static("operator"),
+                    300,
+                    purpose.clone(),
+                );
+                writer.append_approval(&approval).await?;
+                approvals.push(approval);
+            }
+            let key = IdempotencyKey::new("bracket")?;
+            writer
+                .insert_order_pending_with_approvals(&key, "hash", Some(&context), &approvals)
+                .await?;
+            let backend = OrderFixture::snapshot(vec![broker_order(
+                account,
+                key.as_str(),
+                ReadOnlyOrderStatus::Filled,
+            )]);
+            let report = recover(&writer, &backend).await?;
+            assert_eq!((report.completed, report.unresolved), (0, 1));
+            assert_eq!(writer.reserved_approvals(&key).await?.len(), 3);
+            assert!(writer.replay_order_idempotency(&key, "hash").await.is_err());
+            assert!(writer.pending_live_orders().await?.is_empty());
+        }
         Ok(())
     }
 }
