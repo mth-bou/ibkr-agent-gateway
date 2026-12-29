@@ -8,12 +8,12 @@ use crate::internal::{
     cpapi::{ClientPortalClient, orders_write::is_paper_account},
     domain::{AccountId, ErrorCode, GatewayError},
     encoding::bytes_to_lower_hex,
+    private_fs,
 };
 use clap::{Args, ValueEnum};
 use clients::Client;
 use serde_json::{Value, json};
 use std::{
-    fs::{DirBuilder, OpenOptions},
     io::{self, BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
 };
@@ -237,15 +237,7 @@ impl InitOptions {
 }
 
 fn write_private(path: &Path, contents: &[u8]) -> Result<(), GatewayError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-        .open(path)
+    private_fs::create_file(path)
         .and_then(|mut file| {
             file.write_all(contents)?;
             file.sync_all()
@@ -282,13 +274,7 @@ pub(super) fn run(mut options: InitOptions, json: bool) -> Result<(), GatewayErr
     options
         .remote
         .configure(&mut config, &directory, client, profile)?;
-    let mut builder = DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&directory).map_err(|_| GatewayError::new(
+    private_fs::create_dir(&directory).map_err(|_| GatewayError::new(
         ErrorCode::ConfigInvalid, "Cannot create a new profile directory", false,
         Some("Choose an unused --directory under a writable parent. Existing profiles are never overwritten".into())
     ))?;

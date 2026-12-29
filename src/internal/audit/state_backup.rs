@@ -80,7 +80,8 @@ impl SqliteAuditWriter {
         let destination = destination.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let envelope = stage.path.join("backup.ibkr");
-            let mut output = private_file(&envelope)?;
+            let mut output =
+                crate::internal::private_fs::create_file(&envelope).map_err(|_| backup_error())?;
             let mut input = File::open(snapshot).map_err(|_| backup_error())?;
             let mut mac = authenticator(&key)?;
             mac.update(MAGIC);
@@ -163,7 +164,9 @@ pub async fn restore_state(
         if magic != MAGIC {
             return Err(authentication_error());
         }
-        let mut output = private_file(&stage.path.join("snapshot.sqlite"))?;
+        let mut output =
+            crate::internal::private_fs::create_file(&stage.path.join("snapshot.sqlite"))
+                .map_err(|_| backup_error())?;
         let mut mac = authenticator(&verify_key)?;
         mac.update(MAGIC);
         let (bytes, sha256) = transfer(
@@ -297,17 +300,6 @@ fn transfer(
     ))
 }
 
-fn private_file(path: &Path) -> Result<File, GatewayError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path).map_err(|_| backup_error())
-}
-
 fn publish(source: &Path, destination: &Path) -> Result<(), GatewayError> {
     // Same-filesystem hard-link publication is atomic and never replaces an entry.
     std::fs::hard_link(source, destination).map_err(|_| backup_error())?;
@@ -336,14 +328,7 @@ impl Stage {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let path = parent.join(format!(".ibkr-state-{}", uuid::Uuid::new_v4()));
-        #[cfg(unix)]
-        let created = {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new().mode(0o700).create(&path)
-        };
-        #[cfg(not(unix))]
-        let created = std::fs::create_dir(&path);
-        created.map_err(|_| backup_error())?;
+        crate::internal::private_fs::create_dir(&path).map_err(|_| backup_error())?;
         Ok(Self { path })
     }
 }

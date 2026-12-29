@@ -22,6 +22,7 @@ pub(crate) mod mcp;
 pub(crate) mod oauth;
 pub(crate) mod observability;
 pub(crate) mod orders;
+pub(crate) mod private_fs;
 pub(crate) mod provider_compat;
 pub(crate) mod risk;
 pub(crate) mod sidecar;
