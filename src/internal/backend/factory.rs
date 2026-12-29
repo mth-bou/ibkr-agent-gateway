@@ -9,7 +9,7 @@ use std::sync::Arc;
 use url::Url;
 
 /// Backend factory input.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BackendFactoryConfig {
     /// Backend kind.
     pub backend: BrokerBackendKind,
@@ -21,6 +21,16 @@ pub struct BackendFactoryConfig {
     pub verify_tls: bool,
     /// Key used to HMAC account identifiers in audit records.
     pub audit_hmac_key: Arc<AuditHmacKey>,
+}
+
+impl std::fmt::Debug for BackendFactoryConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BackendFactoryConfig")
+            .field("backend", &self.backend)
+            .field("verify_tls", &self.verify_tls)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Creates a boxed backend from configuration.
