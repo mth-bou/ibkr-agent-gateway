@@ -8,7 +8,7 @@ use crate::internal::domain::{
 };
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 type Result<T> = std::result::Result<T, GatewayError>;
@@ -103,16 +103,8 @@ impl ClientPortalClient {
         // One deadline for account initialization, metadata and the snapshot pre-flight.
         tokio::time::timeout(self.timeout, async {
             self.initialize_trading().await?;
-            let mut definitions: Value = self
-                .get_json(&["trsrv", "secdef"], &[("conids", &conids)])
-                .await?;
-            let metadata = ordered_rows(
-                definitions
-                    .get_mut("secdef")
-                    .ok_or_else(invalid_broker_response)?
-                    .take(),
-                &names,
-            )?;
+            let metadata = self.batch_definitions(&names).await?;
+            self.prepare_derivatives(&metadata).await?;
             let fetch = || async {
                 self.get_json::<Value>(
                     &["iserver", "marketdata", "snapshot"],
@@ -146,6 +138,70 @@ impl ClientPortalClient {
             )
         })?
     }
+
+    async fn batch_definitions(&self, names: &[&str]) -> Result<Vec<Value>> {
+        let mut definitions: Value = self
+            .get_json(&["trsrv", "secdef"], &[("conids", &names.join(","))])
+            .await?;
+        let rows = definitions
+            .get_mut("secdef")
+            .ok_or_else(invalid_broker_response)?;
+        ordered_rows(rows.take(), names)
+    }
+
+    // Client Portal requires a security search before subscribing to derivatives.
+    // Resolve the underlying's ticker separately: the derivative can use a different symbol.
+    async fn prepare_derivatives(&self, metadata: &[Value]) -> Result<()> {
+        let mut underlyings = BTreeSet::new();
+        for row in metadata {
+            if matches!(
+                row["assetClass"].as_str(),
+                Some("OPT" | "FOP" | "FUT" | "WAR" | "IOPT" | "CFD")
+            ) {
+                let underlying = wire_id(&row["undConid"])
+                    .filter(|id| {
+                        Self::valid_conid(id) && wire_id(&row["conid"]).as_ref() != Some(id)
+                    })
+                    .ok_or_else(unverified_underlying)?;
+                underlyings.insert(underlying);
+            }
+        }
+        if underlyings.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<_> = underlyings.iter().map(String::as_str).collect();
+        let definitions = self.batch_definitions(&ids).await?;
+        let mut cadence = tokio::time::interval(Duration::from_millis(125));
+        cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        for (id, definition) in ids.into_iter().zip(definitions) {
+            let symbol = definition["ticker"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && s.len() <= 64 && !s.contains(char::is_control))
+                .ok_or_else(unverified_underlying)?;
+            cadence.tick().await;
+            let hits: Vec<Value> = self
+                .get_json(&["iserver", "secdef", "search"], &[("symbol", symbol)])
+                .await?;
+            if hits
+                .iter()
+                .filter(|hit| wire_id(&hit["conid"]).as_deref() == Some(id))
+                .count()
+                != 1
+            {
+                return Err(unverified_underlying());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn unverified_underlying() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::BrokerCapabilityUnavailable,
+        "Client Portal could not verify the derivative's underlying contract",
+        false,
+        None,
+    )
 }
 
 // Preserve caller order and reject missing, repeated and unexpected contract IDs.
@@ -186,7 +242,7 @@ mod tests {
         )
     }
 
-    async fn fixtures(server: &MockServer) {
+    async fn snapshot_metadata(server: &MockServer, metadata: Value) {
         Mock::given(method("GET"))
             .and(path("/iserver/accounts"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
@@ -196,18 +252,41 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/trsrv/secdef"))
             .and(query_param("conids", "1,2"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"secdef":[
-                {"conid":2,"currency":"EUR","assetClass":"OPT","multiplier":50,"undConid":8314},
-                {"conid":1,"currency":"USD","assetClass":"OPT","multiplier":"100","undConid":"265598"}
-            ]})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"secdef":metadata})))
             .expect(1)
             .mount(server)
             .await;
     }
 
+    async fn fixtures(server: &MockServer) {
+        snapshot_metadata(server, json!([
+            {"conid":2,"currency":"EUR","assetClass":"OPT","multiplier":50,"undConid":8314},
+            {"conid":1,"currency":"USD","assetClass":"OPT","multiplier":"100","undConid":"265598"}
+        ])).await;
+        Mock::given(method("GET"))
+            .and(path("/trsrv/secdef"))
+            .and(query_param("conids", "265598,8314"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"secdef":[
+                {"conid":8314,"ticker":"IBM"},{"conid":"265598","ticker":"AAPL"}
+            ]})))
+            .expect(1)
+            .mount(server)
+            .await;
+        for (symbol, id) in [("AAPL", json!(265598)), ("IBM", json!("8314"))] {
+            Mock::given(method("GET"))
+                .and(path("/iserver/secdef/search"))
+                .and(query_param("symbol", symbol))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!([{"conid":42},{"conid":id}])),
+                )
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+    }
+
     #[tokio::test]
-    async fn one_request_per_stage_preserves_contract_identity_and_handles_preflight() -> TestResult
-    {
+    async fn derivative_search_precedes_subscription_and_preserves_quote_identity() -> TestResult {
         let server = MockServer::start().await;
         fixtures(&server).await;
         let quote = || {
@@ -242,6 +321,22 @@ mod tests {
             assert!(client.grouped_market_quotes(&invalid).await.is_err());
         }
         let quotes = client.grouped_market_quotes(&ids).await?;
+        let requests = server.received_requests().await.ok_or("requests")?;
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.url.path())
+                .collect::<Vec<_>>(),
+            [
+                "/iserver/accounts",
+                "/trsrv/secdef",
+                "/trsrv/secdef",
+                "/iserver/secdef/search",
+                "/iserver/secdef/search",
+                "/iserver/marketdata/snapshot",
+                "/iserver/marketdata/snapshot"
+            ]
+        );
         assert_eq!(quotes[0].currency.as_str(), "USD");
         assert_eq!(quotes[0].last.as_ref().ok_or("last")?.amount, Decimal::TEN);
         assert_eq!(quotes[1].contract_id, ids[1]);
@@ -249,6 +344,74 @@ mod tests {
         assert_eq!(
             quotes[1].data_status,
             crate::internal::domain::MarketDataStatus::Delayed
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_underlying_is_searched_once_and_must_match_before_subscription() -> TestResult {
+        for hits in [json!([{"conid":42}]), json!([{"conid":3},{"conid":"3"}])] {
+            let server = MockServer::start().await;
+            snapshot_metadata(
+                &server,
+                json!([
+                    {"conid":1,"assetClass":"OPT","undConid":3},
+                    {"conid":2,"assetClass":"OPT","undConid":"3"}
+                ]),
+            )
+            .await;
+            Mock::given(method("GET"))
+                .and(path("/trsrv/secdef"))
+                .and(query_param("conids", "3"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"secdef":[{"conid":3,"ticker":"ABC"}]})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/iserver/secdef/search"))
+                .and(query_param("symbol", "ABC"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(hits))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let ids = [ContractId::from_static("1"), ContractId::from_static("2")];
+            assert_eq!(
+                client(&server)?
+                    .grouped_option_greeks(&ids)
+                    .await
+                    .err()
+                    .map(|e| e.code),
+                Some(ErrorCode::BrokerCapabilityUnavailable)
+            );
+            assert_eq!(server.received_requests().await.ok_or("requests")?.len(), 4);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ordinary_stocks_skip_search_and_unidentified_derivatives_fail_closed() -> TestResult {
+        let server = MockServer::start().await;
+        let client = client(&server)?;
+        client
+            .prepare_derivatives(&[json!({"conid":1,"assetClass":"STK","undConid":0})])
+            .await?;
+        for id in [Value::Null, json!(0), json!(1), json!("1,2")] {
+            assert!(
+                client
+                    .prepare_derivatives(&[json!({"conid":1,"assetClass":"FOP","undConid":id})])
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            server
+                .received_requests()
+                .await
+                .ok_or("requests")?
+                .is_empty()
         );
         Ok(())
     }

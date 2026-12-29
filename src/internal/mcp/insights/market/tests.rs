@@ -9,7 +9,7 @@ use crate::internal::{
 use std::sync::Arc;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
+    matchers::{method, path, query_param},
 };
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -229,14 +229,23 @@ async fn portal(
     policy: MarketDataPolicy,
     row: Value,
 ) -> std::result::Result<Box<dyn IbkrBackend>, Box<dyn std::error::Error>> {
+    for (id, definition) in [
+        (
+            "700001",
+            json!({"conid":700001,"assetClass":"OPT","currency":"USD","multiplier":"100","undConid":265598}),
+        ),
+        ("265598", json!({"conid":265598,"ticker":"AAPL"})),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/trsrv/secdef"))
+            .and(query_param("conids", id))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"secdef":[definition]})))
+            .mount(server)
+            .await;
+    }
     for (endpoint, body) in [
         ("/iserver/accounts", json!({})),
-        (
-            "/trsrv/secdef",
-            json!({"secdef":[
-                {"conid":700001,"assetClass":"OPT","currency":"USD","multiplier":"100","undConid":265598}
-            ]}),
-        ),
+        ("/iserver/secdef/search", json!([{"conid":"265598"}])),
         ("/iserver/marketdata/snapshot", json!([row])),
     ] {
         Mock::given(method("GET"))
