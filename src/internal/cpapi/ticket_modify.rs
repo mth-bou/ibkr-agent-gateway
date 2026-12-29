@@ -4,7 +4,7 @@ use super::{
     ClientPortalClient,
     live_writer::{
         build_submit_body, interpret_cancel_response, invalid_response, is_modify_accepted_status,
-        read_broker_order_id, validate_single_order_target,
+        read_acknowledgement, validate_single_order_target,
     },
 };
 use crate::internal::{
@@ -121,16 +121,7 @@ pub(super) async fn modify_ticket(
         _ => None,
     }
     .ok_or_else(invalid_response)?;
-    if object.contains_key("error")
-        || object.contains_key("id")
-        || read_broker_order_id(object).as_ref() != Some(broker_order_id)
-    {
-        return Err(invalid_response());
-    }
-    let status = object
-        .get("order_status")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let (_, status) = read_acknowledgement(object, account, Some(broker_order_id))?;
     let accepted = status.as_deref().is_some_and(is_modify_accepted_status);
     if status.as_deref().is_some_and(is_confirmed_status) {
         store

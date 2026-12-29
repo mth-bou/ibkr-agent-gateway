@@ -55,7 +55,8 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
         let body = build_submit_body(order, idempotency_key)?;
         let path = ["iserver", "account", order.account_id.as_str(), "orders"];
         let response: Value = self.client.post_order(&path, &body).await?;
-        let (broker_order_id, broker_status) = interpret_submit_response(&response)?;
+        let (broker_order_id, broker_status) =
+            interpret_submit_response(&response, &order.account_id)?;
         remember_submit(
             &self.client,
             self.ticket_store.as_ref(),
@@ -123,11 +124,21 @@ impl LiveOrderWriter for ClientPortalLiveWriter {
 
 pub(super) fn interpret_submit_response(
     response: &Value,
+    account: &AccountId,
 ) -> Result<(BrokerOrderId, Option<String>), GatewayError> {
     let [single] = response.as_array().ok_or_else(invalid_response)?.as_slice() else {
         return Err(invalid_response());
     };
     let object = single.as_object().ok_or_else(invalid_response)?;
+    read_acknowledgement(object, account, None)
+}
+
+/// A prompt, a foreign target, or a malformed status cannot confirm any write.
+pub(super) fn read_acknowledgement(
+    object: &Map<String, Value>,
+    account: &AccountId,
+    expected: Option<&BrokerOrderId>,
+) -> Result<(BrokerOrderId, Option<String>), GatewayError> {
     if ["id", "message", "messageIds", "error"]
         .iter()
         .any(|key| object.contains_key(*key))
@@ -141,14 +152,27 @@ pub(super) fn interpret_submit_response(
     }
     let id = read_broker_order_id(object).ok_or_else(invalid_response)?;
     validate_single_order_target(&id).map_err(|_| invalid_response())?;
+    if expected.is_some_and(|expected| expected != &id)
+        || ["account", "acctId", "accountId"]
+            .iter()
+            .filter_map(|field| object.get(*field))
+            .any(|value| !value.is_null() && value.as_str() != Some(account.as_str()))
+    {
+        return Err(invalid_response());
+    }
     let status = object
         .get("order_status")
-        .map(|v| v.as_str().map(str::to_owned).ok_or_else(invalid_response))
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or_else(invalid_response)
+        })
         .transpose()?;
     Ok((id, status))
 }
 
-pub(super) fn read_broker_order_id(object: &Map<String, Value>) -> Option<BrokerOrderId> {
+fn read_broker_order_id(object: &Map<String, Value>) -> Option<BrokerOrderId> {
     object
         .get("order_id")
         .and_then(|value| match value {
@@ -165,18 +189,7 @@ pub(super) fn interpret_cancel_response(
     expected: &BrokerOrderId,
 ) -> Result<(bool, Option<String>), GatewayError> {
     let object = response.as_object().ok_or_else(invalid_response)?;
-    if object.contains_key("error")
-        || read_broker_order_id(object).as_ref() != Some(expected)
-        || object
-            .get("account")
-            .is_some_and(|value| !value.is_null() && value.as_str() != Some(account.as_str()))
-    {
-        return Err(invalid_response());
-    }
-    let broker_status = object
-        .get("order_status")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let (_, broker_status) = read_acknowledgement(object, account, Some(expected))?;
     let accepted = match broker_status.as_deref() {
         Some(status) => is_cancel_accepted_status(status),
         None => object.get("msg").and_then(Value::as_str) == Some("Request was submitted"),

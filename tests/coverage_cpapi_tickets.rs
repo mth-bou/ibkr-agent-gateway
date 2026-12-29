@@ -140,3 +140,98 @@ async fn sell_trailing_stop_keeps_its_initial_threshold() -> TestResult {
     assert_eq!(result.broker_order_id.as_str(), "23");
     Ok(())
 }
+
+fn quantity_change() -> ibkr_agent_gateway::testing::orders::OrderModifyFields {
+    use ibkr_agent_gateway::testing::{domain::Quantity, orders::OrderModifyFields};
+    OrderModifyFields {
+        quantity: Some(Quantity::new(Decimal::from(2))),
+        limit_price: None,
+        stop_price: None,
+        trailing_amount: None,
+        trailing_percent: None,
+        time_in_force: None,
+    }
+}
+
+#[tokio::test]
+async fn contradictory_acknowledgements_cannot_confirm_writes() -> TestResult {
+    use ibkr_agent_gateway::testing::{
+        audit::{AuditHmacKey, SqliteAuditWriter},
+        domain::BrokerOrderId,
+    };
+    use std::sync::Arc;
+    let order = live::validated_order(AccountId::from_static("DU1234567"))?;
+    let key = IdempotencyKey::new("order")?;
+    let target = BrokerOrderId::from_static("23");
+    for extra in [
+        json!({"account":"DU9999999"}),
+        json!({"acctId":"DU9999999"}),
+        json!({"messageIds":["warning"]}),
+        json!({"message":["warning"]}),
+        json!({"order_status":false,"msg":"Request was submitted"}),
+        json!({"order_status":"  "}),
+    ] {
+        let server = MockServer::start().await;
+        let db =
+            SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?))
+                .await?;
+        let writer = paper(&server)?.with_ticket_store(db);
+        let mut reply = json!({"order_id":"23","order_status":"Submitted"});
+        reply
+            .as_object_mut()
+            .ok_or("reply")?
+            .extend(extra.as_object().ok_or("extra")?.clone());
+        let target_path = "/iserver/account/DU1234567/order/23";
+        let submit_path = "/iserver/account/DU1234567/orders";
+        Mock::given(method("POST"))
+            .and(path(submit_path))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([{"order_id":"23","order_status":"Submitted"}])),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(submit_path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([reply])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(target_path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([reply])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(target_path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+            .expect(1)
+            .mount(&server)
+            .await;
+        writer.submit_paper(&order, &key).await?;
+        let live = ClientPortalLiveWriter::new(client(&server)?);
+        let submit = live.submit_live(&order, &key).await;
+        let modify = writer
+            .modify_paper(&order.account_id, &target, &quantity_change(), &key)
+            .await;
+        let cancel = live.cancel_live(&order.account_id, &target, &key).await;
+        for error in [submit.err(), modify.err(), cancel.err()] {
+            assert_eq!(
+                error.map(|e| e.code),
+                Some(ErrorCode::BrokerResponseInvalid),
+                "{extra}"
+            );
+        }
+        // A contradictory modification cannot make its proposed ticket reusable.
+        assert!(
+            writer
+                .modify_paper(&order.account_id, &target, &quantity_change(), &key)
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
