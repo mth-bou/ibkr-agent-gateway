@@ -135,12 +135,13 @@ impl SqliteAuditWriter {
             .audit_hmac_key
             .compute_account_id_hash(validated_group.account_id.as_str())?;
         query(
-            "INSERT OR REPLACE INTO order_groups (group_id, account_id, payload_json, created_at) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR REPLACE INTO order_groups (group_id, account_id, payload_json, created_at, parent_preview_id) VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .bind(preview.group_id.as_uuid().to_string())
         .bind(account_id_hash.as_str())
         .bind(payload)
         .bind(time::OffsetDateTime::now_utc().unix_timestamp())
+        .bind(preview.parent.preview_id.as_uuid().to_string())
         .execute(&self.pool)
         .await
         .audit_context("insert order group record")?;
@@ -154,17 +155,28 @@ impl SqliteAuditWriter {
         take_profit_preview_id: &OrderPreviewId,
         stop_loss_preview_id: &OrderPreviewId,
     ) -> Result<Option<OrderGroupRecord>, GatewayError> {
-        let rows = query("SELECT payload_json FROM order_groups ORDER BY created_at DESC")
-            .fetch_all(&self.pool)
-            .await
-            .audit_context("load order group records")?;
-
-        for row in rows {
-            let payload_json = row
-                .try_get::<String, _>("payload_json")
+        // A parent preview belongs to a single group. Bound even corrupt
+        // or duplicate data before decoding any of the three legs.
+        let rows =
+            query("SELECT payload_json FROM order_groups WHERE parent_preview_id = ?1 LIMIT 2")
+                .bind(parent_preview_id.as_uuid().to_string())
+                .fetch_all(&self.pool)
+                .await
+                .audit_context("load order group records")?;
+        if rows.len() > 1 {
+            return Err(GatewayError::new(
+                ErrorCode::ApprovalPreviewMismatch,
+                "Parent preview belongs to multiple order groups",
+                false,
+                None,
+            ));
+        }
+        if let Some(row) = rows.first() {
+            let payload_json: &str = row
+                .try_get("payload_json")
                 .audit_context("decode order group payload_json")?;
             let record: OrderGroupRecord =
-                deserialize_audit_payload(&payload_json, "order group record", "bracket preview")?;
+                deserialize_audit_payload(payload_json, "order group record", "bracket preview")?;
             if &record.preview.parent.preview_id == parent_preview_id
                 && &record.preview.take_profit.preview_id == take_profit_preview_id
                 && &record.preview.stop_loss.preview_id == stop_loss_preview_id

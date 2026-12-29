@@ -72,6 +72,7 @@ impl SqliteAuditWriter {
             .await
             .audit_context("apply ticket cancellation migration")?;
         ensure_order_idempotency_columns(&mut schema).await?;
+        ensure_group_lookup(&mut schema).await?;
         // A wall-clock second is not a unique version for concurrent broker observations.
         if query("SELECT 1 FROM pragma_table_info('live_orders_pending') WHERE name = 'revision'")
             .fetch_optional(&mut *schema)
@@ -210,5 +211,29 @@ async fn ensure_order_idempotency_columns(
         .execute(&mut *tx)
         .await
         .audit_context("backfill order idempotency updated_at")?;
+    Ok(())
+}
+
+async fn ensure_group_lookup(tx: &mut sqlx_sqlite::SqliteConnection) -> Result<(), GatewayError> {
+    // Migrate once under the same schema lock as the receipt columns. Keep
+    // invalid historical rows for inspection without parsing them on every submit.
+    if query("SELECT 1 FROM pragma_table_info('order_groups') WHERE name = 'parent_preview_id'")
+        .fetch_optional(&mut *tx)
+        .await
+        .audit_context("inspect bracket lookup")?
+        .is_none()
+    {
+        query("ALTER TABLE order_groups ADD COLUMN parent_preview_id TEXT")
+            .execute(&mut *tx)
+            .await
+            .audit_context("add bracket lookup")?;
+        query("UPDATE order_groups SET parent_preview_id = json_extract(payload_json, '$.preview.parent.preview_id')
+               WHERE json_valid(payload_json)")
+            .execute(&mut *tx).await.audit_context("index historical brackets")?;
+    }
+    query("CREATE INDEX IF NOT EXISTS bracket_by_parent ON order_groups(parent_preview_id)")
+        .execute(&mut *tx)
+        .await
+        .audit_context("index bracket parents")?;
     Ok(())
 }

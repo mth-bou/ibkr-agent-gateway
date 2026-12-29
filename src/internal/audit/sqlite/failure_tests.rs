@@ -121,3 +121,58 @@ fn driver_failures_hide_sensitive_paths_and_raw_driver_text() {
         assert_closed(Err::<(), _>(failure).audit_context("read snapshot"));
     }
 }
+
+#[tokio::test]
+async fn legacy_brackets_use_indexed_lookup_even_with_unrelated_corrupt_records() -> Test {
+    use crate::internal::domain::OrderGroupId;
+    use crate::internal::orders::create_bracket_order_preview;
+    let url = format!(
+        "sqlite:file:lookup-{}?mode=memory&cache=shared",
+        uuid::Uuid::new_v4()
+    );
+    let pool = SqlitePool::connect(&url).await?;
+    query(include_str!("../migrations/0004_order_groups.sql"))
+        .execute(&pool)
+        .await?;
+    let parent = limit_order()?;
+    let group = ValidatedOrderGroup {
+        group_id: OrderGroupId::new(),
+        account_id: parent.account_id.clone(),
+        parent,
+        take_profit: limit_order()?,
+        stop_loss: limit_order()?,
+    };
+    let preview = create_bracket_order_preview(&group)?;
+    let legacy = OrderGroupRecord {
+        preview,
+        validated_group: group.clone(),
+    };
+    query("INSERT INTO order_groups VALUES (?1,'hash',?2,0), ('unrelated','hash','not-json',1)")
+        .bind(group.group_id.as_uuid().to_string())
+        .bind(serde_json::to_string(&legacy)?)
+        .execute(&pool)
+        .await?;
+    let db = SqliteAuditWriter::connect(&url, Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let lookup = || {
+        db.load_order_group_for_previews(
+            &group.parent.preview_id,
+            &group.take_profit.preview_id,
+            &group.stop_loss.preview_id,
+        )
+    };
+    assert_eq!(lookup().await?, Some(legacy));
+    let plan=query("EXPLAIN QUERY PLAN SELECT payload_json FROM order_groups WHERE parent_preview_id=?1 LIMIT 2")
+        .bind(group.parent.preview_id.as_uuid().to_string()).fetch_one(&pool).await?;
+    assert!(
+        plan.try_get::<&str, _>("detail")?
+            .contains("bracket_by_parent")
+    );
+    let other = ValidatedOrderGroup {
+        group_id: OrderGroupId::new(),
+        ..group.clone()
+    };
+    db.append_order_group(&create_bracket_order_preview(&other)?, &other)
+        .await?;
+    assert!(matches!(lookup().await, Err(e) if e.code==ErrorCode::ApprovalPreviewMismatch));
+    Ok(())
+}
