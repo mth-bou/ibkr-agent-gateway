@@ -237,6 +237,53 @@ fn response_body(response: &HttpResponse) -> Result<Value, serde_json::Error> {
 }
 
 #[tokio::test]
+async fn http_reports_and_audits_the_missing_market_scope_before_dispatch()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::internal::auth::{MARKETDATA_READ, ORDERS_PREVIEW, PORTFOLIO_READ};
+    let harness = Harness::new().await?;
+    let runtime = harness.http()?;
+    let cache = cached_keys(&harness)?;
+    for (name, scope, args) in [
+        (
+            "ibkr_portfolio_performance",
+            PORTFOLIO_READ,
+            json!({"account_id":"DU1234567","benchmark_contract_id":"265598"}),
+        ),
+        (
+            "ibkr_order_impact",
+            ORDERS_PREVIEW,
+            json!({"account_id":"DU1234567","preview_id":uuid::Uuid::new_v4()}),
+        ),
+    ] {
+        let response = handle_http_request(
+            &runtime,
+            &cache,
+            http_request(
+                "/mcp",
+                signed_headers(json!({"scope":scope}))?,
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":name,"arguments":args}}),
+            )?,
+        )
+        .await;
+        assert_eq!(response.status, 403, "{name}");
+        assert_eq!(
+            response_body(&response)?["error"],
+            json!(ErrorCode::AuthMissingScope)
+        );
+        let tail = harness
+            .audit
+            .tail_verified(AuditTailRequest::new(1))
+            .await?;
+        let event = &tail.events[0].event;
+        assert_eq!(event.result_status, AuditResultStatus::DeniedScope);
+        assert_eq!(event.tool_name.as_deref(), Some(name));
+        assert_eq!(event.scopes, [MARKETDATA_READ]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_unknown_signing_key_requests_one_early_refresh_before_refusing_access()
 -> Result<(), Box<dyn std::error::Error>> {
     let harness = Harness::new().await?;

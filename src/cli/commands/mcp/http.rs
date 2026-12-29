@@ -462,10 +462,12 @@ async fn authorize_http_jsonrpc(
         let tool_name = body["params"]["name"]
             .as_str()
             .unwrap_or("<missing-tool-name>");
+        let args = body["params"].get("arguments").unwrap_or(&Value::Null);
         if let Some(tool) = crate::internal::mcp::registry::find_local_tool_schema(tool_name)
-            && !context.scopes.contains(&tool.scope)
+            && let Some(missing) = std::iter::once(tool.scope.as_str())
+                .chain(crate::internal::mcp::insights::extra_scope(tool_name, args))
+                .find(|scope| !context.scopes.contains(scope))
         {
-            let args = body["params"].get("arguments").unwrap_or(&Value::Null);
             let audit_context = crate::internal::mcp::audit::McpAuditContext {
                 user_id: context.user_id.clone(),
                 request_id: context.request_id.clone(),
@@ -484,7 +486,7 @@ async fn authorize_http_jsonrpc(
                     .map_err(audit_unavailable_http_response)?,
                 ),
             };
-            record_mcp_tool_audit(audit_writer, &audit_context, tool_name, &tool.scope, None)
+            record_mcp_tool_audit(audit_writer, &audit_context, tool_name, missing, None)
                 .await
                 .map_err(audit_unavailable_http_response)?;
             let error = GatewayError::new(
@@ -497,7 +499,7 @@ async fn authorize_http_jsonrpc(
                 audit_writer,
                 &audit_context,
                 tool_name,
-                &tool.scope,
+                missing,
                 Some(&Err(error)),
             )
             .await

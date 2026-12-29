@@ -160,15 +160,19 @@ pub(crate) fn find(name: &str) -> Option<&'static Insight> {
     TOOLS.iter().find(|t| t.name == name)
 }
 
+pub(crate) fn extra_scope(name: &str, args: &Value) -> Option<&'static str> {
+    (name == "ibkr_order_impact"
+        || (name == "ibkr_portfolio_performance" && args.get("benchmark_contract_id").is_some()))
+    .then_some(MARKETDATA_READ)
+}
+
 pub(super) fn enforce_extra_scopes(
     name: &str,
     args: &Value,
     scopes: &ScopeSet,
 ) -> Result<(), GatewayError> {
-    if name == "ibkr_order_impact"
-        || (name == "ibkr_portfolio_performance" && args.get("benchmark_contract_id").is_some())
-    {
-        enforce_scope(scopes, MARKETDATA_READ)?;
+    if let Some(scope) = extra_scope(name, args) {
+        enforce_scope(scopes, scope)?;
     }
     Ok(())
 }
