@@ -151,10 +151,22 @@ fn backend_error(backend: BrokerBackendKind, code: ErrorCode) -> GatewayError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::internal::{
-        backend::{FakeBackend, FakeFixtureStore},
-        domain::BrokerSessionStatus,
-    };
+    #[tokio::test]
+    async fn stalled_audit_diagnostics_fail_closed_without_waiting_on_the_broker()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = CliRuntime::load(None).await?;
+        let lease = runtime.audit_writer.test_pool().acquire().await?;
+        tokio::time::pause();
+        let error = run(&runtime, true)
+            .await
+            .err()
+            .ok_or("verification succeeded without storage")?;
+        tokio::time::resume();
+        drop(lease);
+        assert_eq!(error.code, ErrorCode::AuditWriteFailed);
+        assert!(runtime.audit_writer.verify_chain().await?.chain_valid);
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stalled_relay_and_malformed_broker_responses_have_distinct_guidance()
@@ -184,51 +196,6 @@ mod tests {
                 .ok_or("missing guidance")?
                 .contains("base_url")
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn nonusable_sessions_without_an_error_code_are_never_reported_as_healthy()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut runtime = CliRuntime::load(None).await?;
-        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir(&root)?;
-        for (status, expected) in [
-            (
-                BrokerSessionVisibility::ManualActionRequired,
-                ErrorCode::BrokerSessionRequired,
-            ),
-            (
-                BrokerSessionVisibility::Unavailable,
-                ErrorCode::BrokerBackendUnavailable,
-            ),
-        ] {
-            let session = BrokerSessionStatus {
-                status,
-                backend: BrokerBackendKind::Fake,
-                checked_at: time::OffsetDateTime::now_utc(),
-                last_keepalive_at: None,
-                user_action: None,
-                error_code: None,
-            };
-            std::fs::write(
-                root.join("session_status_usable.json"),
-                serde_json::to_vec(&session)?,
-            )?;
-            runtime.backend = Box::new(FakeBackend::new(FakeFixtureStore::new(&root)));
-            let error = run(&runtime, true)
-                .await
-                .err()
-                .ok_or("invalid session accepted")?;
-            assert_eq!(error.code, expected);
-            assert!(
-                error
-                    .user_action
-                    .ok_or("missing fixture guidance")?
-                    .contains("fixture_root")
-            );
-        }
-        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 }

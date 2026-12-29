@@ -26,12 +26,6 @@ async fn standalone_commands_cannot_be_routed_through_the_local_simulator() -> T
             .ok_or("command unexpectedly succeeded")?;
         assert_eq!(error.code, ErrorCode::ConfigInvalid);
     }
-    let error = run(parse(&["--config", "unused", "init"])?)
-        .await
-        .err()
-        .ok_or("command unexpectedly succeeded")?;
-    assert_eq!(error.code, ErrorCode::ConfigInvalid);
-    assert!(error.message.contains("--directory"));
     Ok(())
 }
 

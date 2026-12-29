@@ -80,3 +80,102 @@ fn compatibility_probe_on_unavailable_loopback_root_redacts_the_configured_token
     assert!(message.contains("request") || message.contains("exchange"));
     Ok(())
 }
+
+#[tokio::test]
+async fn relay_diagnostics_use_the_session_probe_and_skip_ungranted_account_reads() -> TestResult {
+    use serde_json::json;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v1/broker"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Ok": {"status":"usable", "backend":"client_portal_gateway", "checked_at":"2026-10-12T10:00:00Z", "last_keepalive_at":null}
+        }))).expect(1).mount(&server).await;
+    let config = std::env::temp_dir().join(format!("{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &config,
+        serde_json::to_vec(&json!({
+            "broker":{"backend":"sidecar_relay","base_url":server.uri()},
+            "auth":{"enabled_scopes":["ibkr:health:read"]},
+            "audit":{"sqlite_path":"sqlite::memory:","hmac_secret_env":"IBKR_TEST_KEY"}
+        }))?,
+    )?;
+    let mut doctor = tokio::process::Command::new(env!("CARGO_BIN_EXE_ibkr-agent"));
+    doctor
+        .env("IBKR_TEST_KEY", uuid::Uuid::new_v4().to_string())
+        .env("IBKR_RELAY_GATEWAY_TOKEN", uuid::Uuid::new_v4().to_string())
+        .arg("--config")
+        .arg(&config)
+        .args(["doctor", "--json"]);
+    let output = doctor.output().await?;
+    assert!(output.status.success(), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(result["mode"], "relay");
+    assert_eq!(result["accounts"], "skipped_missing_scope");
+    server.verify().await;
+    server.reset().await;
+    let failed = doctor.output().await?;
+    std::fs::remove_file(config)?;
+    assert!(!failed.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&failed.stderr)?;
+    assert!(
+        error["user_action"]
+            .as_str()
+            .ok_or("missing guidance")?
+            .contains("pairing")
+    );
+    Ok(())
+}
+
+#[test]
+fn init_rejects_an_existing_profile_before_loading_any_settings() -> TestResult {
+    let message = configuration_error(command().args(["--config", "missing.json", "init"]))?;
+    assert!(message.contains("--directory"));
+    Ok(())
+}
+
+#[test]
+fn doctor_rejects_nonusable_sessions_even_without_a_broker_error_code() -> TestResult {
+    use serde_json::json;
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&root)?;
+    let config = root.join("config.json");
+    std::fs::write(
+        &config,
+        serde_json::to_vec(&json!({
+            "broker":{"backend":"fake","fixture_root":root},
+            "auth":{"enabled_scopes":["ibkr:health:read"]},
+            "audit":{"sqlite_path":"sqlite::memory:","hmac_secret_env":"IBKR_TEST_KEY"}
+        }))?,
+    )?;
+    for (status, code) in [
+        ("manual_action_required", "BROKER_SESSION_REQUIRED"),
+        ("unavailable", "BROKER_BACKEND_UNAVAILABLE"),
+    ] {
+        std::fs::write(
+            root.join("session_status_usable.json"),
+            serde_json::to_vec(&json!({
+                "status":status,"backend":"fake","checked_at":"2026-10-12T10:00:00Z","last_keepalive_at":null
+            }))?,
+        )?;
+        let output = command()
+            .env("IBKR_TEST_KEY", uuid::Uuid::new_v4().to_string())
+            .arg("--config")
+            .arg(&config)
+            .arg("doctor")
+            .output()?;
+        assert_eq!(output.status.code(), Some(3));
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(error["code"], code);
+        assert!(
+            error["user_action"]
+                .as_str()
+                .ok_or("missing guidance")?
+                .contains("fixture_root")
+        );
+    }
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
