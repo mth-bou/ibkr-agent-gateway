@@ -372,7 +372,8 @@ fn validate_claims(
     let clamped_skew = config.clock_skew_seconds.min(MAX_CLOCK_SKEW_SECONDS);
     let skew = i64::try_from(clamped_skew).unwrap_or(i64::MAX);
     let now_unix = now.unix_timestamp();
-    if claims.exp.saturating_add(skew) < now_unix {
+    // RFC 7519 §4.1.4 requires the current instant to precede the cutoff.
+    if claims.exp.saturating_add(skew) <= now_unix {
         return Err(GatewayError::new(
             ErrorCode::AuthTokenExpired,
             "JWT is expired",
@@ -494,6 +495,29 @@ mod verifier_boundaries {
             URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
         ))
     }
+    #[test]
+    fn expiry_is_exclusive_with_and_without_clock_skew() -> TestResult {
+        let expires = 1_800_000_000;
+        let mut payload = claims();
+        payload["exp"] = json!(expires);
+        let jwt = token(json!({"alg": "HS256"}), payload)?;
+        for skew in [0, 30] {
+            let mut cfg = config();
+            cfg.clock_skew_seconds = skew;
+            let verifier = PreparedOAuthVerifier::new(cfg, &Jwks { keys: vec![key()] })?;
+            let cutoff = OffsetDateTime::from_unix_timestamp(expires + i64::try_from(skew)?)?;
+            verifier.validate_bearer_jwt(&jwt, None, cutoff - time::Duration::SECOND)?;
+            assert_eq!(
+                verifier
+                    .validate_bearer_jwt(&jwt, None, cutoff)
+                    .err()
+                    .map(|e| e.code),
+                Some(ErrorCode::AuthTokenExpired)
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn jwt_decoder_rejects_every_malformed_segment_without_panicking() -> TestResult {
         let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims())?);
