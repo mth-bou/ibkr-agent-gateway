@@ -82,14 +82,8 @@ async fn modify_live_order_inner(
     policy_registry: &dyn LivePolicyRegistry,
     mut idempotency_store: Option<&mut IdempotencyStore>,
 ) -> Result<LiveModifyResult, GatewayError> {
-    let Some(policy_id) = request.live_config.risk_policy_id.as_deref() else {
-        return Err(live_error(
-            ErrorCode::LiveGateMissing,
-            "Live risk policy id is missing",
-            "Configure live_trading.risk_policy_id",
-        ));
-    };
-    let live_limit_policy = policy_registry.load_policy(policy_id).await?;
+    let live_limit_policy =
+        super::live_gate::load_policy(&request.live_config, policy_registry).await?;
     request.changes.validate()?;
     if !request.changes.has_changes() {
         return Err(live_error(

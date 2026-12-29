@@ -48,6 +48,27 @@ async fn live_submit_rechecks_preview_expiry_after_loading_policy()
 }
 
 #[tokio::test]
+async fn live_submit_refuses_a_registry_returning_another_policy()
+-> Result<(), Box<dyn std::error::Error>> {
+    let request = live::live_submit_request()?;
+    let mut store = IdempotencyStore::default();
+    let registry = TestPolicyRegistry {
+        policy: LiveLimitPolicy {
+            policy_id: "another-policy".to_string(),
+            ..live::live_limit_policy()?
+        },
+        available_at: OffsetDateTime::now_utc(),
+    };
+    let error = submit_live_order(request, &LocalCandidateLiveWriter, &registry, &mut store)
+        .await
+        .err()
+        .ok_or("registry returned a policy unrelated to the configured id")?;
+    assert_eq!(error.code, ErrorCode::LivePolicyUnknown);
+    assert!(store.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn live_submit_refuses_when_feature_is_disabled() -> Result<(), Box<dyn std::error::Error>> {
     let mut request = live::live_submit_request()?;
     request.live_config.enabled = false;

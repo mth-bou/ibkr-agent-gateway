@@ -14,6 +14,7 @@ pub mod idempotency;
 pub mod kill_switch;
 pub mod lifecycle;
 pub mod live_cancel;
+mod live_gate;
 pub mod live_migration;
 pub mod live_modify;
 pub mod live_submit;
