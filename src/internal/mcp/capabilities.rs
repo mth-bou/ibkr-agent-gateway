@@ -80,6 +80,52 @@ impl Capabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::internal::auth::{LOCAL_SCOPES, ScopeSet};
+    use crate::internal::domain::GatewayError;
+    use crate::internal::mcp::registry::transport_tool_schemas;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn documented_tool_matrix_matches_discovery() -> Result<(), GatewayError> {
+        use BrokerBackendKind::{ClientPortalGateway, Fake, SidecarRelay};
+
+        let scopes = ScopeSet::local_with_live(LOCAL_SCOPES.iter().copied())?;
+        let mut matrix = BTreeMap::new();
+        for (backend, label) in [
+            (Fake, "Demo"),
+            (ClientPortalGateway, "Portal"),
+            (SidecarRelay, "Relay"),
+        ] {
+            // Compare maximum discovery with optional policies and local candidates enabled.
+            let capabilities = Capabilities {
+                backend,
+                simulation: backend == Fake,
+                ..Capabilities::CATALOG
+            };
+            for tool in transport_tool_schemas(&scopes, capabilities) {
+                matrix
+                    .entry((tool.name, tool.scope))
+                    .or_insert_with(Vec::new)
+                    .push(label);
+            }
+        }
+        let rows: Vec<_> = include_str!("../../../docs/mcp-local.md")
+            .lines()
+            .filter(|line| line.starts_with("| `ibkr_"))
+            .collect();
+        assert_eq!(rows.len(), matrix.len(), "MCP registry row count");
+        for ((name, scope), backends) in matrix {
+            let availability = if backends.len() == 3 {
+                "All".to_owned()
+            } else {
+                backends.join(", ")
+            };
+            let row = format!("| `{name}` | `{scope}` | {availability} |");
+            assert!(rows.contains(&row.as_str()), "Missing or stale row: {row}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn broker_catalog_skips_unimplemented_endpoints_and_absent_policies() {
         for backend in [

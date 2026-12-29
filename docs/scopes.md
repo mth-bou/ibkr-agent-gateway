@@ -1,4 +1,4 @@
-# Scopes
+# Permission profiles and scopes
 
 Scopes control access to gateway operations. IBKR authentication, account
 entitlements and backend support are separate requirements. A permitted tool
@@ -17,7 +17,7 @@ auth:
 
 | Profile | Local permissions |
 |---------|-------------------|
-| `read-only` | Health and session checks, accounts, positions and portfolio reads |
+| `read-only` | Health and session checks, accounts, positions, portfolio analytics and cash balances |
 | `research` | Read-only permissions plus market, option, transaction and order reads, risk inspection and non-executable previews |
 | `paper` | Research permissions plus paper submit, cancel, modify and approval creation when `paper_trading.enabled` is true |
 | `live` | Research permissions plus live submit, cancel and modify when live trading is enabled and validated |
@@ -34,7 +34,7 @@ session. No order writes are granted by the read-only preset.
 Remote MCP uses the intersection of validated OAuth token grants and
 `remote_mcp.allowed_scopes`. The local profile does not grant remote access.
 
-## Read Scopes
+## Read scopes
 
 | Scope | Purpose |
 |-------|---------|
@@ -45,8 +45,8 @@ Remote MCP uses the intersection of validated OAuth token grants and
 | `ibkr:transactions:read` | transaction history and dividend records by instrument |
 | `ibkr:marketdata:read` | contract details, snapshots, bars, watchlists, correlations and company events |
 | `ibkr:orders:read` | read-only orders, executions and reconciliation |
-| `ibkr:audit:read` | redacted audit tail |
-| `ibkr:audit:export` | redacted audit export |
+| `ibkr:audit:read` | MCP audit tail and CLI audit tail, export and verification |
+| `ibkr:audit:export` | MCP audit export |
 | `ibkr:risk:read` | risk policy, risk result, and live limit inspection |
 | `ibkr:options:read` | options chain and individual or aggregated greeks |
 | `ibkr:marketdata:depth:read` | bounded Level II/depth reads |
@@ -57,7 +57,7 @@ Remote MCP uses the intersection of validated OAuth token grants and
 | `ibkr:currency:read` | read-only FX rates |
 | `ibkr:transfers:read` | redacted transfer history |
 
-## Preview, Paper, Approval, and Live Scopes
+## Preview, paper, approval and live scopes
 
 | Scope | Purpose |
 |-------|---------|
@@ -65,7 +65,7 @@ Remote MCP uses the intersection of validated OAuth token grants and
 | `ibkr:orders:paper:submit` | paper submit lifecycle |
 | `ibkr:orders:paper:cancel` | paper cancel lifecycle |
 | `ibkr:orders:paper:modify` | paper order modification lifecycle |
-| `ibkr:approvals:create` | MCP-created gateway approval records for existing previews |
+| `ibkr:approvals:create` | paper approval for an existing paper preview |
 | `ibkr:orders:live:submit` | live submit through the live order writer |
 | `ibkr:orders:live:cancel` | live cancel through the live order writer |
 | `ibkr:orders:live:modify` | live-gated order modification lifecycle |
@@ -82,15 +82,12 @@ Rust scope-set constructors validate each tier.
 - `ScopeSet::local_with_live` accepts every local scope, including live ones.
   Remote OAuth contexts use this constructor after filtering token grants.
 
-## Local Operator Kill-Switch Commands
+## Local operator kill-switch commands
 
-`kill-switch status` requires `ibkr:health:read`. Opening with
-`kill-switch open --reason ...` requires `ibkr:orders:live:submit` and enabled
-live configuration. Closing with `kill-switch close --reason ...` requires
-`ibkr:orders:live:cancel`. MCP exposes only the status of the same durable
-switch through `ibkr_kill_switch_status`.
+The CLI controls the [durable switch](live-runbook.md#durable-kill-switch).
+MCP exposes only its status through `ibkr_kill_switch_status`.
 
-## MCP Tool Mapping
+## MCP tool mapping
 
 Portfolio snapshots require `ibkr:positions:read` to include holdings. With
 portfolio access alone the CLI and MCP return the summary and

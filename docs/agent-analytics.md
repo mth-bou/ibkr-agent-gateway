@@ -1,14 +1,11 @@
 # Agent analytics
 
-Use the [local setup](getting-started-local.md) with a new research profile
-to try the examples against embedded sample data.
+Use the [research profile](getting-started-local.md#profiles-and-diagnostics)
+for all examples. The default demo also supports the first two sections
+without benchmark comparisons. Check [backend availability](mcp-local.md#agent-analytics)
+and `tools/list` before calling a tool.
 
-```bash
-ibkr-agent init --non-interactive --directory "$HOME/.ibkr-research" --profile research --backend fake
-ibkr-agent --config "$HOME/.ibkr-research/gateway.json" doctor
-```
-
-Import the generated client entry and check `tools/list`. Each JSON line below
+Each JSON line below
 is the `params` object for one MCP `tools/call` request. Read successful results
 from `structuredContent.data`. Use strings for decimal inputs and contract IDs.
 
@@ -18,11 +15,6 @@ reflects [configured permissions](scopes.md) and backend capabilities. Actual
 data availability depends on the session, instrument and subscriptions.
 Check timestamps, warnings and data status before combining observations.
 A missing amount or an unavailable report cannot be counted as zero.
-
-The `read-only` preset includes the seven tools in the first two sections,
-without benchmark comparisons. The `research` preset enables all examples on
-the demo and direct Client Portal backends. The sidecar supports position
-analytics, grouped quotes, watchlists and correlation through its read API.
 
 ## Positions and scenarios
 
@@ -38,11 +30,13 @@ exclude cash and keep currencies separate. Position freshness is unverified.
 
 - Exposure groups absolute market values by asset class, sector and trading
   country. The optional threshold flags individual weights strictly above it
-  within each currency. It runs once per call.
+  within each currency. It runs once per call. Check for missing sector or
+  country classifications before interpreting a breakdown.
 - Save the complete `snapshot` from exposure and pass it as `previous` for the
   same account. Missing holdings count as zero. A market value change may
   reflect trades as well as price movements.
 - Stress applies a linear percentage shock from −100 to 100 to signed values.
+  The example reduces the sample USD 2,000 position by USD 200.
   Optional `contract_id` and `currency` filters apply together. The calculation
   excludes FX conversion, margin effects and derivative repricing.
 - Rebalancing compares gross weights with 1–100 distinct targets totaling
@@ -156,7 +150,7 @@ Impact requires `ibkr:orders:preview`, `ibkr:marketdata:read` and the same
 checks a quote and the selected account before
 [estimating commission and margin changes](https://www.interactivebrokers.com/docs/web-api/v1/endpoints/orders/preview-order-what-if-order).
 Currency can be unspecified.
-Check `warning_present` in `broker_estimate`. The demo returns local cost only.
+Check `warning_present` when `broker_estimate` is present. The demo returns local cost only.
 The tool neither submits an order nor creates an approval.
 
 Reconciliation requires `ibkr:orders:read`. It compares durable local evidence
