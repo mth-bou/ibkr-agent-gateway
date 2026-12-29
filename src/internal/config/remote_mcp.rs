@@ -1,5 +1,6 @@
 //! Remote MCP configuration and fail-closed validation.
 
+use crate::internal::auth::is_local_scope;
 use crate::internal::domain::{ErrorCode, GatewayError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -158,6 +159,19 @@ pub fn validate_remote_mcp_config(
         ));
     }
 
+    if config
+        .allowed_scopes
+        .iter()
+        .any(|scope| !is_local_scope(scope))
+    {
+        return Err(GatewayError::new(
+            ErrorCode::AuthScopeNotAllowedInMvp,
+            "Remote MCP configuration contains an unknown scope",
+            false,
+            Some("Remove unknown scopes from remote_mcp.allowed_scopes".to_string()),
+        ));
+    }
+
     if !config.enabled {
         if safety_enabled {
             return Err(GatewayError::new(
@@ -223,6 +237,21 @@ mod tests {
     };
     use crate::internal::domain::ErrorCode;
     use serde_json::json;
+
+    #[test]
+    fn remote_allowlist_rejects_unknown_scopes_without_echoing_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = RemoteMcpConfig {
+            allowed_scopes: vec!["ibkr:health:read".into(), "untrusted-value".into()],
+            ..RemoteMcpConfig::default()
+        };
+        let error = validate_remote_mcp_config(&config, false)
+            .err()
+            .ok_or("accepted an unknown remote scope")?;
+        assert_eq!(error.code, ErrorCode::AuthScopeNotAllowedInMvp);
+        assert!(!format!("{error:?}").contains("untrusted-value"));
+        Ok(())
+    }
 
     #[test]
     fn default_clock_skew_is_within_bound() {

@@ -9,7 +9,7 @@ pub mod remote_mcp;
 pub mod sidecar;
 pub mod validation;
 
-use crate::internal::auth::{ScopeSet, is_local_scope};
+use crate::internal::auth::ScopeSet;
 use crate::internal::domain::{BrokerBackendKind, ErrorCode, GatewayError, MarketDataPolicy};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -169,20 +169,6 @@ impl GatewayConfiguration {
             self.safety.sidecar_enabled,
             self.remote_mcp.enabled,
         )?;
-
-        if let Some(scope) = self
-            .remote_mcp
-            .allowed_scopes
-            .iter()
-            .find(|scope| !is_local_scope(scope))
-        {
-            return Err(GatewayError::new(
-                ErrorCode::AuthScopeNotAllowedInMvp,
-                format!("Remote MCP scope is not known to the gateway: {scope}"),
-                false,
-                Some("Remove unknown remote scopes".to_string()),
-            ));
-        }
 
         Ok(())
     }
