@@ -152,3 +152,149 @@ async fn only_the_nonexecuting_broker_endpoint_is_used_after_snapshot_preflight(
     );
     Ok(())
 }
+
+use crate::internal::{
+    audit::{OrderIdempotencyOperation, OrderIdempotencyRecoveryContext, OrderIdempotencyWorkflow},
+    domain::BrokerOrderId,
+    orders::IdempotencyKey,
+};
+
+async fn reserve(
+    audit: &SqliteAuditWriter,
+    operation: OrderIdempotencyOperation,
+) -> Test<(AccountId, IdempotencyKey)> {
+    let key = IdempotencyKey::new("private-request")?;
+    let account = AccountId::from_static("DU1234567");
+    let context = OrderIdempotencyRecoveryContext {
+        workflow: OrderIdempotencyWorkflow::Paper,
+        operation,
+        account_id: account.clone(),
+        broker_order_id: (operation != OrderIdempotencyOperation::Submit)
+            .then(|| BrokerOrderId::from_static("123")),
+    };
+    audit
+        .insert_order_pending_with_context(&key, "hash", Some(&context))
+        .await?;
+    Ok((account, key))
+}
+
+#[tokio::test]
+async fn read_only_reconciliation_is_account_scoped_and_leaves_reservations_untouched() -> Test {
+    let audit = db().await?;
+    let (account, key) = reserve(&audit, OrderIdempotencyOperation::Submit).await?;
+    let (server, backend) = portal().await?;
+    let other = AccountId::from_static("DU9999999");
+    let unknown = reconcile(&backend, &audit, &other, "unknown").await?;
+    assert_eq!(
+        unknown,
+        reconcile(&backend, &audit, &other, key.as_str()).await?
+    );
+    assert_eq!(unknown["outcome"], "unknown");
+    assert!(server.received_requests().await.ok_or("no log")?.is_empty());
+    let simulated = reconcile(&demo(), &audit, &account, key.as_str()).await?;
+    assert_eq!(simulated["local"]["writer_state"], "pending_writer");
+    assert_eq!(simulated["outcome"], "unknown");
+    mock_read(&server, "accounts", json!({"selectedAccount":"DU1234567"})).await;
+    mock_read(
+        &server,
+        "account/orders",
+        json!({"snapshot":true,"orders":[
+            {"acct":"DU1234567","orderId":123,"order_ref":key.as_str(),"status":"Submitted"},
+            {"acct":"DU9999999","orderId":321,"order_ref":key.as_str(),"status":"Cancelled"}
+        ]}),
+    )
+    .await;
+    mock_read(
+        &server,
+        "contract/265598/info",
+        json!({"con_id":265598,"currency":"USD"}),
+    )
+    .await;
+    let trade = json!({"account":"DU1234567","execution_id":"private-execution","conid":265598,"order_ref":key.as_str(),"size":2,"price":"100","trade_time_r":1702317649000i64});
+    mock_read(&server,"account/trades",json!([trade,trade,{"account":"DU9999999","order_ref":key.as_str(),"execution_id":"other"}])).await;
+    let report = reconcile(&backend, &audit, &account, key.as_str()).await?;
+    assert_eq!(report["outcome"], "broker_observed");
+    assert_eq!(report["broker_status"], "open");
+    assert_eq!(report["matched_executions"], 1);
+    assert_eq!(report["retry_safe"], false);
+    assert!(!report.to_string().contains("private"));
+    assert_eq!(audit.pending_order_idempotency_records().await?.len(), 1);
+    assert!(
+        server
+            .received_requests()
+            .await
+            .ok_or("no log")?
+            .iter()
+            .all(|r| r.method.as_str() == "GET")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_ambiguous_failed_and_inconsistent_submits_remain_unknown() -> Test {
+    let audit = db().await?;
+    let (account, key) = reserve(&audit, OrderIdempotencyOperation::Submit).await?;
+    let (server, backend) = portal().await?;
+    let missing = reconcile(&backend, &audit, &account, key.as_str()).await?;
+    assert_eq!(missing["outcome"], "unknown");
+    mock_read(&server, "accounts", json!({"selectedAccount":"DU1234567"})).await;
+    let row = json!({"acct":"DU1234567","orderId":123,"order_ref":key.as_str(),"status":"Filled"});
+    mock_read(
+        &server,
+        "account/orders",
+        json!({"snapshot":true,"orders":[row,row]}),
+    )
+    .await;
+    let error = GatewayError::new(
+        ErrorCode::BrokerBackendUnavailable,
+        "private failure",
+        false,
+        None,
+    );
+    audit
+        .mark_order_failed_after_writer(&key, "hash", &error)
+        .await?;
+    let failed = reconcile(&backend, &audit, &account, key.as_str()).await?;
+    assert_eq!(failed["local"]["writer_state"], "failed_after_writer");
+    assert!(failed["broker_status"].is_null());
+    assert!(!failed.to_string().contains("private"));
+    audit
+        .insert_order_idempotency(
+            &key,
+            "hash",
+            &json!({
+                "account_id":account,"status":"submitted","broker_order_id":"456"
+            }),
+        )
+        .await?;
+    let receipt = reconcile(&backend, &audit, &account, key.as_str()).await?;
+    assert_eq!(receipt["local"]["receipt_status"], "submitted");
+    assert!(receipt["broker_status"].is_null());
+    assert_eq!(receipt["outcome"], "unknown");
+    Ok(())
+}
+
+#[tokio::test]
+async fn observed_cancellations_do_not_prove_a_specific_modify_or_cancel_request_succeeded() -> Test
+{
+    let (server, backend) = portal().await?;
+    mock_read(&server, "accounts", json!({"selectedAccount":"DU1234567"})).await;
+    mock_read(
+        &server,
+        "account/orders",
+        json!({"snapshot":true,"orders":[{"acct":"DU1234567","orderId":123,"status":"Cancelled"}]}),
+    )
+    .await;
+    for operation in [
+        OrderIdempotencyOperation::Cancel,
+        OrderIdempotencyOperation::Modify,
+    ] {
+        let audit = db().await?;
+        let (account, key) = reserve(&audit, operation).await?;
+        let report = reconcile(&backend, &audit, &account, key.as_str()).await?;
+        assert_eq!(report["outcome"], "unknown");
+        assert_eq!(report["broker_status"], "cancelled");
+        assert!(report["matched_executions"].is_null());
+    }
+    Ok(())
+}

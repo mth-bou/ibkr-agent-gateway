@@ -134,6 +134,17 @@ pub struct OrderIdempotencyRecoveryContext {
     pub broker_order_id: Option<BrokerOrderId>,
 }
 
+/// Safe projection for a single operation. Request and failure payloads stay private.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct OrderEvidence {
+    pub workflow: OrderIdempotencyWorkflow,
+    pub operation: OrderIdempotencyOperation,
+    pub writer_state: String,
+    pub receipt_status: Option<LiveOrderLifecycleStatus>,
+    #[serde(skip_serializing)]
+    pub broker_order_id: Option<BrokerOrderId>,
+}
+
 impl SqliteAuditWriter {
     #[cfg(test)]
     pub(crate) fn test_pool(&self) -> &SqlitePool {
@@ -722,6 +733,36 @@ impl SqliteAuditWriter {
             .await
             .map_err(|err| map_audit_error(err, "mark approval consumed"))?;
         Ok(())
+    }
+
+    /// Unknown, legacy unclassified and foreign keys are indistinguishable.
+    pub(crate) async fn order_evidence(
+        &self,
+        account: &AccountId,
+        key: &IdempotencyKey,
+    ) -> Result<Option<OrderEvidence>, GatewayError> {
+        let payload = sqlx_core::query_scalar::query_scalar::<_, String>(
+            "SELECT json_object(
+                'workflow', workflow_kind, 'operation', operation, 'writer_state', status,
+                'receipt_status', json_extract(payload_json, '$.status'),
+                'broker_order_id', json_extract(payload_json, '$.broker_order_id'))
+             FROM order_idempotency_records
+             WHERE idempotency_key = ?1
+               AND workflow_kind IN ('paper', 'live')
+               AND operation IN ('submit', 'cancel', 'modify')
+               AND status IN ('pending_writer', 'failed_after_writer', 'submitted')
+               AND CASE WHEN json_valid(payload_json)
+                   THEN json_extract(payload_json, '$.account_id') = ?2 ELSE 0 END",
+        )
+        .bind(key.as_str())
+        .bind(account.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| map_audit_error(err, "inspect order workflow"))?;
+        payload
+            .as_deref()
+            .map(|value| deserialize_audit_payload(value, "order evidence", "idempotency"))
+            .transpose()
     }
 
     /// Returns a stored idempotent result when the key and request hash match.
