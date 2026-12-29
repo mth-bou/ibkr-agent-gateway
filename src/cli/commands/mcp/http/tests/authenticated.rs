@@ -237,6 +237,58 @@ fn response_body(response: &HttpResponse) -> Result<Value, serde_json::Error> {
 }
 
 #[tokio::test]
+async fn authenticated_quota_follows_the_user_across_distinct_peers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut harness = Harness::new().await?;
+    harness.remote.rate_limit_max_requests = 1;
+    let runtime = harness.http()?;
+    let cache = cached_keys(&harness)?;
+    for (peer, subject, expected) in [(1, "alice", 200), (2, "alice", 429), (3, "bob", 200)] {
+        let response = handle_peer_request(
+            &runtime,
+            &cache,
+            http_request(
+                "/mcp",
+                signed_headers(json!({"sub":subject}))?,
+                json!({"jsonrpc":"2.0","id":peer,"method":"tools/list"}),
+            )?,
+            Some(std::net::Ipv4Addr::new(192, 0, 2, peer).into()),
+        )
+        .await;
+        assert_eq!(response.status, expected);
+        if expected == 429 {
+            assert_eq!(response_body(&response)?["error"], "rate_limited");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrepresentable_expiry_and_blank_subject_fail_before_dispatch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let harness = Harness::new().await?;
+    let runtime = harness.http()?;
+    let cache = cached_keys(&harness)?;
+    for claims in [json!({"exp":i64::MAX}), json!({"sub":" "})] {
+        let response = handle_http_request(
+            &runtime,
+            &cache,
+            http_request(
+                "/mcp",
+                signed_headers(claims)?,
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            )?,
+        )
+        .await;
+        assert_eq!(response.status, 401);
+        let body = response_body(&response)?;
+        assert_eq!(body["error"], json!(ErrorCode::AuthTokenInvalid));
+        assert_eq!(body["message"], "Authentication failed");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn http_reports_and_audits_the_missing_market_scope_before_dispatch()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::internal::auth::{MARKETDATA_READ, ORDERS_PREVIEW, PORTFOLIO_READ};
