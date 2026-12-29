@@ -382,6 +382,82 @@ async fn queued_success_cannot_escape_after_its_session_is_replaced()
 }
 
 #[tokio::test]
+async fn relay_configuration_defaults_and_storage_errors_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut defaults: RelaySettings = serde_json::from_value(json!({
+        "enabled":true, "sidecar_id":"sidecar-test", "remote_instance_id":"remote-test",
+        "database_url":"sqlite::memory:", "audit_key_env":"unused",
+        "sidecar_token_env":"local", "gateway_token_env":"remote",
+    }))?;
+    defaults.validate()?;
+    assert_eq!(defaults.heartbeat_timeout_seconds, 45);
+    assert_eq!(defaults.session_ttl_seconds, 300);
+    assert_eq!(defaults.max_pending_requests, 32);
+    defaults.database_url = "sqlite::memory:?private-bad-option=on".into();
+    let error = super::PairingStore::open(&defaults)
+        .await
+        .err()
+        .ok_or("invalid database opened")?;
+    assert_eq!(error.code, ErrorCode::AuditWriteFailed);
+    assert!(!error.message.contains("private-bad-option"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_outage_refuses_both_unauthenticated_and_authorized_session_requests()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::http::StatusCode;
+    let h = hub().await?;
+    h.audit.test_pool().close().await;
+    let denied = post(&h, "/v1/session", "short", hello()).await?;
+    assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let refused = post(&h, "/v1/session", LOCAL, hello()).await?;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert!(h.state.lock().await.session.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unpolled_jobs_cannot_be_completed_and_expired_replies_are_discarded()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = hub().await?;
+    let proof = h.hello(hello()).await?;
+    let caller = h.clone();
+    let task = tokio::spawn(async move { caller.dispatch(ReadRequest::ListAccounts {}).await });
+    tokio::time::timeout(Duration::from_secs(2), h.notify.notified()).await?;
+    let request_id = h
+        .state
+        .lock()
+        .await
+        .queue
+        .front()
+        .cloned()
+        .ok_or("queued request")?;
+    let reply = JobReply {
+        request_id: request_id.clone(),
+        session_id: proof.session_id.clone(),
+        outcome: Ok(json!([])),
+    };
+    assert!(h.reply(reply.clone()).await.is_err());
+    let job = h.poll(proof.clone()).await?.ok_or("job missing")?;
+    assert_eq!(request_id, job.request_id);
+    h.state
+        .lock()
+        .await
+        .pending
+        .get_mut(&request_id)
+        .ok_or("job")?
+        .deadline = tokio::time::Instant::now();
+    assert!(h.reply(reply).await.is_err());
+    h.disconnect(proof).await?;
+    assert_eq!(
+        task.await?.err().map(|e| e.code),
+        Some(ErrorCode::SidecarUnavailable)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn http_admission_precedes_decoding_and_authentication_denials_are_bounded()
 -> Result<(), Box<dyn std::error::Error>> {
     use axum::{
@@ -415,6 +491,11 @@ async fn http_admission_precedes_decoding_and_authentication_denials_are_bounded
             }
         );
     }
+    h.denials.lock().await.0 = tokio::time::Instant::now() - Duration::from_secs(60);
+    assert_eq!(
+        post(&h, "/v1/session", "short", hello()).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
     Ok(())
 }
 
