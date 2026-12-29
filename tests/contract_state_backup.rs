@@ -446,6 +446,31 @@ async fn offline_resolution_requires_confirmation_and_retires_only_the_verified_
             .await
             .is_err()
     );
+    // Even a confirmed operator action must not discard a reservation if
+    // the local chain is broken or the database is a quarantined restore.
+    let pool =
+        sqlx_sqlite::SqlitePool::connect(&format!("sqlite://{}", database.display())).await?;
+    for (setup, cleanup, expected) in [
+        (
+            "INSERT INTO gateway_controls VALUES ('restoration_quarantine','true')",
+            "DELETE FROM gateway_controls WHERE control_name='restoration_quarantine'",
+            ErrorCode::ReadonlyWriteForbidden,
+        ),
+        (
+            "INSERT INTO audit_events(event_id,event_type,timestamp,payload_json) VALUES('broken','test',0,'{}')",
+            "DELETE FROM audit_events WHERE event_id='broken'",
+            ErrorCode::AuditChainInvalid,
+        ),
+    ] {
+        sqlx_core::query::query(setup).execute(&pool).await?;
+        let refused = run(account.as_str(), secret, true).await?;
+        assert!(!refused.status.success());
+        let error: serde_json::Value = serde_json::from_slice(&refused.stderr)?;
+        assert_eq!(error["code"], serde_json::to_value(expected)?);
+        assert_eq!(db.pending_order_idempotency_records().await?.len(), 1);
+        sqlx_core::query::query(cleanup).execute(&pool).await?;
+    }
+    pool.close().await;
     let result = run(account.as_str(), secret, true).await?;
     assert!(
         result.status.success(),
