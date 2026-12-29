@@ -9,6 +9,14 @@ use crate::internal::orders::receipt::simulation_outside_demo;
 use crate::internal::orders::{LiveOrderLifecycleRecord, LiveOrderLifecycleStatus};
 use sqlx_core::{query::query, row::Row};
 
+pub(super) const UPSERT_PENDING: &str =
+    "INSERT INTO live_orders_pending (account_id, broker_order_id, last_status, created_at, last_polled_at, revision)
+     VALUES (?1, ?2, ?3, ?4, ?4, randomblob(16))
+     ON CONFLICT(account_id, broker_order_id) DO UPDATE SET
+         last_status = excluded.last_status,
+         last_polled_at = excluded.last_polled_at,
+         revision = excluded.revision";
+
 impl SqliteAuditWriter {
     /// Commit the observed transition and its audit event only if the polled row still matches.
     pub(crate) async fn record_poll(
@@ -24,18 +32,19 @@ impl SqliteAuditWriter {
             .audit_context("begin reconciliation")?;
         let statement = if status.is_terminal() {
             query(
-                "DELETE FROM live_orders_pending WHERE account_id=?1 AND broker_order_id=?2 AND last_status=?3 AND last_polled_at=?4",
+                "DELETE FROM live_orders_pending WHERE account_id=?1 AND broker_order_id=?2 AND last_status=?3 AND last_polled_at=?4 AND revision=?5",
             )
         } else {
             query(
-                "UPDATE live_orders_pending SET last_status=?5,last_polled_at=unixepoch() WHERE account_id=?1 AND broker_order_id=?2 AND last_status=?3 AND last_polled_at=?4",
+                "UPDATE live_orders_pending SET last_status=?6,last_polled_at=unixepoch(),revision=randomblob(16) WHERE account_id=?1 AND broker_order_id=?2 AND last_status=?3 AND last_polled_at=?4 AND revision=?5",
             )
         };
         let mut statement = statement
             .bind(pending.account_id.as_str())
             .bind(pending.broker_order_id.as_str())
             .bind(live_status_name(pending.last_status))
-            .bind(pending.last_polled_at);
+            .bind(pending.last_polled_at)
+            .bind(&pending.revision);
         if !status.is_terminal() {
             statement = statement.bind(live_status_name(status));
         }
@@ -67,21 +76,14 @@ impl SqliteAuditWriter {
         }
 
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        query(
-            "INSERT INTO live_orders_pending (account_id, broker_order_id, last_status, created_at, last_polled_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(account_id, broker_order_id) DO UPDATE SET
-                last_status = excluded.last_status,
-                last_polled_at = excluded.last_polled_at",
-        )
-        .bind(lifecycle.account_id.as_str())
-        .bind(lifecycle.broker_order_id.as_str())
-        .bind(live_status_name(lifecycle.status))
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .audit_context("upsert pending live order")?;
+        query(UPSERT_PENDING)
+            .bind(lifecycle.account_id.as_str())
+            .bind(lifecycle.broker_order_id.as_str())
+            .bind(live_status_name(lifecycle.status))
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .audit_context("upsert pending live order")?;
         Ok(())
     }
 
@@ -103,7 +105,7 @@ impl SqliteAuditWriter {
     /// Lists live orders that are still non-terminal and should be polled.
     pub async fn pending_live_orders(&self) -> Result<Vec<PendingLiveOrderRecord>, GatewayError> {
         let rows = query(
-            "SELECT account_id, broker_order_id, last_status, created_at, last_polled_at
+            "SELECT account_id, broker_order_id, last_status, created_at, last_polled_at, revision
              FROM live_orders_pending
              ORDER BY last_polled_at ASC, created_at ASC",
         )
@@ -139,6 +141,9 @@ impl SqliteAuditWriter {
                             Some("Inspect local live order reconciliation storage".to_string()),
                         )
                     })?,
+                    revision: row
+                        .try_get("revision")
+                        .audit_context("decode backlog revision")?,
                     last_status: parse_live_status(&last_status)?,
                     created_at: row
                         .try_get::<i64, _>("created_at")
@@ -207,8 +212,8 @@ impl SqliteAuditWriter {
                         .bind(order.account_id.as_str()).bind(order.broker_order_id.as_str()).bind(created)
                         .execute(&mut *tx).await.audit_context("retire legacy order")?;
                     } else {
-                        query("INSERT INTO live_orders_pending(account_id,broker_order_id,last_status,created_at,last_polled_at)
-                          VALUES(?1,?2,?3,?4,?4) ON CONFLICT(account_id,broker_order_id) DO UPDATE SET last_status=excluded.last_status,last_polled_at=excluded.last_polled_at WHERE last_polled_at<=excluded.last_polled_at")
+                        query("INSERT INTO live_orders_pending(account_id,broker_order_id,last_status,created_at,last_polled_at,revision)
+                          VALUES(?1,?2,?3,?4,?4,randomblob(16)) ON CONFLICT(account_id,broker_order_id) DO UPDATE SET last_status=excluded.last_status,revision=excluded.revision,last_polled_at=excluded.last_polled_at WHERE last_polled_at<=excluded.last_polled_at")
                         .bind(order.account_id.as_str()).bind(order.broker_order_id.as_str()).bind(live_status_name(order.status)).bind(created)
                         .execute(&mut *tx).await.audit_context("track legacy order")?;
                     }
@@ -271,4 +276,43 @@ fn parse_live_status(status: &str) -> Result<LiveOrderLifecycleStatus, GatewayEr
             Some("Inspect local live order reconciliation storage".to_string()),
         )),
     }
+}
+
+#[tokio::test]
+async fn stale_poll_cannot_retire_a_newer_same_second_order_version()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::internal::audit::AuditHmacKey;
+    use LiveOrderLifecycleStatus::{Filled, Open};
+    let writer = SqliteAuditWriter::connect(
+        "sqlite::memory:",
+        std::sync::Arc::new(AuditHmacKey::ephemeral()?),
+    )
+    .await?;
+    let order = LiveOrderLifecycleRecord {
+        account_id: AccountId::from_static("U1234567"),
+        broker_order_id: BrokerOrderId::from_static("912"),
+        status: Open,
+        notional: None,
+        execution_correlation: None,
+        updated_at: time::OffsetDateTime::now_utc(),
+    };
+    writer.upsert_live_order_pending(&order).await?;
+    for replace in [false, true] {
+        let old = writer.pending_live_orders().await?.remove(0);
+        if replace {
+            writer.upsert_live_order_pending(&order).await?;
+        } else {
+            assert!(writer.record_poll(&old, Open, None).await?);
+        }
+        // Pin both observations to the same wall clock second, even on a slow runner.
+        query("UPDATE live_orders_pending SET last_polled_at=?1")
+            .bind(old.last_polled_at)
+            .execute(writer.test_pool())
+            .await?;
+        assert!(!writer.record_poll(&old, Filled, None).await?);
+    }
+    let fresh = writer.pending_live_orders().await?.remove(0);
+    assert!(writer.record_poll(&fresh, Filled, None).await?);
+    assert!(writer.pending_live_orders().await?.is_empty());
+    Ok(())
 }

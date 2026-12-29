@@ -110,6 +110,9 @@ pub struct PendingLiveOrderRecord {
     pub created_at: i64,
     /// Last time the reconciler polled broker status for this order.
     pub last_polled_at: i64,
+    /// Opaque version used only for compare-and-swap on a local database row.
+    #[serde(skip)]
+    pub(crate) revision: Vec<u8>,
 }
 
 /// Server-side live submit counters derived from durable audit workflow state.

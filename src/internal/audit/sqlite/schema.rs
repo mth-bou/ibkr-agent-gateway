@@ -72,6 +72,18 @@ impl SqliteAuditWriter {
             .await
             .audit_context("apply ticket cancellation migration")?;
         ensure_order_idempotency_columns(&mut schema).await?;
+        // A wall-clock second is not a unique version for concurrent broker observations.
+        if query("SELECT 1 FROM pragma_table_info('live_orders_pending') WHERE name = 'revision'")
+            .fetch_optional(&mut *schema)
+            .await
+            .audit_context("inspect backlog revision")?
+            .is_none()
+        {
+            query("ALTER TABLE live_orders_pending ADD COLUMN revision BLOB NOT NULL DEFAULT X''")
+                .execute(&mut *schema)
+                .await
+                .audit_context("add backlog revision")?;
+        }
         // Older versions also locked the account for a pending cancellation.
         // Leave the per-request record intact to prevent a duplicate DELETE.
         query(

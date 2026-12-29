@@ -571,20 +571,13 @@ impl SqliteAuditWriter {
                     .execute(&mut *tx)
                     .await
             } else {
-                query(
-                    "INSERT INTO live_orders_pending (account_id, broker_order_id, last_status, created_at, last_polled_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(account_id, broker_order_id) DO UPDATE SET
-                        last_status = excluded.last_status,
-                        last_polled_at = excluded.last_polled_at",
-                )
-                .bind(lifecycle.account_id.as_str())
-                .bind(lifecycle.broker_order_id.as_str())
-                .bind(live_status_name(lifecycle.status))
-                .bind(now)
-                .bind(now)
-                .execute(&mut *tx)
-                .await
+                query(super::tracking::UPSERT_PENDING)
+                    .bind(lifecycle.account_id.as_str())
+                    .bind(lifecycle.broker_order_id.as_str())
+                    .bind(live_status_name(lifecycle.status))
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await
             };
             live_result.audit_context("update pending live order")?;
         }

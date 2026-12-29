@@ -374,7 +374,7 @@ async fn damaged_pending_order_identifiers_and_statuses_are_not_polled() -> Test
         query("DELETE FROM live_orders_pending")
             .execute(&pool)
             .await?;
-        query("INSERT INTO live_orders_pending VALUES (?1,?2,?3,0,0)")
+        query("INSERT INTO live_orders_pending (account_id, broker_order_id, last_status, created_at, last_polled_at) VALUES (?1,?2,?3,0,0)")
             .bind(account)
             .bind(broker_id)
             .bind(status)
@@ -749,26 +749,23 @@ async fn completion_requires_all_and_only_the_approvals_held_by_the_workflow() -
     writer.append_approval(&own).await?;
     writer.append_approval(&other).await?;
     let reserved = std::slice::from_ref(&own);
+    let receipt = json!({});
     writer
         .insert_order_pending_with_approvals(&key, "request", None, reserved)
         .await?;
     let fresh = IdempotencyKey::new("other-receipt")?;
     assert_error(
         writer
-            .complete_order_workflow(&fresh, "request", &json!({}), reserved)
+            .complete_order_workflow(&fresh, "request", &receipt, reserved)
             .await,
         ErrorCode::ApprovalConsumed,
     );
-    assert!(
-        writer
-            .replay_order_idempotency(&fresh, "request")
-            .await?
-            .is_none()
-    );
+    let replayed = writer.replay_order_idempotency(&fresh, "request").await?;
+    assert!(replayed.is_none());
     for wrong in [&[][..], std::slice::from_ref(&other)] {
         assert_error(
             writer
-                .complete_order_workflow(&key, "request", &json!({}), wrong)
+                .complete_order_workflow(&key, "request", &receipt, wrong)
                 .await,
             ErrorCode::ApprovalConsumed,
         );
@@ -788,7 +785,7 @@ async fn completion_requires_all_and_only_the_approvals_held_by_the_workflow() -
     );
     assert_error(
         writer
-            .complete_order_workflow(&key, "request", &json!({}), reserved)
+            .complete_order_workflow(&key, "request", &receipt, reserved)
             .await,
         ErrorCode::ApprovalConsumed,
     );
