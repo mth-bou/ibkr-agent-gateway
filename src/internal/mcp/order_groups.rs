@@ -468,7 +468,6 @@ async fn group_limit_contexts(
     group: &ValidatedOrderGroup,
 ) -> Result<Vec<LiveLimitContext>, GatewayError> {
     let mut contexts = Vec::with_capacity(3);
-    let mut group_notional: Option<Money> = None;
     let mut baseline = live_limit_context_for_order(&group.parent, None)?;
     apply_live_rate_counters(audit_writer, account_id, policy, &mut baseline).await?;
     for order in [&group.parent, &group.take_profit, &group.stop_loss] {
@@ -481,57 +480,9 @@ async fn group_limit_contexts(
         context
             .session_notional
             .clone_from(&baseline.session_notional);
-        context.submitted_in_window = context
-            .submitted_in_window
-            .saturating_add(u32::try_from(contexts.len()).unwrap_or(u32::MAX));
-        context.submitted_in_session = context
-            .submitted_in_session
-            .saturating_add(u32::try_from(contexts.len()).unwrap_or(u32::MAX));
-        // Bracket legs are evaluated sequentially against the same session
-        // budget: each later leg sees prior legs in the order counters, and
-        // only limit-priced legs add notional because live limits use
-        // limit_price as the deterministic exposure estimate.
-        if let (Some(existing), Some(prior)) = (&mut context.session_notional, &group_notional)
-            && existing.currency == prior.currency
-        {
-            existing.amount = existing
-                .amount
-                .checked_add(prior.amount)
-                .ok_or_else(exposure_overflow)?;
-        }
-        if let Some(notional) = live_order_notional(order) {
-            match &mut group_notional {
-                Some(total) if total.currency == notional.currency => {
-                    total.amount = total
-                        .amount
-                        .checked_add(notional.amount)
-                        .ok_or_else(exposure_overflow)?;
-                }
-                Some(_) => {}
-                None => group_notional = Some(notional),
-            }
-        }
         contexts.push(context);
     }
     Ok(contexts)
-}
-
-fn exposure_overflow() -> GatewayError {
-    GatewayError::new(
-        ErrorCode::LiveLimitRefused,
-        "Bracket exposure exceeds decimal range",
-        false,
-        None,
-    )
-}
-
-fn live_order_notional(order: &crate::internal::domain::ValidatedOrder) -> Option<Money> {
-    order.limit_price.as_ref().and_then(|limit_price| {
-        Some(Money {
-            amount: limit_price.amount.checked_mul(order.quantity.value)?,
-            currency: limit_price.currency.clone(),
-        })
-    })
 }
 
 fn validate_approval_status(approval: &ApprovalRecord) -> Result<(), GatewayError> {
@@ -701,8 +652,10 @@ mod tests {
         let backend = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/cpapi"));
         let snapshot = backend.market_snapshot(&group.parent.contract_id).await?;
         let policy = LiveLimitPolicy::default();
-        let contexts =
+        use crate::internal::orders::group_live_submit::apply_group_exposure;
+        let mut contexts =
             group_limit_contexts(&snapshot, &audit, &group.account_id, &policy, &group).await?;
+        apply_group_exposure(&group, &mut contexts)?;
         for (index, prior) in [0, 100, 210].into_iter().enumerate() {
             assert_eq!(contexts[index].submitted_in_session, u32::try_from(index)?);
             assert_eq!(
@@ -724,8 +677,9 @@ mod tests {
             .as_mut()
             .ok_or("parent price")?
             .amount = Decimal::MAX;
-        let overflow =
-            group_limit_contexts(&snapshot, &audit, &group.account_id, &policy, &group).await;
+        let mut contexts =
+            group_limit_contexts(&snapshot, &audit, &group.account_id, &policy, &group).await?;
+        let overflow = apply_group_exposure(&group, &mut contexts);
         assert_eq!(
             overflow.err().map(|e| e.code),
             Some(ErrorCode::LiveLimitRefused)

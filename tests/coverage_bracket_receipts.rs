@@ -154,3 +154,57 @@ async fn valid_group_receipts_replay_without_touching_a_replacement_writer() -> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn bracket_limits_count_prior_legs_exactly_once() -> TestResult {
+    for case in ["frequency", "session", "notional"] {
+        let (mut live, _) = requests()?;
+        let session = live
+            .live_limit_policy
+            .session_limit
+            .as_mut()
+            .ok_or("session")?;
+        match case {
+            "frequency" => {
+                live.live_limit_policy
+                    .frequency_limit
+                    .as_mut()
+                    .ok_or("frequency")?
+                    .max_orders = 2
+            }
+            "session" => session.max_orders_per_session = 2,
+            _ => {
+                let mut cap = live.group.parent.limit_price.clone().ok_or("price")?;
+                cap.amount = rust_decimal::Decimal::from(200);
+                session.max_session_notional = Some(cap);
+            }
+        }
+        let mut store = IdempotencyStore::default();
+        let error = submit_live_group_order(live, &LocalCandidateLiveGroupWriter, &mut store)
+            .await
+            .err()
+            .ok_or("accepted an over-budget bracket")?;
+        assert_eq!(error.code, ErrorCode::LiveLimitRefused);
+        assert!(
+            error.message.contains(match case {
+                "frequency" => "LIVE_FREQUENCY_LIMIT_REFUSED",
+                "session" => "LIVE_SESSION_ORDER_LIMIT_REFUSED",
+                _ => "LIVE_SESSION_NOTIONAL_LIMIT_REFUSED",
+            }),
+            "{case}"
+        );
+        assert!(store.is_empty());
+    }
+    let (mut live, _) = requests()?;
+    live.live_limit_policy
+        .session_limit
+        .as_mut()
+        .ok_or("session")?
+        .max_orders_per_session = 3;
+    for (count, context) in (0..3).zip(&mut live.live_limit_contexts) {
+        context.submitted_in_session = count;
+    }
+    let mut store = IdempotencyStore::default();
+    submit_live_group_order(live, &LocalCandidateLiveGroupWriter, &mut store).await?;
+    Ok(())
+}

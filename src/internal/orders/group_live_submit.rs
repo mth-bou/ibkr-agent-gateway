@@ -43,7 +43,7 @@ pub struct LiveGroupSubmitRequest {
 /// gates before building this request; additional call-sites must do the same
 /// before invoking the live writer.
 pub async fn submit_live_group_order(
-    request: LiveGroupSubmitRequest,
+    mut request: LiveGroupSubmitRequest,
     writer: &dyn LiveOrderGroupWriter,
     idempotency_store: &mut IdempotencyStore,
 ) -> Result<OrderGroupLifecycle, GatewayError> {
@@ -57,6 +57,7 @@ pub async fn submit_live_group_order(
     )?;
     let policy_id = super::live_gate::required_policy_id(&request.live_config)?;
     super::live_gate::verify_policy_id(policy_id, &request.live_limit_policy)?;
+    apply_group_exposure(&request.group, &mut request.live_limit_contexts)?;
     evaluate_group_limits(
         &request.group,
         &request.live_limit_policy,
@@ -77,24 +78,69 @@ pub async fn submit_live_group_order(
     Ok(result)
 }
 
-fn evaluate_group_limits(
+/// Each leg sees at least the preceding leg's exposure plus its own counters.
+/// A caller that has already accounted for prior legs must not be double-charged.
+pub(crate) fn apply_group_exposure(
     group: &ValidatedOrderGroup,
-    policy: &LiveLimitPolicy,
-    contexts: &[LiveLimitContext],
+    contexts: &mut [LiveLimitContext],
 ) -> Result<(), GatewayError> {
-    if contexts.len() != 3 {
+    let [parent, target, stop] = contexts else {
         return Err(GatewayError::new(
             ErrorCode::LiveGateMissing,
             "Live group submit requires limit context for all three legs",
             false,
             Some("Load live limit context for parent, take-profit, and stop-loss".into()),
         ));
+    };
+    include_prior_leg(target, parent, &group.parent)?;
+    include_prior_leg(stop, target, &group.take_profit)
+}
+
+fn include_prior_leg(
+    next: &mut LiveLimitContext,
+    prior: &LiveLimitContext,
+    order: &crate::internal::domain::ValidatedOrder,
+) -> Result<(), GatewayError> {
+    next.submitted_in_window = next
+        .submitted_in_window
+        .max(prior.submitted_in_window.saturating_add(1));
+    next.submitted_in_session = next
+        .submitted_in_session
+        .max(prior.submitted_in_session.saturating_add(1));
+    if let (Some(exposure), Some(previous), Some(price)) = (
+        &mut next.session_notional,
+        &prior.session_notional,
+        &order.limit_price,
+    ) && previous.currency == price.currency
+        && exposure.currency == price.currency
+        && !exposure.amount.is_sign_negative()
+    {
+        let minimum = price
+            .amount
+            .checked_mul(order.quantity.value)
+            .and_then(|amount| previous.amount.checked_add(amount))
+            .ok_or_else(|| {
+                GatewayError::new(
+                    ErrorCode::LiveLimitRefused,
+                    "Bracket exposure exceeds decimal range",
+                    false,
+                    None,
+                )
+            })?;
+        exposure.amount = exposure.amount.max(minimum);
     }
-    for (order, context) in [
-        (&group.parent, &contexts[0]),
-        (&group.take_profit, &contexts[1]),
-        (&group.stop_loss, &contexts[2]),
-    ] {
+    Ok(())
+}
+
+fn evaluate_group_limits(
+    group: &ValidatedOrderGroup,
+    policy: &LiveLimitPolicy,
+    contexts: &[LiveLimitContext],
+) -> Result<(), GatewayError> {
+    for (order, context) in [&group.parent, &group.take_profit, &group.stop_loss]
+        .into_iter()
+        .zip(contexts)
+    {
         if let RiskDecision::Refuse { refusals } = evaluate_live_limits(order, policy, context) {
             return Err(super::live_gate::limit_error(refusals, "bracket leg"));
         }
