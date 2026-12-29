@@ -420,7 +420,8 @@ fn validate_claims(
         .scope
         .as_deref()
         .unwrap_or_default()
-        .split_whitespace()
+        // RFC 6749 §3.3 uses ASCII SP. Other whitespace must not create grants.
+        .split(' ')
         .filter(|scope| allowed_scopes.contains(*scope))
         .map(ToString::to_string)
         .collect::<BTreeSet<_>>();
@@ -545,6 +546,32 @@ mod verifier_boundaries {
         validate_bearer_jwt(&jwt, &config(), &new_keys, None, now)?;
         new_keys.keys[0].k = Some(URL_SAFE_NO_PAD.encode(b"different-key"));
         assert!(validate_bearer_jwt(&jwt, &config(), &new_keys, None, now).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_ascii_space_separates_oauth_scopes() -> TestResult {
+        let verifier = PreparedOAuthVerifier::new(config(), &Jwks { keys: vec![key()] })?;
+        let now = OffsetDateTime::now_utc();
+        let required = "ibkr:health:read";
+        for separator in ["\t", "\n", "\u{a0}", "\u{2003}"] {
+            let mut payload = claims();
+            payload["scope"] = json!(format!("unknown{separator}{required}"));
+            let jwt = token(json!({"alg": "HS256"}), payload)?;
+            assert!(
+                verifier
+                    .validate_bearer_jwt(&jwt, None, now)?
+                    .granted_scopes
+                    .is_empty()
+            );
+            assert_eq!(
+                verifier
+                    .validate_bearer_jwt(&jwt, Some(required), now)
+                    .err()
+                    .map(|e| e.code),
+                Some(ErrorCode::AuthMissingScope)
+            );
+        }
         Ok(())
     }
 
