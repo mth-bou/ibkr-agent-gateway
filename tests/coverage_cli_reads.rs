@@ -179,6 +179,7 @@ async fn preview_parsing_and_approval_expiry_fail_before_creating_approval_recor
         quantity,
         limit_price,
         currency,
+        time_in_force: "day",
         enable_preview,
     };
     for args in [

@@ -5,7 +5,7 @@ use crate::internal::audit::SqliteAuditWriter;
 use crate::internal::backend::{IbkrBackend, account_context::preview_account_mode};
 use crate::internal::domain::{
     AssetClass, CurrencyCode, ErrorCode, GatewayError, LocalUserId, Money, OrderContractInput,
-    OrderIntent, OrderIntentId, OrderSide, PreviewOrderType, Quantity, TimeInForce,
+    OrderIntent, OrderIntentId, OrderSide, PreviewOrderType, Quantity,
 };
 use crate::internal::orders::preview::preview_single;
 use rust_decimal::Decimal;
@@ -26,6 +26,8 @@ pub struct PreviewRequest<'a> {
     pub limit_price: &'a str,
     /// Currency.
     pub currency: &'a str,
+    /// Broker time in force.
+    pub time_in_force: &'a str,
     /// Explicit preview enablement.
     pub enable_preview: bool,
 }
@@ -59,6 +61,7 @@ pub async fn preview(
     };
 
     let side = parse_side(request.side)?;
+    let time_in_force = request.time_in_force.parse()?;
     let intent = OrderIntent {
         intent_id: OrderIntentId::new(),
         account_mode: preview_account_mode(backend, &account_id).await?,
@@ -79,7 +82,7 @@ pub async fn preview(
         stop_price: None,
         trailing_amount: None,
         trailing_percent: None,
-        time_in_force: TimeInForce::Day,
+        time_in_force,
         rationale: None,
         created_by: LocalUserId::from_static("local-user"),
         created_at: OffsetDateTime::now_utc(),

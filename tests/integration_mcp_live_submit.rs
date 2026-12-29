@@ -294,12 +294,32 @@ async fn mcp_live_modify_uses_live_gates_and_replays_idempotency()
     let writer =
         SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
     let account = live::account_id();
-    let mut replacement_order = live::validated_order(account.clone())?;
-    replacement_order.limit_price = Some(Money {
-        amount: Decimal::new(12375, 2),
-        currency: CurrencyCode::new("USD").ok_or("static currency rejected")?,
-    });
-    persist_live_preview(&writer, &replacement_order).await?;
+    use ibkr_agent_gateway::testing::{
+        auth::ORDERS_PREVIEW,
+        domain::{OrderPreviewId, TimeInForce},
+        mcp::order_workflows::{McpOrderWorkflowContext, handle_order_preview},
+    };
+    let fixtures = live::fresh_live_fixtures()?;
+    let preview = handle_order_preview(
+        &McpOrderWorkflowContext {
+            backend: &fixtures.backend,
+            audit_writer: &writer,
+        },
+        &ScopeSet::local_with_preview([ORDERS_PREVIEW])?,
+        &serde_json::json!({"account_id":account.as_str(), "symbol":"AAPL", "side":"buy",
+            "quantity":"1", "order_type":"limit", "limit_price":"123.75", "time_in_force":"gtc"}),
+    )
+    .await?;
+    let preview_id = OrderPreviewId::parse(preview["preview_id"].as_str().ok_or("preview")?)?;
+    let replacement_order = writer
+        .load_order_preview(&preview_id)
+        .await?
+        .ok_or("saved preview")?
+        .validated_order;
+    assert_eq!(
+        replacement_order.time_in_force,
+        TimeInForce::GoodTillCancelled
+    );
     let mut approval_service = ApprovalService::default();
     let approval = approval_service.create_for(
         replacement_order.preview_id.clone(),
@@ -317,6 +337,7 @@ async fn mcp_live_modify_uses_live_gates_and_replays_idempotency()
         "approval_id": approval.approval_id.as_uuid().to_string(),
         "preview_id": replacement_order.preview_id.as_uuid().to_string(),
         "idempotency_key": "live-modify-1",
+        "time_in_force": "gtc",
         "limit_price": "123.75"
     });
 

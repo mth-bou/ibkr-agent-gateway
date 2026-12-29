@@ -117,7 +117,7 @@ pub async fn handle_order_preview(
     let side = parse_side(arg_string(args, "side")?)?;
     let quantity = parse_decimal(arg_string(args, "quantity")?, "quantity")?;
     let order_type = parse_order_type(arg_string(args, "order_type")?)?;
-    ensure_literal(args, "time_in_force", "day")?;
+    let time_in_force = arg_string(args, "time_in_force")?.parse()?;
     let currency = parse_currency(
         args.get("currency")
             .and_then(Value::as_str)
@@ -146,7 +146,7 @@ pub async fn handle_order_preview(
         stop_price,
         trailing_amount,
         trailing_percent,
-        time_in_force: TimeInForce::Day,
+        time_in_force,
         rationale: None,
         created_by: LocalUserId::from_static("mcp-local-user"),
         created_at: OffsetDateTime::now_utc(),
@@ -637,7 +637,7 @@ pub(crate) fn parse_modify_fields(args: &Value) -> Result<OrderModifyFields, Gat
     let time_in_force = args
         .get("time_in_force")
         .and_then(Value::as_str)
-        .map(parse_time_in_force)
+        .map(TimeInForce::from_str)
         .transpose()?;
     let fields = OrderModifyFields {
         quantity,
@@ -664,19 +664,6 @@ pub(crate) fn parse_modify_fields(args: &Value) -> Result<OrderModifyFields, Gat
     Ok(fields)
 }
 
-fn parse_time_in_force(value: &str) -> Result<TimeInForce, GatewayError> {
-    match value {
-        "day" => Ok(TimeInForce::Day),
-        "gtc" | "good_till_cancelled" | "good-till-cancelled" => Ok(TimeInForce::GoodTillCancelled),
-        _ => Err(GatewayError::new(
-            ErrorCode::OrderValidationFailed,
-            "Unsupported time-in-force",
-            false,
-            Some("Use day or gtc".to_string()),
-        )),
-    }
-}
-
 fn parse_currency(value: &str) -> Result<CurrencyCode, GatewayError> {
     CurrencyCode::new(value).ok_or_else(|| {
         GatewayError::new(
@@ -697,19 +684,6 @@ fn parse_broker_order_id(value: &str) -> Result<BrokerOrderId, GatewayError> {
             Some("Provide a broker order id".to_string()),
         )
     })
-}
-
-fn ensure_literal(args: &Value, key: &str, expected: &str) -> Result<(), GatewayError> {
-    let value = arg_string(args, key)?;
-    if value.eq_ignore_ascii_case(expected) {
-        return Ok(());
-    }
-    Err(GatewayError::new(
-        ErrorCode::OrderValidationFailed,
-        format!("{key} must be {expected}"),
-        false,
-        Some(format!("Use {key}: {expected}")),
-    ))
 }
 
 fn missing_approval() -> GatewayError {

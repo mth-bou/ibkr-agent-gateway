@@ -362,6 +362,9 @@ pub enum OrdersCommand {
         /// Currency.
         #[arg(long, default_value = "USD")]
         currency: String,
+        /// Broker time in force after submission. Preview expiry is unchanged.
+        #[arg(long, default_value = "day", value_parser = ["day", "gtc"])]
+        time_in_force: String,
         /// Explicitly enable preview for this local command.
         #[arg(long, default_value_t = false)]
         enable_preview: bool,
@@ -979,6 +982,7 @@ async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayE
                     quantity,
                     limit_price,
                     currency,
+                    time_in_force,
                     enable_preview,
                 },
         } => {
@@ -992,6 +996,7 @@ async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayE
                     quantity,
                     limit_price,
                     currency,
+                    time_in_force,
                     enable_preview: *enable_preview,
                 },
                 cli.json,

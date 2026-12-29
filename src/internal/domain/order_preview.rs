@@ -2,6 +2,7 @@
 
 use super::account::AccountMode;
 use super::contract::AssetClass;
+use super::error::{ErrorCode, GatewayError};
 use super::identifiers::{AccountId, AuditEventId, ContractId, LocalUserId};
 use super::money::{CurrencyCode, Money, Quantity};
 use super::order::OrderSide;
@@ -117,6 +118,23 @@ pub enum TimeInForce {
     Day,
     /// Good-till-cancelled candidate.
     GoodTillCancelled,
+}
+
+impl std::str::FromStr for TimeInForce {
+    type Err = GatewayError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            value if value.eq_ignore_ascii_case("day") => Ok(Self::Day),
+            "gtc" | "good_till_cancelled" | "good-till-cancelled" => Ok(Self::GoodTillCancelled),
+            _ => Err(GatewayError::new(
+                ErrorCode::OrderValidationFailed,
+                "Unsupported time-in-force",
+                false,
+                Some("Use day or gtc".to_string()),
+            )),
+        }
+    }
 }
 
 /// Non-executable order proposal.

@@ -18,6 +18,10 @@ preview ID for review. Omitting `--enable-preview` returns
 `ORDER_PREVIEW_DISABLED`. With an installed profile, pass the same `--config`
 at every step, including [approval and submission](paper-orders.md#cli).
 
+Use `--time-in-force gtc` to prepare a good-till-cancelled order. The
+default is `day`. Both values apply to the broker order after submission.
+Preview and approval expiry still apply.
+
 ## Account mode
 
 Exactly one visible account must match the requested ID. Its reported mode
@@ -44,7 +48,9 @@ approval or new submission. Existing receipts remain available for replay.
 
 `ibkr_order_preview` requires `ibkr:orders:preview`. For example, use the
 [offline paper simulation](mcp-local.md#offline-paper-simulation) to try a
-limit order and inspect its receipt.
+limit order and inspect its receipt. Set `time_in_force` to `day` or `gtc`.
+A live change to GTC requires a new GTC preview approved for modification
+of the target order.
 
 | Order type | Required price fields |
 |---|---|

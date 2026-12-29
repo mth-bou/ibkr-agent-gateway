@@ -684,7 +684,7 @@ async fn mcp_preview_parsing_and_policy_failures_preserve_boundary_errors() -> T
         ),
         (
             "time_in_force",
-            json!("gtc"),
+            json!("ioc"),
             ErrorCode::OrderValidationFailed,
         ),
         ("currency", json!("US"), ErrorCode::OrderValidationFailed),

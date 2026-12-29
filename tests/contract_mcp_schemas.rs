@@ -430,13 +430,16 @@ fn decimal_strings_enums_and_bounded_integers_are_validated()
         ("quantity", json!(2)),
         ("side", json!("hold")),
         ("order_type", json!("unsupported")),
-        ("time_in_force", json!("gtc")),
+        ("time_in_force", json!("ioc")),
         ("currency", json!("US")),
     ] {
         let mut invalid = base.clone();
         invalid[key] = value;
         assert!(!validator.is_valid(&invalid), "accepts invalid {key}");
     }
+    let mut gtc = base;
+    gtc["time_in_force"] = json!("gtc");
+    assert!(validator.is_valid(&gtc));
     let audit = tools
         .iter()
         .find(|tool| tool.name == "ibkr_audit_tail")
