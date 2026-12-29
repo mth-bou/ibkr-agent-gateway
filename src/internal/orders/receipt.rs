@@ -61,4 +61,12 @@ mod tests {
         assert_eq!(receipt.get("simulation"), Some(&Value::Null));
         assert_eq!(receipt.get("broker_submitted"), Some(&Value::Null));
     }
+
+    #[test]
+    fn malformed_lifecycle_cannot_be_recorded_as_a_successful_receipt() {
+        let result = receipt_payload(&"private broker response", false, None);
+        assert!(
+            matches!(result,Err(error) if error.code == ErrorCode::AuditWriteFailed && !error.message.contains("private"))
+        );
+    }
 }

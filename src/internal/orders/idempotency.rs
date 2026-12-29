@@ -421,4 +421,58 @@ mod receipt_tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn unavailable_capacity_and_unreserved_receipts_do_not_create_entries()
+    -> Result<(), GatewayError> {
+        let key = IdempotencyKey::new("order")?;
+        let mut store = IdempotencyStore::bounded(0, Duration::hours(1));
+        assert_eq!(
+            store
+                .begin_or_replay::<String>(key.clone(), "request".into())
+                .err()
+                .map(|error| error.code),
+            Some(ErrorCode::PaperIdempotencyConflict)
+        );
+        assert!(store.complete(&key, &"unreserved receipt").is_err());
+        assert!(store.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn serialization_failures_never_let_another_writer_in() -> Result<(), GatewayError> {
+        let key = IdempotencyKey::new("order")?;
+        let mut store = IdempotencyStore::default();
+        let invalid = BTreeMap::from([(vec![1, 2], "invalid JSON map key")]);
+        assert_eq!(
+            stable_request_hash("submit", &invalid)
+                .err()
+                .map(|e| e.code),
+            Some(ErrorCode::PaperIdempotencyConflict)
+        );
+        assert!(
+            store
+                .begin_or_replay::<String>(key.clone(), "request".into())?
+                .is_none()
+        );
+        assert!(store.complete(&key, &invalid).is_err());
+        assert!(
+            store
+                .begin_or_replay::<String>(key.clone(), "request".into())
+                .is_err()
+        );
+        store.complete(&key, &"receipt")?;
+        assert!(
+            store
+                .begin_or_replay::<u64>(key.clone(), "request".into())
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .begin_or_replay::<String>(key, "request".into())?
+                .as_deref(),
+            Some("receipt")
+        );
+        Ok(())
+    }
 }
