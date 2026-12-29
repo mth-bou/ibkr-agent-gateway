@@ -218,6 +218,9 @@ impl IbkrBackend for FakeBackend {
     }
 
     async fn search_contracts(&self, query: &str) -> BackendResult<Vec<ContractCandidate>> {
+        if query == "8314" || query.eq_ignore_ascii_case("IBM") {
+            return fixture!(self, "contract_ibm.json");
+        }
         if query.eq_ignore_ascii_case("AMBIG") {
             return fixture!(self, "contracts_ambiguous.json");
         }
@@ -229,14 +232,24 @@ impl IbkrBackend for FakeBackend {
         super::resolve_unique_contract(candidates)
     }
 
-    async fn market_snapshot(&self, _contract_id: &ContractId) -> BackendResult<MarketSnapshot> {
+    async fn market_snapshot(&self, contract_id: &ContractId) -> BackendResult<MarketSnapshot> {
+        if contract_id.as_str() == "8314" {
+            return fixture!(self, "market_snapshot_ibm.json");
+        }
         fixture!(self, "market_snapshot_live.json")
     }
 
     async fn historical_bars(
         &self,
-        _request: &HistoricalBarsRequest,
+        request: &HistoricalBarsRequest,
     ) -> BackendResult<Vec<HistoricalBar>> {
+        if request.duration == "1m" && request.bar_size == "1d" {
+            match request.contract_id.as_str() {
+                "265598" => return fixture!(self, "history_aapl_daily.json"),
+                "8314" => return fixture!(self, "history_ibm_daily.json"),
+                _ => {}
+            }
+        }
         fixture!(self, "historical_bars.json")
     }
 
@@ -287,7 +300,10 @@ impl IbkrBackend for FakeBackend {
         fixture!(self, "options_chain.json")
     }
 
-    async fn option_greeks(&self, _contract_id: &ContractId) -> BackendResult<OptionGreeks> {
+    async fn option_greeks(&self, contract_id: &ContractId) -> BackendResult<OptionGreeks> {
+        if contract_id.as_str() == "700002" {
+            return fixture!(self, "option_greeks_put.json");
+        }
         fixture!(self, "option_greeks.json")
     }
 
@@ -392,6 +408,30 @@ fn safe_join(root: &Path, relative_path: &str) -> Result<PathBuf, GatewayError> 
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn demo_distinguishes_contracts_while_preserving_the_default_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{ContractId, FakeBackend, HistoricalBarsRequest, IbkrBackend};
+        let demo = FakeBackend::embedded();
+        let ibm = ContractId::from_static("8314");
+        assert_eq!(demo.resolve_contract("IBM").await?.contract_id, ibm);
+        assert_eq!(demo.market_snapshot(&ibm).await?.contract_id, ibm);
+        let option = ContractId::from_static("700002");
+        assert_eq!(demo.option_greeks(&option).await?.contract_id, option);
+        let mut request = HistoricalBarsRequest {
+            contract_id: ibm,
+            duration: "1m".into(),
+            bar_size: "1d".into(),
+            outside_regular_trading_hours: false,
+        };
+        let ibm_bars = demo.historical_bars(&request).await?;
+        request.contract_id = ContractId::from_static("265598");
+        assert_ne!(demo.historical_bars(&request).await?, ibm_bars);
+        request.bar_size = "1min".into();
+        assert_eq!(demo.historical_bars(&request).await?.len(), 1);
+        Ok(())
+    }
+
     use super::safe_join;
     use crate::internal::domain::ErrorCode;
     use std::path::Path;

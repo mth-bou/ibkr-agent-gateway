@@ -1,0 +1,11 @@
+[
+  {
+    "contract_id": "8314",
+    "symbol": "IBM",
+    "description": "International Business Machines",
+    "asset_class": "stock",
+    "exchange": "SMART",
+    "currency": "USD",
+    "is_unique_match": true
+  }
+]

@@ -1,0 +1,21 @@
+{
+  "contract_id": "8314",
+  "bid": {
+    "amount": "251.50",
+    "currency": "USD"
+  },
+  "ask": {
+    "amount": "251.60",
+    "currency": "USD"
+  },
+  "last": {
+    "amount": "251.55",
+    "currency": "USD"
+  },
+  "currency": "USD",
+  "source_timestamp": "2026-05-14T00:00:00Z",
+  "received_at": "2026-05-14T00:00:01Z",
+  "data_status": "live",
+  "staleness_seconds": 1,
+  "warnings": []
+}
