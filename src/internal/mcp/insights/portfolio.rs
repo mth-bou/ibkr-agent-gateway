@@ -1,4 +1,6 @@
 //! Position-only analytics. No cash, FX conversion, order generation or assumed returns.
+mod rebalance;
+
 use crate::internal::{
     backend::IbkrBackend,
     cpapi::mapper::wire_id,
@@ -12,6 +14,7 @@ use std::collections::BTreeMap;
 const MAX_POSITIONS: usize = 500;
 const EXPOSURE: &str = "ibkr_portfolio_exposure";
 const STRESS: &str = "ibkr_portfolio_stress_test";
+const REBALANCE: &str = "ibkr_portfolio_rebalance";
 type Result<T> = std::result::Result<T, GatewayError>;
 type Holdings = BTreeMap<String, Holding>; // contract id -> holding
 type Book = BTreeMap<String, Holdings>; // currency -> holdings
@@ -19,6 +22,7 @@ type Book = BTreeMap<String, Holdings>; // currency -> holdings
 pub(crate) fn schema(name: &str) -> Value {
     match name {
         EXPOSURE => object_schema(&["account_id"]),
+        REBALANCE => rebalance::schema(),
         STRESS => {
             let mut input = object_schema_with_optional(
                 &["account_id", "shock_pct"],
@@ -43,6 +47,10 @@ pub(crate) async fn execute(
 ) -> Result<Value> {
     match name {
         EXPOSURE => exposure(account, &positions(backend, account).await?),
+        REBALANCE => {
+            let targets = rebalance::targets(&args["targets"])?;
+            rebalance::compare(&positions(backend, account).await?, &targets)
+        }
         STRESS => {
             let shock = percentage(&args["shock_pct"], -Decimal::ONE_HUNDRED)?;
             stress(&positions(backend, account).await?, shock, args)

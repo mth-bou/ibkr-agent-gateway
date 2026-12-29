@@ -128,3 +128,53 @@ async fn stress_validates_range_and_scope_of_the_shock()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn rebalance_compares_targets_without_orders_or_cross_currency_sums()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let demo = create_demo_backend(Default::default())?;
+    let input = jsonschema::validator_for(&schema(REBALANCE))?;
+    let mut args = json!({"account_id":ACCOUNT,"targets":[
+        {"currency":"USD","contract_id":"265598","target_pct":"70"},
+        {"currency":"USD","contract_id":"365598","target_pct":"30.0000"}
+    ]});
+    assert!(input.is_valid(&args));
+    let out = execute(demo.as_ref(), REBALANCE, &account(), &args).await?;
+    let positions = &out["currencies"][0]["positions"];
+    assert_eq!(positions[0]["delta_percentage_points"], "-30");
+    assert_eq!(positions[1]["delta_percentage_points"], "30");
+    assert_eq!(out["simulation"], true);
+    args["targets"][0]["qty"] = json!("1");
+    assert!(!input.is_valid(&args));
+    Ok(())
+}
+
+#[test]
+fn targets_must_be_unique_and_balanced_within_each_currency() -> Result<()> {
+    for values in [
+        json!([]),
+        json!([{"contract_id":"123","currency":"USD","target_pct":"50"},{"contract_id":"123","currency":"USD","target_pct":"50"}]),
+        json!([{"contract_id":"123","currency":"USD","target_pct":"50"},{"contract_id":"345","currency":"EUR","target_pct":"50"}]),
+        json!([{"contract_id":"123","currency":"USD","target_pct":"-10"}]),
+        json!([{"contract_id":"123","currency":"USD","target_pct":"101"}]),
+    ] {
+        assert!(rebalance::targets(&values).is_err());
+    }
+    let book = parse(&rows(), &account())?;
+    for (id, currency) in [("123", "EUR"), ("234", "GBP")] {
+        let targets = rebalance::targets(
+            &json!([{"contract_id":id,"currency":currency,"target_pct":"100"}]),
+        )?;
+        assert!(rebalance::compare(&book, &targets).is_err());
+    }
+    let targets =
+        rebalance::targets(&json!([{"contract_id":"234","currency":"USD","target_pct":"100"}]))?;
+    let result = rebalance::compare(&book, &targets)?;
+    let positions = &result["currencies"][0]["positions"];
+    assert_eq!(positions[0]["delta_percentage_points"], "-90.25");
+    assert_eq!(positions[1]["delta_percentage_points"], "90.25");
+    let mut empty = rows();
+    empty[0]["mktValue"] = json!(0);
+    assert!(rebalance::compare(&parse(&empty[..1], &account())?, &targets).is_err());
+    Ok(())
+}
