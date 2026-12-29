@@ -55,6 +55,10 @@ pub struct McpServeOutput {
     pub transport: String,
     /// Status message.
     pub status: String,
+    /// Number of tools visible with all configured scopes.
+    pub tool_count: usize,
+    /// Tool names in the same order as tools/list.
+    pub tools: Vec<String>,
 }
 
 /// MCP serve command options.
@@ -102,10 +106,10 @@ pub async fn serve(
             Some("Use the authorized kill-switch open command with a reason".to_string()),
         ));
     }
-    let status = match options.transport {
+    let summary = match options.transport {
         "stdio" => {
             if options.describe {
-                crate::internal::mcp::serve_stdio_description()
+                crate::internal::mcp::server::stdio_summary(scopes)
             } else {
                 return serve_stdio(
                     backend,
@@ -138,7 +142,7 @@ pub async fn serve(
             let mut config = options.remote_mcp_config.clone();
             config.bind_address = options.bind.to_string();
             if options.describe {
-                crate::internal::mcp::serve_http_description(&config)?
+                crate::internal::mcp::server::http_summary(&config)?
             } else {
                 return serve_http(
                     backend,
@@ -162,7 +166,9 @@ pub async fn serve(
     };
     let output = McpServeOutput {
         transport: options.transport.to_string(),
-        status,
+        status: summary.status,
+        tool_count: summary.tools.len(),
+        tools: summary.tools,
     };
     print_output(options.json, &output.status, &output)
 }
@@ -3817,6 +3823,44 @@ mod runtime_regression_tests {
         assert_eq!(
             response_body(&response)?["message"],
             "Remote MCP cannot fetch JWKS"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transport_descriptions_use_the_same_scopes_and_order_as_discovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::internal::{
+            auth::ACCOUNTS_READ,
+            mcp::server::{http_summary, stdio_summary},
+        };
+        let mut harness = Harness::new().await?;
+        harness.scopes = ScopeSet::read_only([ACCOUNTS_READ])?;
+        harness.remote.allowed_scopes = vec![ACCOUNTS_READ.to_string()];
+        let response = handle_stdio_request(
+            &harness.tools(),
+            &json!({"jsonrpc":"2.0", "id":1, "method":"tools/list"}),
+        )
+        .await
+        .ok_or("missing tools/list")?;
+        let listed = response["result"]["tools"]
+            .as_array()
+            .ok_or("missing tools")?
+            .iter()
+            .map(|tool| &tool["name"])
+            .collect::<Vec<_>>();
+        assert_eq!(listed.len(), 2);
+        for summary in [
+            stdio_summary(&harness.scopes),
+            http_summary(&harness.remote)?,
+        ] {
+            assert_eq!(json!(summary.tools), json!(listed));
+            assert!(summary.status.contains(" 2 "));
+        }
+        assert!(
+            http_summary(&harness.remote)?
+                .status
+                .contains("OAuth scopes")
         );
         Ok(())
     }

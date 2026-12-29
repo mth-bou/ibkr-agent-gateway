@@ -1,6 +1,7 @@
 //! MCP server entrypoints.
 
-use super::registry::local_tool_schemas;
+use super::registry::{local_tool_schemas, local_tool_schemas_for_scopes};
+use crate::internal::auth::ScopeSet;
 use crate::internal::config::RemoteMcpConfig;
 
 /// Supported MCP transports.
@@ -12,23 +13,57 @@ pub enum McpTransport {
     Http,
 }
 
-/// Starts the local MCP stdio server.
+/// Describes the registered local catalog without assuming any client scopes.
 #[must_use]
 pub fn serve_stdio_description() -> String {
     format!(
-        "local mcp stdio ready with {} scope-filtered tools",
+        "local mcp stdio supports {} tools before scope filtering",
         local_tool_schemas().len()
     )
+}
+
+pub(crate) struct DiscoverySummary {
+    pub status: String,
+    pub tools: Vec<String>,
+}
+
+fn visible_names(scopes: &ScopeSet) -> Vec<String> {
+    local_tool_schemas_for_scopes(scopes)
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect()
+}
+
+pub(crate) fn stdio_summary(scopes: &ScopeSet) -> DiscoverySummary {
+    let tools = visible_names(scopes);
+    DiscoverySummary {
+        status: format!(
+            "local mcp stdio ready with {} scope-filtered tools",
+            tools.len()
+        ),
+        tools,
+    }
 }
 
 /// Describes the remote MCP HTTP server.
 pub fn serve_http_description(
     config: &RemoteMcpConfig,
 ) -> Result<String, crate::internal::domain::GatewayError> {
+    Ok(http_summary(config)?.status)
+}
+
+pub(crate) fn http_summary(
+    config: &RemoteMcpConfig,
+) -> Result<DiscoverySummary, crate::internal::domain::GatewayError> {
     crate::internal::config::validate_remote_mcp_config(config, config.enabled)?;
-    Ok(format!(
-        "remote mcp http ready on {} with {} tools",
-        config.bind_address,
-        local_tool_schemas().len()
-    ))
+    let scopes = ScopeSet::local_with_live(config.allowed_scopes.iter().cloned())?;
+    let tools = visible_names(&scopes);
+    Ok(DiscoverySummary {
+        status: format!(
+            "remote mcp http ready on {} with up to {} tools depending on OAuth scopes",
+            config.bind_address,
+            tools.len()
+        ),
+        tools,
+    })
 }
