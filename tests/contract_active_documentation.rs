@@ -2,6 +2,28 @@
 use std::path::Path;
 
 #[test]
+fn embedded_sdk_guides_use_the_same_silent_account_example() {
+    let example = include_str!("../examples/embed_gateway.rs").trim();
+    assert!(example.contains("gateway.list_accounts().await?"));
+    for output in ["print!", "println!", "dbg!"] {
+        assert!(
+            !example.contains(output),
+            "avoid logging broker data in the SDK example"
+        );
+    }
+    for guide in [
+        include_str!("../README.md"),
+        include_str!("../docs/public-api.md"),
+        include_str!("../docs/developer-guide.md"),
+    ] {
+        assert!(
+            guide.contains(example),
+            "embedded SDK example differs from its guide"
+        );
+    }
+}
+
+#[test]
 fn shipped_guide_links_resolve() -> Result<(), Box<dyn std::error::Error>> {
     for document in [
         "docs/developer-guide.md",
