@@ -66,18 +66,54 @@ pub fn validate_tool_arguments(
         })
         .as_ref()
         .map_err(Clone::clone)?;
-    match validators.get(name) {
-        Some(validator) if validator.is_valid(arguments) => Ok(()),
-        _ => Err(GatewayError::new(
+    let validator = validators.get(name).ok_or_else(|| {
+        GatewayError::new(
             ErrorCode::ConfigInvalid,
-            "MCP tool arguments do not match the declared input schema",
+            "Unknown MCP tool",
             false,
-            Some(
-                "Use the argument names, required fields, and wire types advertised by tools/list"
-                    .to_string(),
-            ),
-        )),
-    }
+            Some("Choose an available tool from tools/list".to_string()),
+        )
+    })?;
+    validator.validate(arguments).map_err(invalid_arguments)
+}
+
+fn invalid_arguments(error: jsonschema::ValidationError<'_>) -> GatewayError {
+    use jsonschema::error::{TypeKind, ValidationErrorKind as Kind};
+
+    // Only the compiled schema is trusted. The instance path, unknown keys and
+    // the validator's Display output can all contain caller-supplied secrets.
+    let field = error
+        .schema_path()
+        .as_str()
+        .strip_prefix("/properties/")
+        .and_then(|path| path.split_once('/'))
+        .map_or("arguments", |(name, _)| name);
+    let message = match error.kind() {
+        Kind::Required { property } => format!("Missing required MCP argument {property}"),
+        Kind::Type {
+            kind: TypeKind::Single(expected),
+        } => format!("MCP argument {field} must have type {expected}"),
+        Kind::Format { format } => format!("MCP argument {field} must be a valid {format}"),
+        Kind::Enum { options } => format!("MCP argument {field} must be one of {options}"),
+        Kind::Minimum { limit } => format!("MCP argument {field} must be at least {limit}"),
+        Kind::Maximum { limit } => format!("MCP argument {field} must be at most {limit}"),
+        Kind::AdditionalProperties { .. } => {
+            "Remove unexpected MCP arguments and use only fields in tools/list".to_string()
+        }
+        Kind::AnyOf { .. } => {
+            "Provide at least one order change from the fields in tools/list".to_string()
+        }
+        Kind::Not { .. } => {
+            "Use only one of stop_price, trailing_amount or trailing_percent".to_string()
+        }
+        _ => format!("MCP argument {field} has an invalid value. Check its format in tools/list"),
+    };
+    GatewayError::new(
+        ErrorCode::ConfigInvalid,
+        message,
+        false,
+        Some("Check the input schema advertised by tools/list".to_string()),
+    )
 }
 
 /// Forbidden generic write-like MCP tool names.

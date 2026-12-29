@@ -4192,6 +4192,38 @@ mod runtime_regression_tests {
     }
 
     #[tokio::test]
+    async fn bad_arguments_name_the_schema_field_without_echoing_input()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let harness = Harness::new().await?;
+        let mut order = single_preview_args("DU1234567");
+        order["quantity"] = json!(987654321);
+        for (name, args, expected) in [
+            ("ibkr_account_summary", json!({}), "account_id"),
+            ("ibkr_order_preview", order, "quantity"),
+            ("ibkr_audit_tail", json!({"limit":"private-value"}), "limit"),
+            (
+                "ibkr_approvals_create",
+                json!({"account_id":"DU1234567", "preview_id":"private-value"}),
+                "preview_id",
+            ),
+            (
+                "ibkr_health",
+                json!({"private-field":"private-value"}),
+                "unexpected",
+            ),
+        ] {
+            let response = harness.call(name, args).await?;
+            assert_eq!(response["error"]["code"], -32602);
+            let message = response["error"]["message"].as_str().ok_or("message")?;
+            assert!(message.contains(expected), "{message}");
+            for secret in ["987654321", "private-value", "private-field", "DU1234567"] {
+                assert!(!response.to_string().contains(secret));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn approval_routes_bind_accounts_expiry_and_allow_paper_lifecycle_operations()
     -> Result<(), Box<dyn std::error::Error>> {
         let harness = Harness::new().await?;
