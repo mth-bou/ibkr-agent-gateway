@@ -484,6 +484,10 @@ impl ClientPortalClient {
             if account != account_id {
                 continue;
             }
+            let execution_id = row["execution_id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(invalid_broker_response)?;
             let conid = wire_id(&row["conid"]).ok_or_else(invalid_broker_response)?;
             let currency = if let Some(currency) = currencies.get(&conid) {
                 currency.clone()
@@ -498,7 +502,7 @@ impl ClientPortalClient {
                     .ok_or_else(invalid_broker_response)?,
             )?;
             trades.push(serde_json::json!({
-                "execution_id": row["execution_id"].as_str().ok_or_else(invalid_broker_response)?,
+                "execution_id": execution_id,
                 "account_id": account_id,
                 "contract_id": conid,
                 "client_order_id": row["order_ref"].as_str(),

@@ -329,3 +329,40 @@ async fn history_default_honors_regular_hours_and_fx_rejects_nonpositive_rates()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn incomplete_trade_cannot_create_a_partial_execution_report() -> TestResult {
+    let (server, client) = setup().await?;
+    let trade = json!({"account":"DU123","execution_id":"exec-1","conid":1,
+        "size":"2","price":"42.15","trade_time_r":1702317649000_i64});
+    for (field, invalid_value) in [
+        ("execution_id", json!("  ")),
+        ("execution_id", Value::Null),
+        ("account", Value::Null),
+        ("conid", Value::Null),
+        ("trade_time_r", json!(i64::MAX)),
+        ("trade_time_r", json!(-62_167_219_201_000_i64)),
+        ("trade_time_r", json!("yesterday")),
+        ("size", json!("not a number")),
+        ("price", json!({})),
+    ] {
+        let mut bad = trade.clone();
+        bad[field] = invalid_value;
+        body(
+            &server,
+            "/iserver/accounts",
+            json!({"selectedAccount":"DU123"}),
+        )
+        .await;
+        body(
+            &server,
+            "/iserver/contract/1/info",
+            json!({"conid":1,"currency":"USD"}),
+        )
+        .await;
+        body(&server, "/iserver/account/trades", json!([trade, bad])).await;
+        invalid(client.executions("DU123").await);
+        server.reset().await;
+    }
+    Ok(())
+}
