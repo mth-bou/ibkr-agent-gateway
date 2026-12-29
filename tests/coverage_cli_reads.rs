@@ -390,7 +390,7 @@ fn sidecar_operator_primitives_validate_identity_pairing_session_and_payload_bin
             json,
         )?;
         commands::sidecar::pairing_create("remote-1", "sidecar-fixture", "operator", -1, json)?;
-        commands::sidecar::pairing_revoke("pairing-fixture", json)?;
+        assert!(commands::sidecar::pairing_revoke("pairing-fixture", json).is_err());
         commands::sidecar::session_create("remote-1", "sidecar-fixture", 0, json)?;
         commands::sidecar::relay_accept(
             "remote-1",
