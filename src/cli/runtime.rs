@@ -728,18 +728,47 @@ pub(super) fn secret_from_env(
 }
 
 fn sqlite_url_from_config_path(value: &str) -> Result<String, GatewayError> {
-    let Some(path) = value.strip_prefix("sqlite:") else {
-        return sqlite_url_from_path(Path::new(value));
-    };
-    let path = path.strip_prefix("//").unwrap_or(path);
-    let path = path.split_once('?').map_or(path, |(path, _)| path);
-    create_sqlite_parent(Path::new(path))?;
-    Ok(value.to_string())
+    if value.starts_with("sqlite:") {
+        prepare_sqlite_url(value.to_owned(), None)
+    } else {
+        sqlite_url_from_path(Path::new(value))
+    }
 }
 
 fn sqlite_url_from_path(path: &Path) -> Result<String, GatewayError> {
+    prepare_sqlite_url(format!("sqlite://{}?mode=rwc", path.display()), Some(path))
+}
+
+fn prepare_sqlite_url(url: String, literal: Option<&Path>) -> Result<String, GatewayError> {
+    let invalid = || {
+        GatewayError::new(
+            ErrorCode::ConfigInvalid,
+            "Invalid or ambiguous audit.sqlite_path",
+            false,
+            Some("Verify the database path or use an explicit SQLite URL".into()),
+        )
+    };
+    // Resolve the same filename as the writer before creating any directories.
+    // A literal filename must never be silently changed by URL decoding.
+    let options = url
+        .parse::<sqlx_sqlite::SqliteConnectOptions>()
+        .map_err(|_| invalid())?;
+    let path = options.get_filename();
+    if literal
+        .is_some_and(|raw| raw != Path::new(":memory:") && raw.as_os_str() != path.as_os_str())
+    {
+        return Err(invalid());
+    }
+    if path.as_os_str().to_string_lossy().trim().is_empty()
+        && !url.split_once('?').is_some_and(|(_, query)| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .any(|(key, value)| key == "mode" && value == "memory")
+        })
+    {
+        return Err(invalid());
+    }
     create_sqlite_parent(path)?;
-    Ok(format!("sqlite://{}?mode=rwc", path.display()))
+    Ok(url)
 }
 
 fn create_sqlite_parent(path: &Path) -> Result<(), GatewayError> {

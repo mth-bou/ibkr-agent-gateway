@@ -392,3 +392,43 @@ fn cli_runtime_rejects_remote_tls_bypass() -> Result<(), Box<dyn std::error::Err
     assert_eq!(error.code, ErrorCode::ConfigTlsBypassNonLocalhost);
     Ok(())
 }
+
+#[test]
+fn audit_paths_cannot_silently_switch_to_a_different_or_temporary_database()
+-> Result<(), Box<dyn std::error::Error>> {
+    for value in [
+        "",
+        " ",
+        "sqlite:",
+        "sqlite://",
+        "state%61.db",
+        "state?mode=ro",
+    ] {
+        let error = super::sqlite_url_from_config_path(value)
+            .err()
+            .ok_or("ambiguous path accepted")?;
+        assert_eq!(error.code, ErrorCode::ConfigInvalid);
+        assert!(error.message.contains("audit.sqlite_path"));
+    }
+    for value in [
+        "sqlite::memory:",
+        "sqlite://?mode=memory",
+        "sqlite://state.db?mode=rw",
+    ] {
+        assert_eq!(super::sqlite_url_from_config_path(value)?, value);
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_sqlite_url_creates_the_decoded_parent_only() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let url = format!("sqlite://{}/audit%20logs/state.db?mode=rwc", dir.display());
+    let result = super::sqlite_url_from_config_path(&url)?;
+    let decoded = dir.join("audit logs").is_dir();
+    let encoded = dir.join("audit%20logs").exists();
+    std::fs::remove_dir_all(dir)?;
+    assert_eq!(result, url);
+    assert!(decoded && !encoded);
+    Ok(())
+}
