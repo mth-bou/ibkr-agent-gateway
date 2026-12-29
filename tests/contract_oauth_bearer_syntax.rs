@@ -64,6 +64,33 @@ fn valid_rs256_credentials_accept_case_insensitive_scheme_and_one_or_more_spaces
 }
 
 #[test]
+fn authorization_must_be_unambiguous_across_header_casings() -> TestResult {
+    let config = remote_oauth::remote_config()?;
+    let jwks = remote_oauth::rsa_jwks();
+    let runtime = HttpMcpRuntime::new(&config, &jwks)?;
+    let request = HttpMcpRequest {
+        path: "/mcp".into(),
+        headers: BTreeMap::from([
+            (
+                "Authorization".into(),
+                format!("Bearer {}", remote_oauth::rs256_token()),
+            ),
+            ("authorization".into(), "Bearer other".into()),
+        ]),
+        tool_name: Some("ibkr_accounts_list".into()),
+        body: json!({}),
+    };
+    for denied in [
+        handle_http_mcp_request(&config, Some(&jwks), &request),
+        handle_http_mcp_request_with_runtime(&config, &runtime, &request),
+    ] {
+        assert_eq!(denied.status, 401);
+        assert!(denied.headers.contains_key("www-authenticate"));
+    }
+    Ok(())
+}
+
+#[test]
 fn permissive_scheme_casing_does_not_accept_invalid_tokens_or_separators() -> TestResult {
     let config = remote_oauth::remote_config()?;
     let jwks = remote_oauth::rsa_jwks();

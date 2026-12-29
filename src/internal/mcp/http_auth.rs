@@ -158,10 +158,13 @@ pub fn require_bearer_token<'a>(
 }
 
 pub(super) fn bearer_token(headers: &BTreeMap<String, String>) -> Option<&str> {
-    let value = headers
+    let mut credentials = headers
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-        .map(|(_, value)| value.as_str())?;
+        .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+    let (_, value) = credentials.next()?;
+    if credentials.next().is_some() {
+        return None;
+    }
     let (scheme, token) = value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("Bearer") {
         return None;
