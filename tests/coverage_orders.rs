@@ -999,35 +999,43 @@ async fn mcp_bracket_parsing_approval_states_and_group_binding_fail_closed() -> 
         handle_paper_bracket_submit(&context, &scopes, &expired_args).await,
         ErrorCode::PaperApprovalRequired,
     );
-    // A group with matching leg IDs but altered owner is not authorized.
-    let parent = db
-        .load_order_preview(&approvals[0].preview_id)
-        .await?
-        .ok_or("parent")?
-        .validated_order;
-    let take_profit = db
-        .load_order_preview(&approvals[1].preview_id)
-        .await?
-        .ok_or("take profit")?
-        .validated_order;
-    let stop_loss = db
-        .load_order_preview(&approvals[2].preview_id)
-        .await?
-        .ok_or("stop")?
-        .validated_order;
-    let group = ValidatedOrderGroup {
-        group_id: OrderGroupId::new(),
-        account_id: AccountId::from_static("DU7654321"),
-        parent,
-        take_profit,
-        stop_loss,
-    };
-    let preview = ibkr_agent_gateway::testing::orders::create_bracket_order_preview(&group)?;
-    db.append_order_group(&preview, &group).await?;
-    error(
-        handle_paper_bracket_submit(&context, &scopes, &args).await,
+    // A matching preview ID cannot authorize a different owner or ticket.
+    for expected in [
         ErrorCode::InputUnauthorizedAccount,
-    );
+        ErrorCode::ApprovalPreviewMismatch,
+    ] {
+        let (parent, parent_approval) =
+            persist_approved(&db, live::validated_order(account.clone())?).await?;
+        let (take_profit, take_profit_approval) =
+            persist_approved(&db, live::validated_order(account.clone())?).await?;
+        let (stop_loss, stop_loss_approval) =
+            persist_approved(&db, live::validated_order(account.clone())?).await?;
+        let mut group = ValidatedOrderGroup {
+            group_id: OrderGroupId::new(),
+            account_id: account.clone(),
+            parent,
+            take_profit,
+            stop_loss,
+        };
+        let preview = ibkr_agent_gateway::testing::orders::create_bracket_order_preview(&group)?;
+        if expected == ErrorCode::InputUnauthorizedAccount {
+            group.account_id = AccountId::from_static("DU7654321");
+        } else {
+            group.take_profit.quantity = Quantity::new(Decimal::TEN);
+        }
+        db.append_order_group(&preview, &group).await?;
+        let submit_args = json!({
+            "account_id":account.as_str(),
+            "parent_approval_id":parent_approval.approval_id.as_uuid().to_string(),
+            "take_profit_approval_id":take_profit_approval.approval_id.as_uuid().to_string(),
+            "stop_loss_approval_id":stop_loss_approval.approval_id.as_uuid().to_string(),
+            "idempotency_key":"changed-ticket"
+        });
+        error(
+            handle_paper_bracket_submit(&context, &scopes, &submit_args).await,
+            expected,
+        );
+    }
     Ok(())
 }
 

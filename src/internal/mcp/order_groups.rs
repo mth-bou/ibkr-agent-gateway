@@ -440,22 +440,16 @@ async fn load_group_from_approvals(
     {
         return Err(missing_approval());
     }
-    let group_record = audit_writer
+    let group = audit_writer
         .load_order_group_for_previews(
             &parent.preview_id,
             &take_profit.preview_id,
             &stop_loss.preview_id,
         )
         .await?
-        .ok_or_else(|| {
-            GatewayError::new(
-                ErrorCode::ApprovalPreviewMismatch,
-                "Bracket approvals do not belong to the same persisted group preview",
-                false,
-                Some("Create approvals from one bracket preview response".to_string()),
-            )
-        })?;
-    if group_record.validated_group.account_id != *account_id {
+        .ok_or_else(mismatched_bracket)?
+        .validated_group;
+    if group.account_id != *account_id {
         return Err(GatewayError::new(
             ErrorCode::InputUnauthorizedAccount,
             "Bracket group account does not match requested account",
@@ -463,10 +457,22 @@ async fn load_group_from_approvals(
             Some("Use the account id from the bracket preview".to_string()),
         ));
     }
+    if group.parent != parent || group.take_profit != take_profit || group.stop_loss != stop_loss {
+        return Err(mismatched_bracket());
+    }
     Ok(ApprovedOrderGroup {
-        group: group_record.validated_group,
+        group,
         approvals: [parent_approval, take_profit_approval, stop_loss_approval],
     })
+}
+
+fn mismatched_bracket() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::ApprovalPreviewMismatch,
+        "Bracket legs must match the approved orders in one persisted group",
+        false,
+        Some("Create approvals from one bracket preview response".to_string()),
+    )
 }
 
 async fn load_approved_order(
@@ -493,6 +499,11 @@ async fn load_approved_order(
         .load_order_preview(&approval.preview_id)
         .await?
         .ok_or_else(missing_preview)?;
+    if preview.validated_order.account_id != *account_id
+        || preview.validated_order.preview_id != approval.preview_id
+    {
+        return Err(mismatched_bracket());
+    }
     if preview.preview.expires_at <= OffsetDateTime::now_utc() {
         return Err(GatewayError::new(
             ErrorCode::PaperApprovalRequired,
