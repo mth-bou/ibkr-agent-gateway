@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "docs/**"
+      - "scripts/check_book.py"
       - "book.toml"
       - ".github/workflows/docs.yml"
       - ".github/workflows/docs-build.yml"
@@ -13,6 +14,7 @@ on:
       - master
     paths:
       - "docs/**"
+      - "scripts/check_book.py"
       - "book.toml"
       - ".github/workflows/docs.yml"
       - ".github/workflows/docs-build.yml"

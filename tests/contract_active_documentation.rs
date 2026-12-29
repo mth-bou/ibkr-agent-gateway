@@ -1,4 +1,4 @@
-//! Keep shipped guides and the source-checkout resume path navigable.
+//! Keep packaged guides, checkout links and documentation checks in sync.
 use std::path::Path;
 
 #[test]
@@ -14,7 +14,6 @@ fn embedded_sdk_guides_use_the_same_silent_account_example() {
     for guide in [
         include_str!("../README.md"),
         include_str!("../docs/public-api.md"),
-        include_str!("../docs/developer-guide.md"),
     ] {
         assert!(
             guide.contains(example),
@@ -25,26 +24,11 @@ fn embedded_sdk_guides_use_the_same_silent_account_example() {
 
 #[test]
 fn shipped_guide_links_resolve() -> Result<(), Box<dyn std::error::Error>> {
-    for document in [
-        "docs/developer-guide.md",
-        "docs/public-api.md",
-        "docs/testing.md",
-        "docs/production-readiness.md",
-        "docs/broker-qualification.md",
-        "docs/package-operations.md",
-        "docs/scopes.md",
-        "docs/paper-orders.md",
-        "docs/paper-to-live.md",
-        "docs/live-runbook.md",
-        "docs/sidecar-relay.md",
-        "docs/provider-compatibility.md",
-        "docs/order-preview.md",
-        "docs/bracket-orders.md",
-        "docs/tools.md",
-        "docs/remote-mcp-oauth.md",
-        "docs/mcp-local.md",
-    ] {
-        check_links(document)?;
+    for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs"))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "md") {
+            check_links(&path)?;
+        }
     }
     Ok(())
 }
@@ -62,6 +46,8 @@ fn roadmap_links_resolve_in_the_checkout() -> Result<(), Box<dyn std::error::Err
     for document in [
         "README.md",
         "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
         "specs/000-project-roadmap/plan.md",
         "specs/000-project-roadmap/spec.md",
         "specs/000-project-roadmap/tasks.md",
@@ -89,12 +75,12 @@ fn roadmap_links_resolve_in_the_checkout() -> Result<(), Box<dyn std::error::Err
         "specs/014-package-operations/validation.md",
         "specs/000-project-roadmap/contracts/provider-compatibility.md",
     ] {
-        check_links(document)?;
+        check_links(Path::new(document))?;
     }
     Ok(())
 }
 
-fn check_links(document: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn check_links(document: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(document);
     let content = std::fs::read_to_string(&path)?;
     let parent = path.parent().ok_or("documentation path has no parent")?;
@@ -105,7 +91,7 @@ fn check_links(document: &str) -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         if !parent.join(target).exists() {
-            return Err(format!("{document}: broken local link {target}").into());
+            return Err(format!("{}: broken local link {target}", document.display()).into());
         }
     }
     Ok(())
@@ -197,7 +183,11 @@ fn publication_depends_on_reusable_validation_workflows() -> Result<(), Box<dyn 
         .ok_or("missing publish job")?;
     let docs = std::fs::read_to_string(dir.join("docs-build.yml"))?;
     assert!(!docs.contains("pages: write") && !docs.contains("id-token: write"));
-    assert!(docs.contains("mdbook build") && docs.contains("default: false"));
+    assert!(docs.contains("default: false"));
+    let (_, after_build) = docs
+        .split_once("mdbook build")
+        .ok_or("missing book build")?;
+    assert!(after_build.contains("python3 scripts/check_book.py book"));
     for name in ["ci", "security", "docs-build"] {
         assert!(checks.contains(&format!("uses: ./.github/workflows/{name}.yml")));
         assert!(
