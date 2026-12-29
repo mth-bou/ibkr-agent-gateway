@@ -463,6 +463,7 @@ pub async fn serve(
     let gateway = super::config::secret(&settings.gateway_token_env)?;
     let address = settings.bind_address;
     let hub = RelayHub::new(settings, &sidecar, &gateway, audit).await?;
+    hub.store.require_file_backing().await?;
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(|_| super::unavailable())?;

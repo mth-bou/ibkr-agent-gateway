@@ -160,7 +160,7 @@ pub async fn network_command(
         SidecarCommand::Revoke { settings } => Some(
             async {
                 let settings: RelaySettings = load(settings)?;
-                PairingStore::open(&settings).await?.revoke().await?;
+                PairingStore::revoke_existing(&settings).await?;
                 print_output(
                     true,
                     "sidecar pairing revoked",

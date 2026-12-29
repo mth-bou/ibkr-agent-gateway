@@ -101,3 +101,65 @@ async fn overload_and_transient_failures_are_retryable_without_a_json_body() -> 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn revoke_requires_an_existing_durable_binding_and_never_creates_one() -> TestResult {
+    use ibkr_agent_gateway::testing::sidecar::network::{
+        config::RelaySettings, store::PairingStore,
+    };
+    let root = std::env::temp_dir().join(format!("ibkr-revoke-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let config = root.join("relay.json");
+    let path = root.join("relay.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", path.display());
+    let mut settings = json!({
+        "enabled":true, "sidecar_id":"device","remote_instance_id":"instance",
+        "database_url":"sqlite::memory:", "sidecar_token_env":"LOCAL",
+        "gateway_token_env":"GATEWAY","audit_key_env":"AUDIT"
+    });
+    let revoke = |value: &serde_json::Value| -> Result<_, Box<dyn std::error::Error>> {
+        std::fs::write(&config, serde_json::to_vec(value)?)?;
+        Ok(std::process::Command::new(env!("CARGO_BIN_EXE_ibkr-agent"))
+            .args(["sidecar", "revoke", "--settings"])
+            .arg(&config)
+            .output()?)
+    };
+    assert!(
+        !revoke(&settings)?.status.success(),
+        "temporary revocation reported as durable"
+    );
+    settings["database_url"] = json!(url);
+    assert!(
+        !revoke(&settings)?.status.success(),
+        "missing database created"
+    );
+    assert!(!path.exists());
+    let configured: RelaySettings = serde_json::from_value(settings.clone())?;
+    let store = PairingStore::open(&configured).await?;
+    settings["remote_instance_id"] = json!("typo");
+    assert!(
+        !revoke(&settings)?.status.success(),
+        "unknown binding created"
+    );
+    store.require_active().await?;
+    settings["remote_instance_id"] = json!("instance");
+    for _ in 0..2 {
+        let response = revoke(&settings)?;
+        assert!(
+            response.status.success(),
+            "{}",
+            String::from_utf8_lossy(&response.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response.stdout)?["status"],
+            "revoked"
+        );
+        assert_eq!(
+            store.require_active().await.err().map(|e| e.code),
+            Some(ErrorCode::SidecarPairingRequired)
+        );
+    }
+    drop(store);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
