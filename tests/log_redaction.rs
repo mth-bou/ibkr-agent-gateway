@@ -55,3 +55,71 @@ fn metric_labels_reject_account_ids_and_tokens() {
     ]);
     assert!(MetricEvent::new("ibkr_tool_latency_ms", labels, 42.0).is_ok());
 }
+
+struct AuditDiagnostics(std::sync::mpsc::Sender<String>);
+
+impl tracing::Subscriber for AuditDiagnostics {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "audit"
+    }
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let _ = self.0.send(format!("{event:?}"));
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn storage_diagnostics_never_trace_raw_keys_payloads_or_sqlite_messages()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::{
+        audit::{AuditHmacKey, AuditTailRequest, SqliteAuditWriter},
+        orders::IdempotencyKey,
+    };
+    use serde_json::json;
+    use sqlx_core::query::query;
+    use sqlx_sqlite::SqlitePool;
+    use std::sync::{Arc, mpsc};
+
+    let url = "sqlite:file:log_redaction?mode=memory&cache=shared";
+    let writer = SqliteAuditWriter::connect(url, Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let pool = SqlitePool::connect(url).await?;
+    let key = IdempotencyKey::new("private-key-fixture")?;
+    writer
+        .insert_order_idempotency(&key, "hash", &json!({}))
+        .await?;
+    query("UPDATE order_idempotency_records SET payload_json='not-json'")
+        .execute(&pool)
+        .await?;
+    query("INSERT INTO audit_events (event_id, event_type, timestamp, payload_json) VALUES ('event','test',1,?1)")
+        .bind(json!({"event_type": "private-value-fixture"}).to_string())
+        .execute(&pool).await?;
+    query("CREATE TRIGGER reject_update BEFORE UPDATE ON order_idempotency_records BEGIN SELECT RAISE(FAIL, 'private-sqlite-fixture'); END")
+        .execute(&pool).await?;
+
+    let (sender, receiver) = mpsc::channel();
+    let _guard = tracing::subscriber::set_default(AuditDiagnostics(sender));
+    assert!(writer.replay_order_idempotency(&key, "hash").await.is_err());
+    assert!(writer.tail(AuditTailRequest::new(1)).await.is_err());
+    assert!(
+        writer
+            .complete_order_idempotency(&key, "hash", &json!({}))
+            .await
+            .is_err()
+    );
+    let diagnostics = receiver.try_iter().collect::<Vec<_>>().join("\n");
+    assert!(diagnostics.contains("idempotency result"));
+    assert!(diagnostics.contains("sequence_id"));
+    assert!(diagnostics.contains("complete order idempotency record"));
+    assert!(!diagnostics.contains("private-"));
+    assert!(diagnostics.contains("sqlite_code"));
+    Ok(())
+}

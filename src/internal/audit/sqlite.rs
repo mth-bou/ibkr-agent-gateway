@@ -302,7 +302,7 @@ impl SqliteAuditWriter {
         let payload = serde_json::to_string(event).map_err(|err| {
             error!(
                 target: "audit",
-                error = %err,
+                category = ?err.classify(),
                 event_id = %event.event_id.as_uuid(),
                 "failed to serialize audit event"
             );
@@ -397,7 +397,9 @@ impl SqliteAuditWriter {
             let event = serde_json::from_str::<AuditEvent>(&payload_json).map_err(|err| {
                 error!(
                     target: "audit",
-                    error = %err,
+                    category = ?err.classify(),
+                    line = err.line(),
+                    column = err.column(),
                     sequence_id,
                     "failed to deserialize audit event"
                 );
@@ -652,20 +654,8 @@ impl SqliteAuditWriter {
             let payload_json = row
                 .try_get::<String, _>("payload_json")
                 .map_err(|err| map_audit_error(err, "decode order group payload_json"))?;
-            let record =
-                serde_json::from_str::<OrderGroupRecord>(&payload_json).map_err(|err| {
-                    error!(
-                        target: "audit",
-                        error = %err,
-                        "failed to deserialize order group record"
-                    );
-                    GatewayError::new(
-                        ErrorCode::AuditWriteFailed,
-                        "Failed to deserialize order group record",
-                        true,
-                        Some("Inspect local bracket preview storage".to_string()),
-                    )
-                })?;
+            let record: OrderGroupRecord =
+                deserialize_audit_payload(&payload_json, "order group record", "bracket preview")?;
             if &record.preview.parent.preview_id == parent_preview_id
                 && &record.preview.take_profit.preview_id == take_profit_preview_id
                 && &record.preview.stop_loss.preview_id == stop_loss_preview_id
@@ -693,22 +683,7 @@ impl SqliteAuditWriter {
         let payload_json = row
             .try_get::<String, _>("payload_json")
             .map_err(|err| map_audit_error(err, "decode order preview payload_json"))?;
-        serde_json::from_str::<OrderPreviewRecord>(&payload_json)
-            .map(Some)
-            .map_err(|err| {
-                error!(
-                    target: "audit",
-                    error = %err,
-                    preview_id = %preview_id.as_uuid(),
-                    "failed to deserialize order preview record"
-                );
-                GatewayError::new(
-                    ErrorCode::AuditWriteFailed,
-                    "Failed to deserialize order preview record",
-                    true,
-                    Some("Inspect local preview storage".to_string()),
-                )
-            })
+        deserialize_audit_payload(&payload_json, "order preview record", "preview").map(Some)
     }
 
     /// Loads an approval record by id.
@@ -728,22 +703,7 @@ impl SqliteAuditWriter {
         let payload_json = row
             .try_get::<String, _>("payload_json")
             .map_err(|err| map_audit_error(err, "decode approval payload_json"))?;
-        serde_json::from_str::<ApprovalRecord>(&payload_json)
-            .map(Some)
-            .map_err(|err| {
-                error!(
-                    target: "audit",
-                    error = %err,
-                    approval_id = %approval_id.as_uuid(),
-                    "failed to deserialize approval record"
-                );
-                GatewayError::new(
-                    ErrorCode::AuditWriteFailed,
-                    "Failed to deserialize approval record",
-                    true,
-                    Some("Inspect local approval storage".to_string()),
-                )
-            })
+        deserialize_audit_payload(&payload_json, "approval record", "approval").map(Some)
     }
 
     /// Marks an approval as consumed after a successful submit.
@@ -827,22 +787,7 @@ impl SqliteAuditWriter {
         let payload_json = row
             .try_get::<String, _>("payload_json")
             .map_err(|err| map_audit_error(err, "decode idempotency payload_json"))?;
-        serde_json::from_str::<serde_json::Value>(&payload_json)
-            .map(Some)
-            .map_err(|err| {
-                error!(
-                    target: "audit",
-                    error = %err,
-                    idempotency_key = idempotency_key.as_str(),
-                    "failed to deserialize idempotency result"
-                );
-                GatewayError::new(
-                    ErrorCode::AuditWriteFailed,
-                    "Failed to deserialize idempotency result",
-                    true,
-                    Some("Inspect local idempotency storage".to_string()),
-                )
-            })
+        deserialize_audit_payload(&payload_json, "idempotency result", "idempotency").map(Some)
     }
 
     /// Stores a pending writer call before the broker adapter is invoked.
@@ -1579,21 +1524,7 @@ fn decode_recovery_context(
     if payload_json.trim().is_empty() || payload_json.trim() == "{}" {
         return Ok(None);
     }
-    serde_json::from_str::<OrderIdempotencyRecoveryContext>(payload_json)
-        .map(Some)
-        .map_err(|err| {
-            error!(
-                target: "audit",
-                error = %err,
-                "failed to deserialize idempotency recovery context"
-            );
-            GatewayError::new(
-                ErrorCode::AuditWriteFailed,
-                "Failed to deserialize idempotency recovery context",
-                true,
-                Some("Inspect local idempotency storage".to_string()),
-            )
-        })
+    deserialize_audit_payload(payload_json, "idempotency recovery context", "idempotency").map(Some)
 }
 
 /// Reads the most recent `chain_hash` from `audit_events`, returning empty when
@@ -1741,13 +1672,13 @@ fn verification_page_sql(after: Option<i64>) -> &'static str {
 
 fn serialize_audit_payload<T: serde::Serialize>(
     value: &T,
-    operation: &str,
+    operation: &'static str,
 ) -> Result<String, GatewayError> {
     serde_json::to_string(value).map_err(|err| {
         error!(
             target: "audit",
             operation,
-            error = %err,
+            category = ?err.classify(),
             "failed to serialize audit-side payload"
         );
         GatewayError::new(
@@ -1755,6 +1686,30 @@ fn serialize_audit_payload<T: serde::Serialize>(
             "Failed to serialize audit-side payload",
             true,
             Some("Inspect local audit serialization".to_string()),
+        )
+    })
+}
+
+fn deserialize_audit_payload<T: serde::de::DeserializeOwned>(
+    payload: &str,
+    record: &'static str,
+    storage: &'static str,
+) -> Result<T, GatewayError> {
+    serde_json::from_str(payload).map_err(|err| {
+        // Serde error messages may quote the offending input verbatim.
+        error!(
+            target: "audit",
+            record,
+            category = ?err.classify(),
+            line = err.line(),
+            column = err.column(),
+            "failed to deserialize audit-side payload"
+        );
+        GatewayError::new(
+            ErrorCode::AuditWriteFailed,
+            format!("Failed to deserialize {record}"),
+            true,
+            Some(format!("Inspect local {storage} storage")),
         )
     })
 }
@@ -1797,16 +1752,27 @@ fn parse_live_status(status: &str) -> Result<LiveOrderLifecycleStatus, GatewayEr
     }
 }
 
-pub(super) fn map_audit_error(error: SqlxError, operation: &str) -> GatewayError {
-    // The sqlx variant carries diagnostic detail (e.g. SQLITE_FULL, BUSY,
-    // constraint violations) that is essential for production debugging. We
-    // emit it via `tracing` before erasing it from the public error so the
-    // operator-facing message stays redaction-safe.
+pub(super) fn map_audit_error(error: SqlxError, operation: &'static str) -> GatewayError {
+    // Keep SQLite diagnostics (e.g. FULL, BUSY, constraint codes) without
+    // emitting driver messages that can contain file paths or data.
+    let sqlite_code = error
+        .as_database_error()
+        .and_then(|db| db.code())
+        .and_then(|code| code.parse::<i32>().ok());
+    let category = match error {
+        SqlxError::Database(_) => "database",
+        SqlxError::Io(_) => "io",
+        SqlxError::Configuration(_) => "configuration",
+        SqlxError::PoolTimedOut => "pool timeout",
+        SqlxError::PoolClosed => "pool closed",
+        SqlxError::Decode(_) | SqlxError::ColumnDecode { .. } => "decode",
+        _ => "driver",
+    };
     error!(
         target: "audit",
         operation,
-        error = %error,
-        error_debug = ?error,
+        category,
+        sqlite_code,
         "audit storage operation failed"
     );
     GatewayError::new(
