@@ -9,8 +9,7 @@ sidecar_token_env: IBKR_RELAY_SIDECAR_TOKEN
 # The daemon permits only a local Client Portal Gateway and never logs in for you.
 local_client_portal_base_url: https://localhost:5000/v1/api/
 verify_broker_tls: true
-# Set false only for a locally reviewed self-signed Client Portal certificate.
-# Set IBKR_CPAPI_LOCAL_CA_FILE for a private loopback broker CA.
+# Keep verification enabled. Set IBKR_CPAPI_LOCAL_CA_FILE for a private loopback CA.
 heartbeat_interval_seconds: 10
 max_concurrent_reads: 32
 # Relay URLs require HTTPS, except HTTP with a literal loopback IP for local tests.
