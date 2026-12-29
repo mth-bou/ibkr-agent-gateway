@@ -348,10 +348,16 @@ pub(super) fn run(mut options: InitOptions, json: bool) -> Result<(), GatewayErr
 mod tests {
     use super::*;
 
+    fn answer(options: &mut InitOptions, mut input: &[u8]) -> Result<Vec<u8>, GatewayError> {
+        let mut prompts = Vec::new();
+        options.interactive(&mut input, &mut prompts)?;
+        Ok(prompts)
+    }
+
     #[test]
     fn blank_answers_choose_the_offline_read_only_profile() -> Result<(), GatewayError> {
         let mut options = InitOptions::default();
-        options.interactive(&mut &b"\n\n\n"[..], &mut io::sink())?;
+        answer(&mut options, b"\n\n\n")?;
         assert_eq!(options.profile, Some(Profile::ReadOnly));
         assert_eq!(options.backend, Some(Backend::Fake));
         assert_eq!(options.client, Some(Client::All));
@@ -364,24 +370,23 @@ mod tests {
             client: Some(Client::Cursor),
             ..Default::default()
         };
-        options.interactive(&mut &b"2\npaper\nca.pem\nDU1234567\n"[..], &mut io::sink())?;
+        let prompts = answer(&mut options, b"2\npaper\nca.pem\nDU1234567\n")?;
+        assert!(!String::from_utf8_lossy(&prompts).contains("DU1234567"));
         assert_eq!(options.backend, Some(Backend::ClientPortal));
         assert_eq!(options.client, Some(Client::Cursor));
         assert_eq!(options.profile, Some(Profile::Paper));
         assert_eq!(options.paper_account.as_deref(), Some("DU1234567"));
         assert_eq!(options.ca_file.as_deref(), Some(Path::new("ca.pem")));
-        let mut prompts = Vec::new();
-        options.interactive(&mut io::empty(), &mut prompts)?;
-        assert!(prompts.is_empty());
+        assert!(answer(&mut options, b"")?.is_empty());
         Ok(())
     }
 
     #[test]
     fn remote_setup_only_prompts_for_missing_urls() -> Result<(), GatewayError> {
         let mut options = InitOptions::default();
-        options.interactive(
-            &mut &b"fake\nresearch\nremote\nhttps://host/mcp\nhttps://issuer/\nhttps://issuer/keys\n"[..],
-            &mut io::sink(),
+        answer(
+            &mut options,
+            b"fake\nresearch\nremote\nhttps://host/mcp\nhttps://issuer/\nhttps://issuer/keys\n",
         )?;
         let mut config = json!({});
         options.remote.configure(
@@ -391,17 +396,13 @@ mod tests {
             Profile::Research,
         )?;
         assert_eq!(config["remote_mcp"]["issuer"], "https://issuer/");
-        options.interactive(&mut io::empty(), &mut io::sink())?;
-        for mut answers in [
+        assert!(answer(&mut options, b"")?.is_empty());
+        for answers in [
             &b"fake\nresearch\nremote\n"[..],
             &b"fake\nresearch\nremote\nhttps://host/mcp\n"[..],
             &b"fake\nresearch\nremote\nhttps://host/mcp\nhttps://issuer/\n"[..],
         ] {
-            assert!(
-                InitOptions::default()
-                    .interactive(&mut answers, &mut io::sink())
-                    .is_err()
-            );
+            assert!(answer(&mut InitOptions::default(), answers).is_err());
         }
         Ok(())
     }
@@ -410,22 +411,15 @@ mod tests {
     fn interactive_paper_profile_accepts_default_trust_but_requires_account_input()
     -> Result<(), GatewayError> {
         let mut options = InitOptions::default();
-        options.interactive(
-            &mut &b"client-portal\npaper\ncursor\n\nDU1234567\n"[..],
-            &mut io::sink(),
-        )?;
+        answer(&mut options, b"client-portal\npaper\ncursor\n\nDU1234567\n")?;
         assert!(options.ca_file.is_none());
         assert_eq!(options.paper_account.as_deref(), Some("DU1234567"));
-        for mut answers in [
+        for answers in [
             &b"client-portal\npaper\ncursor\n"[..],
             &b"client-portal\npaper\ncursor\n\n"[..],
             &b"\xff\n"[..],
         ] {
-            assert!(
-                InitOptions::default()
-                    .interactive(&mut answers, &mut io::sink())
-                    .is_err()
-            );
+            assert!(answer(&mut InitOptions::default(), answers).is_err());
         }
         Ok(())
     }

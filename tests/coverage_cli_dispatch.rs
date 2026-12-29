@@ -446,6 +446,10 @@ fn invalid_transport_flags_leave_the_durable_live_switch_closed() -> TestResult 
             ErrorCode::ConfigInvalid,
         ),
         (
+            &["--transport", "websocket", "--describe"],
+            ErrorCode::ConfigInvalid,
+        ),
+        (
             &["--transport", "http", "--enable-remote-mcp"],
             ErrorCode::ConfigRemoteMcpForbidden,
         ),
