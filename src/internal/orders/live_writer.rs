@@ -252,6 +252,15 @@ mod tests {
     use crate::internal::orders::{IdempotencyKey, fixtures::limit_order};
 
     #[test]
+    fn empty_simulated_receipt_identifiers_cannot_enter_the_order_log() {
+        for raw in ["", "  ", "\t"] {
+            assert!(
+                matches!(super::local_candidate_id(raw.into()),Err(e) if e.code==ErrorCode::OrderValidationFailed && !e.retryable)
+            );
+        }
+    }
+
+    #[test]
     fn foreign_live_receipts_cannot_complete_a_cancel_or_modification() {
         let expected = BrokerOrderId::from_static("123");
         let received = BrokerOrderId::from_static("124");
