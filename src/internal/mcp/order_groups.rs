@@ -15,8 +15,8 @@ use crate::internal::{
     config::{LiveTradingConfig, OrderPreviewConfig, PaperTradingConfig},
     domain::{
         AccountId, AccountMode, AssetClass, CurrencyCode, ErrorCode, GatewayError, LocalUserId,
-        Money, OrderContractInput, OrderGroupId, OrderGroupLifecycle, OrderIntent, OrderIntentId,
-        OrderSide, PreviewOrderType, Quantity, TimeInForce, ValidatedOrderGroup,
+        MarketSnapshot, Money, OrderContractInput, OrderGroupId, OrderGroupLifecycle, OrderIntent,
+        OrderIntentId, OrderSide, PreviewOrderType, Quantity, TimeInForce, ValidatedOrderGroup,
     },
     mcp::enforce_scope,
     orders::{
@@ -121,6 +121,11 @@ pub async fn handle_live_bracket_submit(
     submit_bracket(context, scopes, args, OrderIdempotencyWorkflow::Live).await
 }
 
+enum BracketDispatch<'a> {
+    Paper,
+    Live(&'a MarketSnapshot),
+}
+
 async fn submit_bracket(
     context: &McpOrderGroupContext<'_>,
     scopes: &ScopeSet,
@@ -160,6 +165,19 @@ async fn submit_bracket(
     }
     let approved_group =
         load_group_from_approvals(context.audit_writer, &account_id, args, purpose).await?;
+    // A quote failure can carry the same error code as a lost write response.
+    // Read it before reserving, but evaluate exposure under the account lock.
+    let snapshot;
+    let dispatch = match workflow {
+        OrderIdempotencyWorkflow::Paper => BracketDispatch::Paper,
+        OrderIdempotencyWorkflow::Live => {
+            snapshot = context
+                .backend
+                .market_snapshot(&approved_group.group.parent.contract_id)
+                .await?;
+            BracketDispatch::Live(&snapshot)
+        }
+    };
     let recovery_context = OrderIdempotencyRecoveryContext {
         workflow,
         operation: OrderIdempotencyOperation::Submit,
@@ -177,7 +195,7 @@ async fn submit_bracket(
         .await?;
     let lifecycle = match submit_reserved_bracket(
         context,
-        workflow,
+        dispatch,
         idempotency_key.clone(),
         approved_group.group,
         &approved_group.approvals,
@@ -215,14 +233,14 @@ async fn submit_bracket(
 
 async fn submit_reserved_bracket(
     context: &McpOrderGroupContext<'_>,
-    workflow: OrderIdempotencyWorkflow,
+    dispatch: BracketDispatch<'_>,
     idempotency_key: IdempotencyKey,
     group: ValidatedOrderGroup,
     approvals: &[ApprovalRecord; 3],
 ) -> Result<OrderGroupLifecycle, GatewayError> {
     let mut store = IdempotencyStore::default();
-    match workflow {
-        OrderIdempotencyWorkflow::Paper => {
+    match dispatch {
+        BracketDispatch::Paper => {
             check_bracket_expiry(&group, approvals, OffsetDateTime::now_utc())?;
             let request = PaperGroupSubmitRequest {
                 paper_config: PaperTradingConfig {
@@ -234,9 +252,9 @@ async fn submit_reserved_bracket(
             };
             submit_paper_group_order(request, &LocalCandidatePaperGroupWriter, &mut store).await
         }
-        OrderIdempotencyWorkflow::Live => {
+        BracketDispatch::Live(snapshot) => {
             let live_limit_contexts = group_limit_contexts(
-                context.backend,
+                snapshot,
                 context.audit_writer,
                 &group.account_id,
                 &context.live_limit_policy,
@@ -443,7 +461,7 @@ async fn load_approved_order(
 }
 
 async fn group_limit_contexts(
-    backend: &dyn IbkrBackend,
+    snapshot: &MarketSnapshot,
     audit_writer: &SqliteAuditWriter,
     account_id: &AccountId,
     policy: &LiveLimitPolicy,
@@ -453,7 +471,6 @@ async fn group_limit_contexts(
     let mut group_notional: Option<Money> = None;
     let mut baseline = live_limit_context_for_order(&group.parent, None)?;
     apply_live_rate_counters(audit_writer, account_id, policy, &mut baseline).await?;
-    let snapshot = backend.market_snapshot(&group.parent.contract_id).await?;
     for order in [&group.parent, &group.take_profit, &group.stop_loss] {
         if order.contract_id != group.parent.contract_id {
             return Err(missing_approval());

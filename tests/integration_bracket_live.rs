@@ -137,28 +137,32 @@ async fn live_bracket_access_checks_precede_idempotency() -> Result<(), Box<dyn 
     Ok(())
 }
 
-#[tokio::test]
-async fn mcp_live_bracket_submit_consumes_approvals_and_replays()
--> Result<(), Box<dyn std::error::Error>> {
-    let fixtures = live::fresh_live_fixtures()?;
-    let writer =
-        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
-    let live_writer = LocalCandidateLiveWriter;
-    let live_group_writer = SequentialLiveOrderGroupWriter::new(&live_writer);
+fn bracket_context<'a>(
+    backend: &'a dyn ibkr_agent_gateway::testing::backend::IbkrBackend,
+    writer: &'a SqliteAuditWriter,
+    live_group_writer: &'a dyn LiveOrderGroupWriter,
+) -> Result<McpOrderGroupContext<'a>, GatewayError> {
     let account = live::account_id();
-    let mut context = McpOrderGroupContext {
-        backend: &fixtures.backend,
-        audit_writer: &writer,
-        live_config: live::live_config(account.clone()),
+    Ok(McpOrderGroupContext {
+        backend,
+        audit_writer: writer,
+        live_config: live::live_config(account),
         live_limit_policy: live::live_limit_policy()?,
-        live_group_writer: &live_group_writer,
+        live_group_writer,
         kill_switch: KillSwitch::open(LocalUserId::from_static("operator"), "test"),
         migration_checklist: PaperToLiveMigrationChecklist::acknowledged(LocalUserId::from_static(
             "operator",
         )),
-    };
+    })
+}
+
+async fn approved_bracket(
+    context: &McpOrderGroupContext<'_>,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let account = live::account_id();
+    let writer = context.audit_writer;
     let preview = handle_bracket_preview(
-        &context,
+        context,
         &ScopeSet::local_with_preview([ORDERS_PREVIEW])?,
         &json!({
             "account_id": account.as_str(),
@@ -173,17 +177,100 @@ async fn mcp_live_bracket_submit_consumes_approvals_and_replays()
     .await?;
     assert_eq!(preview["account_mode"], "live");
     let mut service = ApprovalService::default();
-    let parent = approve_leg(&writer, &mut service, &preview, "parent", &account).await?;
-    let take_profit = approve_leg(&writer, &mut service, &preview, "take_profit", &account).await?;
-    let stop_loss = approve_leg(&writer, &mut service, &preview, "stop_loss", &account).await?;
-    let args = json!({
+    let parent = approve_leg(writer, &mut service, &preview, "parent", &account).await?;
+    let take_profit = approve_leg(writer, &mut service, &preview, "take_profit", &account).await?;
+    let stop_loss = approve_leg(writer, &mut service, &preview, "stop_loss", &account).await?;
+    Ok(json!({
         "account_id": account.as_str(),
         "parent_approval_id": parent,
         "take_profit_approval_id": take_profit,
         "stop_loss_approval_id": stop_loss,
         "idempotency_key": "live-bracket-mcp"
-    });
+    }))
+}
 
+fn allow_uncapped_simulation(context: &mut McpOrderGroupContext<'_>) {
+    context.live_limit_policy.max_notional = None;
+    if let Some(limit) = &mut context.live_limit_policy.session_limit {
+        limit.max_session_notional = None;
+    }
+}
+
+struct UncertainGroupWriter(AtomicUsize);
+
+#[async_trait]
+impl LiveOrderGroupWriter for UncertainGroupWriter {
+    async fn submit_live_group(
+        &self,
+        _group: &ValidatedOrderGroup,
+        _key: &IdempotencyKey,
+    ) -> Result<GroupSubmitReceipt, GatewayError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(GatewayError::new(
+            ErrorCode::BrokerBackendUnavailable,
+            "Simulated loss of the broker response",
+            false,
+            None,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn bracket_quote_failure_does_not_lock_the_account_but_an_uncertain_write_does()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ibkr_agent_gateway::testing::backend::{FakeBackend, FakeFixtureStore};
+    let fixtures = live::fresh_live_fixtures()?;
+    let audit =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let writer = UncertainGroupWriter(AtomicUsize::new(0));
+    let mut context = bracket_context(&fixtures.backend, &audit, &writer)?;
+    allow_uncapped_simulation(&mut context);
+    let args = approved_bracket(&context).await?;
+    let scopes = ScopeSet::local_with_live([ORDERS_LIVE_SUBMIT])?;
+    let key = IdempotencyKey::new("live-bracket-mcp")?;
+
+    // Both paths return the same error code. Only the writer could have sent an order.
+    let unavailable = FakeBackend::new(FakeFixtureStore::new("tests/fixtures/missing-quote"));
+    context.backend = &unavailable;
+    let read = handle_live_bracket_submit(&context, &scopes, &args).await;
+    assert_eq!(
+        read.err().map(|e| e.code),
+        Some(ErrorCode::BrokerBackendUnavailable)
+    );
+    assert_eq!(writer.0.load(Ordering::SeqCst), 0);
+    assert!(audit.pending_order_idempotency_records().await?.is_empty());
+    assert!(audit.reserved_approvals(&key).await?.is_empty());
+
+    context.backend = &fixtures.backend;
+    let write = handle_live_bracket_submit(&context, &scopes, &args).await;
+    assert_eq!(
+        write.err().map(|e| e.code),
+        Some(ErrorCode::BrokerBackendUnavailable)
+    );
+    assert_eq!(audit.pending_order_idempotency_records().await?.len(), 1);
+    assert_eq!(audit.reserved_approvals(&key).await?.len(), 3);
+    let mut next = approved_bracket(&context).await?;
+    next["idempotency_key"] = json!("next-bracket");
+    let refusal = handle_live_bracket_submit(&context, &scopes, &next)
+        .await
+        .err()
+        .ok_or("unresolved account accepted another group")?;
+    assert_eq!(refusal.code, ErrorCode::LiveLimitRefused);
+    assert!(refusal.message.contains("unresolved"));
+    assert_eq!(writer.0.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_live_bracket_submit_consumes_approvals_and_replays()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixtures = live::fresh_live_fixtures()?;
+    let writer =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let live_writer = LocalCandidateLiveWriter;
+    let live_group_writer = SequentialLiveOrderGroupWriter::new(&live_writer);
+    let mut context = bracket_context(&fixtures.backend, &writer, &live_group_writer)?;
+    let args = approved_bracket(&context).await?;
     // The stop-loss leg has no executable price bound and must not bypass a
     // configured notional cap, even with a fresh quote and valid approvals.
     let error = handle_live_bracket_submit(
@@ -199,10 +286,7 @@ async fn mcp_live_bracket_submit_consumes_approvals_and_replays()
 
     // This test exercises simulated approval/idempotency workflow only. An
     // explicitly uncapped simulation policy permits its unbounded stop leg.
-    context.live_limit_policy.max_notional = None;
-    if let Some(limit) = &mut context.live_limit_policy.session_limit {
-        limit.max_session_notional = None;
-    }
+    allow_uncapped_simulation(&mut context);
     let first = handle_live_bracket_submit(
         &context,
         &ScopeSet::local_with_live([ORDERS_LIVE_SUBMIT])?,
@@ -218,10 +302,15 @@ async fn mcp_live_bracket_submit_consumes_approvals_and_replays()
 
     assert_eq!(first, replay);
     assert_eq!(first["broker_order_ids"].as_array().map(Vec::len), Some(3));
-    for approval_id in [parent, take_profit, stop_loss] {
+    for field in [
+        "parent_approval_id",
+        "take_profit_approval_id",
+        "stop_loss_approval_id",
+    ] {
+        let approval_id = args[field].as_str().ok_or("approval id")?;
         let loaded = writer
             .load_approval(&ibkr_agent_gateway::testing::approval::ApprovalId::parse(
-                &approval_id,
+                approval_id,
             )?)
             .await?
             .ok_or("approval should remain persisted")?;
