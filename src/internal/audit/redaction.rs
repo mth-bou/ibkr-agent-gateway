@@ -55,20 +55,14 @@ pub fn is_sensitive_field_name(name: &str) -> bool {
 /// Scrubs an audit metadata map by name and returns the scrubbed map plus a
 /// matching redaction trail. Sensitive keys keep their position in the map but
 /// their value is replaced by `"[REDACTED]"` so downstream consumers retain
-/// shape stability while never seeing the raw value.
+/// shape stability while never seeing the raw value. Keys that themselves
+/// contain credentials or private paths are removed, including from the trail.
 #[must_use]
 pub fn scrub_audit_metadata(
     mut metadata: BTreeMap<String, Value>,
 ) -> (BTreeMap<String, Value>, Vec<RedactionRecord>) {
     let mut redactions = Vec::new();
-    for (key, value) in &mut metadata {
-        scrub_value(
-            value,
-            &format!("metadata.{key}"),
-            is_sensitive_field_name(key),
-            &mut redactions,
-        );
-    }
+    metadata.retain(|key, value| scrub_field(key, value, "metadata", &mut redactions));
     (metadata, redactions)
 }
 
@@ -179,6 +173,28 @@ fn sensitive_json(value: &Value, allow_redacted: bool) -> bool {
     }
 }
 
+fn scrub_field(
+    key: &str,
+    value: &mut Value,
+    path: &str,
+    redactions: &mut Vec<RedactionRecord>,
+) -> bool {
+    if contains_sensitive_value(key) {
+        redactions.push(RedactionRecord {
+            field_path: format!("{path}.[REDACTED]"),
+            reason: "sensitive key".to_string(),
+        });
+        return false;
+    }
+    scrub_value(
+        value,
+        &format!("{path}.{key}"),
+        is_sensitive_field_name(key),
+        redactions,
+    );
+    true
+}
+
 fn scrub_value(
     value: &mut Value,
     path: &str,
@@ -200,14 +216,7 @@ fn scrub_value(
     }
     match value {
         Value::Object(fields) => {
-            for (key, nested) in fields {
-                scrub_value(
-                    nested,
-                    &format!("{path}.{key}"),
-                    is_sensitive_field_name(key),
-                    redactions,
-                );
-            }
+            fields.retain(|key, nested| scrub_field(key, nested, path, redactions));
         }
         Value::Array(values) => {
             for (index, nested) in values.iter_mut().enumerate() {
@@ -318,4 +327,26 @@ mod nested_tests {
         );
         assert_eq!(redactions[1].field_path, "metadata.broker.items[1].note");
     }
+}
+
+#[test]
+fn literal_credentials_in_dynamic_keys_are_removed_from_values_and_trails() -> serde_json::Result<()>
+{
+    use serde_json::json;
+    let payload = json!({
+        "Bearer private-key":"hidden",
+        "rows":[{"api_key=private-key":"hidden","/home/private-key":"hidden","symbol":"AAPL"}],
+        "authorization":"private-key"
+    });
+    assert!(contains_sensitive_json(&payload));
+    let expected = json!({"rows":[{"symbol":"AAPL"}],"authorization":"[REDACTED]"});
+    let (metadata, trail) = scrub_audit_metadata(serde_json::from_value(payload.clone())?);
+    assert_eq!(serde_json::to_value(metadata)?, expected);
+    let (clean, json_trail) = scrub_json(payload);
+    assert_eq!(clean, expected);
+    for records in [trail, json_trail] {
+        assert_eq!(records.len(), 4);
+        assert!(!serde_json::to_string(&records)?.contains("private-key"));
+    }
+    Ok(())
 }
