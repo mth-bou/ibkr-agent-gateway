@@ -336,13 +336,14 @@ impl Stage {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let path = parent.join(format!(".ibkr-state-{}", uuid::Uuid::new_v4()));
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let created = {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&path).map_err(|_| backup_error())?;
+            std::fs::DirBuilder::new().mode(0o700).create(&path)
+        };
+        #[cfg(not(unix))]
+        let created = std::fs::create_dir(&path);
+        created.map_err(|_| backup_error())?;
         Ok(Self { path })
     }
 }
@@ -380,4 +381,21 @@ pub(super) fn quarantine_error() -> GatewayError {
                 .to_string(),
         ),
     )
+}
+
+#[test]
+fn backup_stage_is_private_and_removed_on_drop() -> Result<(), Box<dyn std::error::Error>> {
+    let destination = std::env::temp_dir().join(format!("backup-{}.ibkr", uuid::Uuid::new_v4()));
+    let stage = Stage::new(&destination)?;
+    let path = stage.path.clone();
+    assert!(path.is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = path.metadata()?;
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    }
+    drop(stage);
+    assert!(!path.exists());
+    Ok(())
 }
