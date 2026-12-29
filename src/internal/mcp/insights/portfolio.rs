@@ -23,7 +23,14 @@ type Book = BTreeMap<String, Holdings>; // currency -> holdings
 
 pub(crate) fn schema(name: &str) -> Value {
     match name {
-        EXPOSURE => object_schema(&["account_id"]),
+        EXPOSURE => {
+            let mut input = object_schema_with_optional(&["account_id"], &["alert_above_pct"]);
+            input["properties"]["alert_above_pct"] = percentage_schema();
+            input["properties"]["alert_above_pct"]["description"] = json!(
+                "Flag each position whose gross weight within its currency exceeds this percentage. Evaluated on this call only."
+            );
+            input
+        }
         CHANGES => changes::schema(),
         REBALANCE => rebalance::schema(),
         STRESS => {
@@ -49,7 +56,13 @@ pub(crate) async fn execute(
     args: &Value,
 ) -> Result<Value> {
     match name {
-        EXPOSURE => exposure(account, &positions(backend, account).await?),
+        EXPOSURE => {
+            let threshold = args
+                .get("alert_above_pct")
+                .map(|value| percentage(value, Decimal::ZERO))
+                .transpose()?;
+            exposure(account, &positions(backend, account).await?, threshold)
+        }
         CHANGES => {
             let previous = changes::previous(&args["previous"], account)?;
             changes::compare(&previous, &positions(backend, account).await?)
@@ -68,6 +81,10 @@ pub(crate) async fn execute(
 
 fn contract_schema() -> Value {
     json!({"type":"string","pattern":"^[1-9][0-9]{0,18}$"})
+}
+
+fn percentage_schema() -> Value {
+    json!({"type":"string","pattern":r"^(?:100(?:\.0{1,4})?|[0-9]{1,2}(?:\.[0-9]{1,4})?)$"})
 }
 
 fn percentage(value: &Value, minimum: Decimal) -> Result<Decimal> {
@@ -220,10 +237,13 @@ fn weight(value: Decimal, total: Decimal) -> Option<Decimal> {
         .abs()
         .checked_div(total)?
         .checked_mul(Decimal::ONE_HUNDRED)
-        .map(|w| w.round_dp(6).normalize())
 }
 
-fn exposure(account: &AccountId, book: &Book) -> Result<Value> {
+fn displayed_pct(value: Decimal) -> Decimal {
+    value.round_dp(6).normalize()
+}
+
+fn exposure(account: &AccountId, book: &Book, threshold: Option<Decimal>) -> Result<Value> {
     let mut snapshot = Vec::new();
     let mut currencies = Vec::new();
     for (currency, holdings) in book {
@@ -240,23 +260,29 @@ fn exposure(account: &AccountId, book: &Book) -> Result<Value> {
                 let sum = bucket.entry(key).or_insert(Decimal::ZERO);
                 *sum = sum.checked_add(h.value.abs()).ok_or_else(overflow)?;
             }
+            let pct = weight(h.value, total);
+            let above = pct.zip(threshold).map(|(value, limit)| value > limit);
             lines.push(
                 json!({"contract_id":id,"symbol":h.symbol,"market_value":h.value,
-                "gross_weight_pct":weight(h.value,total)}),
+                "gross_weight_pct":pct.map(displayed_pct),"above_threshold":above}),
             );
             snapshot.push(json!({"contract_id":id,"currency":currency,"quantity":h.quantity,"market_value":h.value}));
         }
         let [classes, sectors, countries] = groups.map(|group| {
-            group.into_iter().map(|(name,amount)| {
-            json!({"name":name,"gross_market_value":amount,"gross_weight_pct":weight(amount,total)})
-        }).collect::<Vec<_>>()
+            group
+                .into_iter()
+                .map(|(name, amount)| {
+                    json!({"name":name,"gross_market_value":amount,
+                    "gross_weight_pct":weight(amount,total).map(displayed_pct)})
+                })
+                .collect::<Vec<_>>()
         });
         currencies.push(json!({"currency":currency,"gross_market_value":total,"net_market_value":net,
             "positions":lines,"by_asset_class":classes,"by_sector":sectors,"by_trading_country":countries}));
     }
     Ok(json!({
         "basis":"absolute position market values within each currency, excluding cash",
-        "freshness":"unverified", "currencies":currencies,
+        "freshness":"unverified", "currencies":currencies, "alert_above_pct":threshold,
         "snapshot":{"account_id":account,"positions":snapshot}
     }))
 }

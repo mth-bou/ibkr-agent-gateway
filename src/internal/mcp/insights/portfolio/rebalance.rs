@@ -1,7 +1,7 @@
 //! Compare target and current gross weights. Deltas are percentage points only.
 use super::{
-    BTreeMap, Book, Decimal, Result, Value, contract, contract_schema, gross, invalid, json,
-    object_schema, overflow, percentage, weight,
+    BTreeMap, Book, Decimal, Result, Value, contract, contract_schema, displayed_pct, gross,
+    invalid, json, object_schema, overflow, percentage, percentage_schema, weight,
 };
 use std::collections::BTreeSet;
 
@@ -11,9 +11,7 @@ type Targets = BTreeMap<String, BTreeMap<String, Decimal>>;
 pub(super) fn schema() -> Value {
     let mut target = object_schema(&["contract_id", "currency", "target_pct"]);
     target["properties"]["contract_id"] = contract_schema();
-    target["properties"]["target_pct"] = json!({
-        "type":"string","pattern":r"^(?:100(?:\.0{1,4})?|[0-9]{1,2}(?:\.[0-9]{1,4})?)$"
-    });
+    target["properties"]["target_pct"] = percentage_schema();
     let mut input = object_schema(&["account_id", "targets"]);
     input["properties"]["targets"] = json!({
         "type":"array","minItems":1,"maxItems":MAX_TARGETS,"items":target,
@@ -78,7 +76,7 @@ pub(super) fn compare(book: &Book, targets: &Targets) -> Result<Value> {
                 return Err(invalid("Use the existing currency of the target contract"));
             }
             let value = current.map_or(Decimal::ZERO, |h| h.value);
-            let actual = weight(value, total).ok_or_else(overflow)?;
+            let actual = displayed_pct(weight(value, total).ok_or_else(overflow)?);
             let target = bucket.get(id).copied().unwrap_or_default();
             lines.push(
                 json!({"contract_id":id,"current_pct":actual,"target_pct":target,

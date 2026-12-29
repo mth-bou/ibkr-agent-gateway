@@ -45,7 +45,7 @@ async fn demo_exposure_returns_a_reusable_snapshot() -> Result<()> {
 
 #[test]
 fn exposure_keeps_currency_buckets_separate_and_counts_shorts_by_magnitude() -> Result<()> {
-    let result = exposure(&account(), &parse(&rows(), &account())?)?;
+    let result = exposure(&account(), &parse(&rows(), &account())?, None)?;
     assert_eq!(result["currencies"][0]["gross_market_value"], "500");
     let usd = &result["currencies"][1];
     assert_eq!(usd["net_market_value"], "80.50");
@@ -83,8 +83,11 @@ fn never_returns_partial_exposure_for_unknown_or_inconsistent_rows() {
 fn overflow_is_an_error_and_empty_books_have_no_artificial_totals() -> Result<()> {
     let mut input = rows();
     input[0]["mktValue"] = json!(Decimal::MAX.to_string());
-    assert!(exposure(&account(), &parse(&input, &account())?).is_err());
-    assert_eq!(exposure(&account(), &Book::new())?["currencies"], json!([]));
+    assert!(exposure(&account(), &parse(&input, &account())?, None).is_err());
+    assert_eq!(
+        exposure(&account(), &Book::new(), None)?["currencies"],
+        json!([])
+    );
     Ok(())
 }
 
@@ -234,5 +237,61 @@ fn changes_distinguish_quantity_value_and_currency_without_inferring_trades() ->
     );
     values[0]["mktValue"] = json!(Decimal::MIN);
     assert!(changes::compare(&previous, &parse(&values, &account())?).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn concentration_threshold_is_optional_bounded_and_exclusive()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let demo = create_demo_backend(Default::default())?;
+    let validator = jsonschema::validator_for(&schema(EXPOSURE))?;
+    let mut args = json!({"account_id":ACCOUNT});
+    for (threshold, expected) in [
+        (None, Value::Null),
+        (Some("0"), json!(true)),
+        (Some("99.9999"), json!(true)),
+        (Some("100"), json!(false)),
+    ] {
+        if let Some(value) = threshold {
+            args["alert_above_pct"] = json!(value);
+        }
+        assert!(validator.is_valid(&args));
+        let out = execute(demo.as_ref(), EXPOSURE, &account(), &args).await?;
+        assert_eq!(out["alert_above_pct"], json!(threshold));
+        assert_eq!(
+            out["currencies"][0]["positions"][0]["above_threshold"],
+            expected
+        );
+    }
+    for value in [json!("-1"), json!(10), json!("100.001")] {
+        args["alert_above_pct"] = value;
+        assert!(!validator.is_valid(&args));
+        assert!(
+            execute(demo.as_ref(), EXPOSURE, &account(), &args)
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn concentration_is_compared_before_rounding_and_is_undefined_at_zero_gross() -> Result<()> {
+    let mut input = rows();
+    input[0]["mktValue"] = json!("49.9999999");
+    input[1]["market_value"] = json!("-50.0000001");
+    input[2]["mktValue"] = json!(0);
+    let output = exposure(
+        &account(),
+        &parse(&input, &account())?,
+        Some(Decimal::from(50)),
+    )?;
+    let currencies = &output["currencies"];
+    assert_eq!(
+        currencies[0]["positions"][0]["above_threshold"],
+        Value::Null
+    );
+    assert_eq!(currencies[1]["positions"][0]["above_threshold"], false);
+    assert_eq!(currencies[1]["positions"][1]["above_threshold"], true);
     Ok(())
 }
