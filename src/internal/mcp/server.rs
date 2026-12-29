@@ -1,6 +1,6 @@
 //! MCP server entrypoints.
 
-use super::registry::{local_tool_schemas, local_tool_schemas_for_scopes};
+use super::registry::{local_tool_schemas, visible_tool_schemas};
 use crate::internal::auth::ScopeSet;
 use crate::internal::config::RemoteMcpConfig;
 
@@ -27,15 +27,15 @@ pub(crate) struct DiscoverySummary {
     pub tools: Vec<String>,
 }
 
-fn visible_names(scopes: &ScopeSet) -> Vec<String> {
-    local_tool_schemas_for_scopes(scopes)
+fn visible_names(scopes: &ScopeSet, enable_paper_simulation: bool) -> Vec<String> {
+    visible_tool_schemas(scopes, enable_paper_simulation)
         .into_iter()
         .map(|tool| tool.name)
         .collect()
 }
 
-pub(crate) fn stdio_summary(scopes: &ScopeSet) -> DiscoverySummary {
-    let tools = visible_names(scopes);
+pub(crate) fn stdio_summary(scopes: &ScopeSet, enable_paper_simulation: bool) -> DiscoverySummary {
+    let tools = visible_names(scopes, enable_paper_simulation);
     DiscoverySummary {
         status: format!(
             "local mcp stdio ready with {} scope-filtered tools",
@@ -57,7 +57,7 @@ pub(crate) fn http_summary(
 ) -> Result<DiscoverySummary, crate::internal::domain::GatewayError> {
     crate::internal::config::validate_remote_mcp_config(config, config.enabled)?;
     let scopes = ScopeSet::local_with_live(config.allowed_scopes.iter().cloned())?;
-    let tools = visible_names(&scopes);
+    let tools = visible_names(&scopes, false);
     Ok(DiscoverySummary {
         status: format!(
             "remote mcp http ready on {} with up to {} tools depending on OAuth scopes",

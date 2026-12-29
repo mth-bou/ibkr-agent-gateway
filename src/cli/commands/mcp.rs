@@ -10,6 +10,7 @@ use crate::internal::domain::{
     ErrorCode, GatewayError, HistoricalBarsRequest, LocalUserId, OrdersHistoryRequest,
     ReadOnlyOrderStatus, RequestId, SessionId,
 };
+use crate::internal::mcp::{registry, tools::orders_paper::PAPER_ORDER_SIMULATE_TOOL};
 use crate::internal::orders::LiveOrderWriter;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -87,6 +88,8 @@ pub struct McpServeOptions<'a> {
     pub paper_trading_config: &'a crate::internal::config::PaperTradingConfig,
     /// Whether grouped paper calls are explicitly offline simulations.
     pub simulate_paper_groups: bool,
+    /// Validated local demo capability, separate from the paper writer.
+    pub enable_paper_simulation: bool,
 }
 
 /// Runs `ibkr-agent mcp serve`.
@@ -109,7 +112,7 @@ pub async fn serve(
     let summary = match options.transport {
         "stdio" => {
             if options.describe {
-                crate::internal::mcp::server::stdio_summary(scopes)
+                crate::internal::mcp::server::stdio_summary(scopes, options.enable_paper_simulation)
             } else {
                 return serve_stdio(
                     backend,
@@ -441,6 +444,7 @@ async fn handle_peer_request(
         paper_writer: runtime.paper_writer,
         paper_trading_config: runtime.paper_trading_config,
         simulate_paper_groups: runtime.simulate_paper_groups,
+        enable_paper_simulation: false,
     };
     match handle_stdio_request(&tool_runtime, &body).await {
         Some(response) => http_json_response(200, response),
@@ -1039,6 +1043,7 @@ async fn serve_stdio(
         paper_writer: options.paper_writer,
         paper_trading_config: options.paper_trading_config,
         simulate_paper_groups: options.simulate_paper_groups,
+        enable_paper_simulation: options.enable_paper_simulation,
     };
     let maintenance = run_periodic_maintenance(
         backend,
@@ -1093,6 +1098,17 @@ struct StdioToolRuntime<'a> {
     paper_writer: &'a dyn crate::internal::orders::PaperOrderWriter,
     paper_trading_config: &'a crate::internal::config::PaperTradingConfig,
     simulate_paper_groups: bool,
+    enable_paper_simulation: bool,
+}
+
+impl StdioToolRuntime<'_> {
+    fn find_tool(&self, name: &str) -> Option<crate::internal::mcp::ToolSchema> {
+        if name == PAPER_ORDER_SIMULATE_TOOL {
+            registry::paper_simulation_schema(self.scopes, self.enable_paper_simulation)
+        } else {
+            registry::find_local_tool_schema(name)
+        }
+    }
 }
 
 async fn handle_stdio_request(runtime: &StdioToolRuntime<'_>, request: &Value) -> Option<Value> {
@@ -1132,7 +1148,7 @@ async fn handle_stdio_request(runtime: &StdioToolRuntime<'_>, request: &Value) -
         "tools/list" => Some(jsonrpc_result(
             id,
             json!({
-                "tools": crate::internal::mcp::registry::local_tool_schemas_for_scopes(runtime.scopes)
+                "tools": registry::visible_tool_schemas(runtime.scopes, runtime.enable_paper_simulation)
                     .into_iter()
                     .map(|tool| {
                         json!({
@@ -1181,7 +1197,7 @@ async fn handle_stdio_request(runtime: &StdioToolRuntime<'_>, request: &Value) -
                     ErrorCode::AuthMissingScope | ErrorCode::AuditReadForbidden
                 ) {
                     jsonrpc_error(id, -32000, &message)
-                } else if crate::internal::mcp::registry::find_local_tool_schema(name).is_none()
+                } else if runtime.find_tool(name).is_none()
                     || crate::internal::mcp::registry::validate_tool_arguments(name, arguments)
                         .is_err()
                 {
@@ -1207,7 +1223,7 @@ async fn call_tool(runtime: &StdioToolRuntime<'_>, request: &Value) -> Result<Va
         .unwrap_or("<missing-tool-name>");
     let empty_arguments = json!({});
     let args = params.get("arguments").unwrap_or(&empty_arguments);
-    let tool = crate::internal::mcp::registry::find_local_tool_schema(name);
+    let tool = runtime.find_tool(name);
     let scope = tool.as_ref().map_or("", |tool| tool.scope.as_str());
     let context = mcp_audit_context(runtime, args)?;
     // Fail closed before reads, workflow persistence, or broker writes.
@@ -1501,6 +1517,15 @@ async fn execute_tool(
                     .await?,
             )
             .map_err(output_error)?)
+        }
+        PAPER_ORDER_SIMULATE_TOOL if runtime.enable_paper_simulation => {
+            crate::internal::mcp::order_workflows::handle_paper_simulation(
+                runtime.audit_writer,
+                runtime.paper_trading_config,
+                runtime.scopes,
+                args,
+            )
+            .await
         }
         "ibkr_approvals_create" => {
             crate::internal::mcp::enforce_scope(
@@ -1929,6 +1954,7 @@ mod tests {
                 )],
             },
             simulate_paper_groups: true,
+            enable_paper_simulation: false,
         };
         handle_stdio_request(&runtime, request).await
     }
@@ -1979,6 +2005,7 @@ mod tests {
                 )],
             },
             simulate_paper_groups: true,
+            enable_paper_simulation: false,
         };
         let request = json!({"params":{"name":"ibkr_kill_switch_status","arguments":{}}});
         assert_eq!(call_tool(&runtime, &request).await?["state"], "closed");
@@ -3290,6 +3317,7 @@ mod runtime_regression_tests {
                 paper_writer: &LocalCandidatePaperWriter,
                 paper_trading_config: &self.paper,
                 simulate_paper_groups: true,
+                enable_paper_simulation: false,
             }
         }
 
@@ -3851,7 +3879,7 @@ mod runtime_regression_tests {
             .collect::<Vec<_>>();
         assert_eq!(listed.len(), 2);
         for summary in [
-            stdio_summary(&harness.scopes),
+            stdio_summary(&harness.scopes, false),
             http_summary(&harness.remote)?,
         ] {
             assert_eq!(json!(summary.tools), json!(listed));
@@ -3883,6 +3911,7 @@ mod runtime_regression_tests {
                 paper_writer: &LocalCandidatePaperWriter,
                 paper_trading_config: &harness.paper,
                 simulate_paper_groups: false,
+                enable_paper_simulation: false,
             };
         for (transport, enable_remote, open, code) in [
             ("unsupported", false, false, ErrorCode::ConfigInvalid),
@@ -3928,6 +3957,7 @@ mod runtime_regression_tests {
             paper_writer: &LocalCandidatePaperWriter,
             paper_trading_config: &harness.paper,
             simulate_paper_groups: false,
+            enable_paper_simulation: false,
         };
         let error = serve(
             &harness.backend,
@@ -3964,6 +3994,7 @@ mod runtime_regression_tests {
             paper_writer: &LocalCandidatePaperWriter,
             paper_trading_config: &harness.paper,
             simulate_paper_groups: false,
+            enable_paper_simulation: false,
         };
         harness.live.enabled = true;
         let health = ScopeSet::read_only([crate::internal::auth::HEALTH_READ])?;
@@ -4032,6 +4063,7 @@ mod runtime_regression_tests {
             paper_writer: &LocalCandidatePaperWriter,
             paper_trading_config: &harness.paper,
             simulate_paper_groups: false,
+            enable_paper_simulation: false,
         };
         assert_eq!(
             serve_http(
@@ -4059,6 +4091,57 @@ mod runtime_regression_tests {
             return Err(format!("unexpected MCP error: {response}").into());
         }
         Ok(response["result"]["structuredContent"]["data"].clone())
+    }
+
+    #[tokio::test]
+    async fn paper_simulation_requires_the_local_opt_in_and_both_scopes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::internal::auth::{ORDERS_PAPER_SUBMIT, ORDERS_PREVIEW};
+        use crate::internal::mcp::server::{http_summary, stdio_summary};
+        let harness = Harness::new().await?;
+        let name = PAPER_ORDER_SIMULATE_TOOL;
+        let preview = successful_data(
+            harness
+                .call("ibkr_order_preview", single_preview_args("DU1234567"))
+                .await?,
+        )?;
+        let args = json!({"preview_id":preview["preview_id"]});
+        let denied = harness.call(name, args.clone()).await?;
+        assert_eq!(denied["error"]["code"], -32602);
+        assert!(registry::find_local_tool_schema(name).is_none());
+        assert!(
+            !http_summary(&harness.remote)?
+                .tools
+                .iter()
+                .any(|tool| tool == name)
+        );
+        for missing in [ORDERS_PREVIEW, ORDERS_PAPER_SUBMIT] {
+            let scopes = ScopeSet::local_with_paper([missing])?;
+            assert!(registry::paper_simulation_schema(&scopes, true).is_none());
+        }
+
+        let mut runtime = harness.tools();
+        runtime.enable_paper_simulation = true;
+        let listed = handle_stdio_request(
+            &runtime,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .await
+        .ok_or("missing tools")?;
+        let tools = listed["result"]["tools"].as_array().ok_or("tools")?;
+        assert_eq!(tools.iter().filter(|tool| tool["name"] == name).count(), 1);
+        assert_eq!(tools.len(), stdio_summary(runtime.scopes, true).tools.len());
+        let request = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":name,"arguments":args}});
+        let result = successful_data(
+            handle_stdio_request(&runtime, &request)
+                .await
+                .ok_or("simulation")?,
+        )?;
+        assert_eq!(result["simulation"], true);
+        assert_eq!(result["broker_submitted"], false);
+        assert_eq!(result["preview_id"], preview["preview_id"]);
+        Ok(())
     }
 
     #[tokio::test]

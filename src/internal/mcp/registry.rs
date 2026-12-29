@@ -16,14 +16,16 @@ use super::{
             live_order_cancel_schema, live_order_modify_schema, live_order_submit_schema,
         },
         orders_paper::{
-            paper_order_cancel_schema, paper_order_modify_schema, paper_order_submit_schema,
+            paper_order_cancel_schema, paper_order_modify_schema, paper_order_simulate_schema,
+            paper_order_submit_schema,
         },
     },
 };
 use crate::internal::auth::{
     ACCOUNTS_READ, AUDIT_EXPORT, AUDIT_READ, CALENDAR_READ, CURRENCY_READ, FUNDAMENTALS_READ,
-    HEALTH_READ, MARKETDATA_DEPTH_READ, MARKETDATA_READ, NEWS_READ, OPTIONS_READ, ORDERS_READ,
-    PORTFOLIO_READ, POSITIONS_READ, RISK_READ, SCANNER_READ, ScopeSet, TRANSFERS_READ,
+    HEALTH_READ, MARKETDATA_DEPTH_READ, MARKETDATA_READ, NEWS_READ, OPTIONS_READ,
+    ORDERS_PAPER_SUBMIT, ORDERS_PREVIEW, ORDERS_READ, PORTFOLIO_READ, POSITIONS_READ, RISK_READ,
+    SCANNER_READ, ScopeSet, TRANSFERS_READ,
 };
 use crate::internal::domain::{ErrorCode, GatewayError};
 use std::{collections::BTreeMap, sync::OnceLock};
@@ -42,6 +44,7 @@ pub fn validate_tool_arguments(
         .get_or_init(|| {
             local_tool_schemas()
                 .into_iter()
+                .chain([paper_order_simulate_schema()])
                 .map(|tool| {
                     jsonschema::options()
                         .should_validate_formats(true)
@@ -133,10 +136,24 @@ pub fn local_tool_schemas() -> Vec<ToolSchema> {
 /// Returns local MCP tool schemas visible to the provided scope set.
 #[must_use]
 pub fn local_tool_schemas_for_scopes(scopes: &ScopeSet) -> Vec<ToolSchema> {
+    visible_tool_schemas(scopes, false)
+}
+
+/// Keep the demo capability separate from the ordinary SDK and OAuth registry.
+pub(crate) fn visible_tool_schemas(
+    scopes: &ScopeSet,
+    enable_paper_simulation: bool,
+) -> Vec<ToolSchema> {
     local_tool_schemas()
         .into_iter()
         .filter(|tool| scopes.contains(&tool.scope))
+        .chain(paper_simulation_schema(scopes, enable_paper_simulation))
         .collect()
+}
+
+pub(crate) fn paper_simulation_schema(scopes: &ScopeSet, enabled: bool) -> Option<ToolSchema> {
+    (enabled && scopes.contains(ORDERS_PREVIEW) && scopes.contains(ORDERS_PAPER_SUBMIT))
+        .then(paper_order_simulate_schema)
 }
 
 /// Returns the number of local broker tools without cloning schema values.

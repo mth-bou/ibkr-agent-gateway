@@ -6,7 +6,7 @@ use super::tools::{
 };
 use crate::cli::commands::account::parse_account_id;
 use crate::internal::{
-    approval::ApprovalId,
+    approval::{ApprovalId, ApprovalService},
     audit::{
         OrderIdempotencyOperation, OrderIdempotencyRecoveryContext, OrderIdempotencyWorkflow,
         SqliteAuditWriter,
@@ -18,8 +18,8 @@ use crate::internal::{
     config::{OrderPreviewConfig, PaperTradingConfig},
     domain::{
         AccountMode, AssetClass, BrokerOrderId, CurrencyCode, ErrorCode, GatewayError, LocalUserId,
-        Money, OrderContractInput, OrderIntent, OrderIntentId, OrderSide, PreviewOrderType,
-        Quantity, TimeInForce,
+        Money, OrderContractInput, OrderIntent, OrderIntentId, OrderPreviewId, OrderSide,
+        PreviewOrderType, Quantity, TimeInForce,
     },
     mcp::enforce_scope,
     orders::{
@@ -35,6 +35,9 @@ use serde::Serialize;
 use serde_json::Value;
 use std::str::FromStr;
 use time::OffsetDateTime;
+
+#[cfg(test)]
+mod simulation_tests;
 
 /// Server-owned dependencies for preview and paper MCP order handlers.
 pub struct McpOrderWorkflowContext<'a> {
@@ -187,6 +190,82 @@ pub async fn handle_order_preview(
         .append_order_preview(&preview, &validated)
         .await?;
     serde_json::to_value(preview).map_err(output_error)
+}
+
+/// Simulates an existing preview for the opt-in local demo. There is no
+/// broker capability here, and no approval or order is persisted.
+pub(crate) async fn handle_paper_simulation(
+    audit_writer: &SqliteAuditWriter,
+    config: &PaperTradingConfig,
+    scopes: &ScopeSet,
+    args: &Value,
+) -> Result<Value, GatewayError> {
+    enforce_scope(scopes, ORDERS_PREVIEW)?;
+    enforce_scope(scopes, ORDERS_PAPER_SUBMIT)?;
+    if args.as_object().is_none_or(|fields| fields.len() != 1) {
+        return Err(GatewayError::new(
+            ErrorCode::ConfigInvalid,
+            "Paper simulation accepts only preview_id",
+            false,
+            None,
+        ));
+    }
+    let preview_id = OrderPreviewId::parse(arg_string(args, "preview_id")?)?;
+    let record = audit_writer
+        .load_order_preview(&preview_id)
+        .await?
+        .filter(|record| {
+            record.preview.preview_id == preview_id
+                && record.validated_order.preview_id == preview_id
+                && record.preview.validated_order_id == record.validated_order.validated_order_id
+                && record.preview.expires_at > OffsetDateTime::now_utc()
+        })
+        .ok_or_else(|| {
+            GatewayError::new(
+                ErrorCode::PaperApprovalRequired,
+                "Paper simulation requires an existing, unexpired preview",
+                false,
+                Some("Create a fresh preview with ibkr_order_preview".to_string()),
+            )
+        })?;
+    let order = record.validated_order;
+    if !crate::internal::cpapi::orders_write::is_paper_account(&order.account_id) {
+        return Err(GatewayError::new(
+            ErrorCode::PaperTradingDisabled,
+            "Paper simulation requires a DU paper account",
+            false,
+            None,
+        ));
+    }
+
+    // Keep the synthetic approval and idempotency isolated from all durable
+    // workflows. The receipt is deterministic for the lifetime of the preview.
+    let approval = ApprovalService::default().create_approval(
+        preview_id.clone(),
+        order.account_id.clone(),
+        LocalUserId::from_static("local-paper-simulation"),
+        (order.expires_at - OffsetDateTime::now_utc()).whole_seconds(),
+    );
+    let request = PaperSubmitRequest {
+        order,
+        approval,
+        idempotency_key: IdempotencyKey::new(format!("simulation:{}", preview_id.as_uuid()))?,
+        paper_config: config.clone(),
+    };
+    let result = submit_paper_order(
+        request,
+        &LocalCandidatePaperWriter,
+        &mut IdempotencyStore::default(),
+    )
+    .await?;
+    Ok(serde_json::json!({
+        "simulation": true,
+        "broker_submitted": false,
+        "status": "simulated",
+        "preview_id": preview_id,
+        "simulation_id": result.idempotency_key,
+        "estimated_cost": record.preview.estimated_cost,
+    }))
 }
 
 /// Offline simulation helper for `ibkr_paper_order_submit`.
