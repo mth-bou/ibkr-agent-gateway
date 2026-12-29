@@ -120,7 +120,7 @@ impl PaperOrderWriter for ClientPortalPaperWriter {
         self.validate_account(&order.account_id)?;
         let body = build_submit_body(order, idempotency_key)?;
         let path = ["iserver", "account", order.account_id.as_str(), "orders"];
-        let response: Value = self.client.post_json(&path, &body).await?;
+        let response: Value = self.client.post_order(&path, &body).await?;
         let (broker_order_id, broker_status) = interpret_submit_response(&response)?;
         remember_submit(
             &self.client,

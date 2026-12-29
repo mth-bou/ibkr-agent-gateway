@@ -126,6 +126,8 @@ impl ClientPortalClient {
         }
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            // A connect error must describe the first and only dispatch attempt.
+            .retry(reqwest::retry::never())
             .https_only(https)
             .timeout(timeout)
             .connect_timeout(timeout);
@@ -679,14 +681,30 @@ impl ClientPortalClient {
         T: serde::de::DeserializeOwned,
         B: serde::Serialize + ?Sized,
     {
+        let request = self.json_post(path_segments, body)?;
+        self.send_json(request, map_transport_error).await
+    }
+
+    pub(super) async fn post_order(
+        &self,
+        path_segments: &[&str],
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, GatewayError> {
+        let request = self.json_post(path_segments, body)?;
+        self.send_json(request, map_order_send_error).await
+    }
+
+    fn json_post<B: serde::Serialize + ?Sized>(
+        &self,
+        path_segments: &[&str],
+        body: &B,
+    ) -> Result<reqwest::RequestBuilder, GatewayError> {
         let url = self.endpoint(path_segments, &[])?;
-        let request = self
+        Ok(self
             .http
             .post(url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::ACCEPT, "application/json")
-            .json(body);
-        self.send_json(request).await
+            .json(body))
     }
 
     /// Deletes a path and decodes the JSON response.
@@ -699,7 +717,7 @@ impl ClientPortalClient {
             .http
             .delete(url)
             .header(reqwest::header::ACCEPT, "application/json");
-        self.send_json(request).await
+        self.send_json(request, map_order_send_error).await
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(
@@ -717,14 +735,15 @@ impl ClientPortalClient {
         url: Url,
     ) -> Result<T, GatewayError> {
         let request = self.http.get(url);
-        self.send_json(request).await
+        self.send_json(request, map_transport_error).await
     }
 
     async fn send_json<T: serde::de::DeserializeOwned>(
         &self,
         request: reqwest::RequestBuilder,
+        on_send_error: fn(reqwest::Error) -> GatewayError,
     ) -> Result<T, GatewayError> {
-        let mut response = request.send().await.map_err(map_transport_error)?;
+        let mut response = request.send().await.map_err(on_send_error)?;
         if !response.status().is_success() {
             return Err(map_status_error(response.status()));
         }
@@ -837,6 +856,18 @@ fn invalid_endpoint() -> GatewayError {
         false,
         Some("Use valid broker identifiers and base URL".to_string()),
     )
+}
+
+fn map_order_send_error(error: reqwest::Error) -> GatewayError {
+    if error.is_connect() && !error.is_timeout() {
+        return GatewayError::new(
+            ErrorCode::BrokerRequestNotSent,
+            "Client Portal connection failed before sending the order request",
+            true,
+            Some("Check Client Portal connectivity before retrying".into()),
+        );
+    }
+    map_transport_error(error)
 }
 
 fn map_transport_error(_error: reqwest::Error) -> GatewayError {

@@ -80,8 +80,8 @@ pub(super) async fn modify_ticket(
             return Err(error);
         }
     };
-    let response: Value = client
-        .post_json(
+    let response = client
+        .post_order(
             &[
                 "iserver",
                 "account",
@@ -91,7 +91,13 @@ pub(super) async fn modify_ticket(
             ],
             &body,
         )
-        .await?;
+        .await;
+    if matches!(&response, Err(e) if e.code == ErrorCode::BrokerRequestNotSent) {
+        store
+            .finish_broker_ticket(client.ticket_namespace(), broker_order_id, &ticket)
+            .await?;
+    }
+    let response = response?;
     let object = match &response {
         Value::Array(values) if values.len() == 1 => values[0].as_object(),
         Value::Object(object) => Some(object),

@@ -1585,6 +1585,7 @@ pub fn exit_code(error: &crate::internal::domain::GatewayError) -> i32 {
         | crate::internal::domain::ErrorCode::AuditChainInvalid => 2,
         crate::internal::domain::ErrorCode::BrokerSessionRequired
         | crate::internal::domain::ErrorCode::BrokerSessionExpired
+        | crate::internal::domain::ErrorCode::BrokerRequestNotSent
         | crate::internal::domain::ErrorCode::BrokerBackendUnavailable => 3,
         crate::internal::domain::ErrorCode::AuthMissingScope
         | crate::internal::domain::ErrorCode::AuthTokenMissing

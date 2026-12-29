@@ -147,3 +147,33 @@ async fn ambiguous_submit_allows_independent_cancel_but_keeps_live_exposure_lock
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn refused_connection_allows_same_key_retry_but_http_failure_does_not()
+-> Result<(), Box<dyn std::error::Error>> {
+    let audit =
+        SqliteAuditWriter::connect("sqlite::memory:", Arc::new(AuditHmacKey::ephemeral()?)).await?;
+    let key = "cancel-during-outage";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/", listener.local_addr()?).parse()?;
+    drop(listener);
+    let refused = send_cancel(&audit, url, key).await;
+    assert_eq!(
+        refused.err().map(|e| e.code),
+        Some(ErrorCode::BrokerRequestNotSent)
+    );
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(400))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for _ in 0..2 {
+        let failure = send_cancel(&audit, server.uri().parse()?, key).await;
+        assert_eq!(
+            failure.err().map(|e| e.code),
+            Some(ErrorCode::BrokerBackendUnavailable)
+        );
+    }
+    Ok(())
+}
