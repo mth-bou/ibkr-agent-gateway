@@ -45,12 +45,15 @@ pub struct SqliteAuditWriter {
 
 /// Persisted order preview bound to the validated order it authorized.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct OrderPreviewRecord {
+pub struct OrderPreviewRecord<Estimate = Option<Money>> {
     /// Legacy records without an environment remain readable for inspection and replay.
     #[serde(default)]
     pub account_mode: Option<AccountMode>,
     /// Non-executable preview returned to the operator.
-    pub preview: OrderPreview,
+    pub preview: OrderPreview<Estimate>,
+    /// Resolved trading currency, including for orders with no local cost estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_currency: Option<CurrencyCode>,
     /// Validated order candidate that must match approval at submit time.
     pub validated_order: ValidatedOrder,
 }
@@ -613,9 +616,9 @@ impl SqliteAuditWriter {
     }
 
     /// Persists a paper preview. Use an explicit mode for live candidates.
-    pub async fn append_order_preview(
+    pub async fn append_order_preview<T: Clone + Serialize + Into<Option<Money>>>(
         &self,
-        preview: &OrderPreview,
+        preview: &OrderPreview<T>,
         validated_order: &ValidatedOrder,
     ) -> Result<(), GatewayError> {
         self.append_order_preview_for_mode(preview, validated_order, AccountMode::Paper)
@@ -623,11 +626,22 @@ impl SqliteAuditWriter {
     }
 
     /// Binds the preview to the account mode used during risk evaluation.
-    pub async fn append_order_preview_for_mode(
+    pub async fn append_order_preview_for_mode<T: Clone + Serialize + Into<Option<Money>>>(
         &self,
-        preview: &OrderPreview,
+        preview: &OrderPreview<T>,
         validated_order: &ValidatedOrder,
         account_mode: AccountMode,
+    ) -> Result<(), GatewayError> {
+        self.append_resolved_order_preview(preview, validated_order, account_mode, None)
+            .await
+    }
+
+    pub(crate) async fn append_resolved_order_preview<T: Clone + Serialize>(
+        &self,
+        preview: &OrderPreview<T>,
+        validated_order: &ValidatedOrder,
+        account_mode: AccountMode,
+        contract_currency: Option<CurrencyCode>,
     ) -> Result<(), GatewayError> {
         if account_mode == AccountMode::Unknown {
             return Err(GatewayError::new(
@@ -650,6 +664,7 @@ impl SqliteAuditWriter {
 
         let record = OrderPreviewRecord {
             account_mode: Some(account_mode),
+            contract_currency,
             preview: preview.clone(),
             validated_order: validated_order.clone(),
         };

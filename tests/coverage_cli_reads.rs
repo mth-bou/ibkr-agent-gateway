@@ -172,16 +172,23 @@ async fn preview_parsing_and_approval_expiry_fail_before_creating_approval_recor
     use commands::orders_preview::{PreviewRequest, preview};
     let audit = writer().await?;
     let backend = fake();
-    let request = |side, quantity, limit_price, currency, enable_preview| PreviewRequest {
-        account: "DU1234567",
-        symbol: "AAPL",
-        side,
-        quantity,
-        limit_price,
-        currency,
-        time_in_force: "day",
-        enable_preview,
-    };
+    let request =
+        |side: &str, quantity: &str, limit_price: &str, currency: &str, enable_preview| {
+            PreviewRequest {
+                account: "DU1234567".into(),
+                symbol: "AAPL".into(),
+                side: side.into(),
+                quantity: quantity.into(),
+                order_type: "limit".into(),
+                limit_price: Some(limit_price.into()),
+                stop_price: None,
+                trailing_amount: None,
+                trailing_percent: None,
+                currency: currency.into(),
+                time_in_force: "day".into(),
+                enable_preview,
+            }
+        };
     for args in [
         request("buy", "1", "100", "USD", false),
         request("buy", "NaN", "100", "USD", true),
@@ -190,12 +197,12 @@ async fn preview_parsing_and_approval_expiry_fail_before_creating_approval_recor
         request("hold", "1", "100", "USD", true),
         request("buy", "0", "100", "USD", true),
     ] {
-        assert!(preview(&audit, &backend, args, true).await.is_err());
+        assert!(preview(&audit, &backend, &args, true).await.is_err());
     }
     preview(
         &audit,
         &backend,
-        request("sell", "1", "100", "USD", true),
+        &request("sell", "1", "100", "USD", true),
         false,
     )
     .await?;

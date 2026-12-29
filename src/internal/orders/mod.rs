@@ -70,7 +70,7 @@ pub use paper_writer::{
     PaperSubmitReceipt, RefusingPaperWriter,
 };
 pub(crate) use pending::handle_pending_order_error;
-pub use preview::create_order_preview;
+pub use preview::{create_order_preview, create_order_preview_with_optional_cost};
 pub use reconciler::{LiveOrderReconciliationReport, reconcile_live_orders_once};
 pub use recovery::{OrderIdempotencyRecoveryReport, recover_pending_order_idempotency};
 pub use validated_order::build_validated_order;

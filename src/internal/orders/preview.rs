@@ -8,7 +8,7 @@ use crate::internal::{
         AccountMode, AuditEventId, ErrorCode, GatewayError, Money, OrderContractInput, OrderIntent,
         OrderPreview, PreviewOrderType, ValidatedOrder,
     },
-    risk::{RiskDecision, RiskPolicy, validate_order_intent},
+    risk::{RiskDecision, RiskPolicy, validate::validate_trailing_offset, validate_order_intent},
 };
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -43,7 +43,7 @@ pub(crate) async fn preview_single(
     backend: &dyn IbkrBackend,
     audit: &SqliteAuditWriter,
     intent: &OrderIntent,
-) -> Result<AccountPreview<OrderPreview>, GatewayError> {
+) -> Result<AccountPreview<OrderPreview<Option<Money>>>, GatewayError> {
     let warnings = preview_warnings(intent)?;
     let query = match &intent.contract {
         OrderContractInput::Query { symbol, .. } => symbol.as_str(),
@@ -56,9 +56,14 @@ pub(crate) async fn preview_single(
         warnings,
         OrderPreviewConfig::default().preview_expiration_seconds,
     )?;
-    let preview = create_order_preview(&order, AuditEventId::new(), None, None)?;
+    let preview = create_order_preview_with_optional_cost(&order, AuditEventId::new())?;
     audit
-        .append_order_preview_for_mode(&preview, &order, intent.account_mode)
+        .append_resolved_order_preview(
+            &preview,
+            &order,
+            intent.account_mode,
+            Some(contract.currency),
+        )
         .await?;
     Ok(AccountPreview {
         account_mode: intent.account_mode,
@@ -66,13 +71,53 @@ pub(crate) async fn preview_single(
     })
 }
 
-/// Creates a preview result without calling broker submit/cancel endpoints.
+/// Previews a single order without treating a trailing offset as an execution price.
+pub fn create_order_preview_with_optional_cost(
+    order: &ValidatedOrder,
+    audit_event_id: AuditEventId,
+) -> Result<OrderPreview<Option<Money>>, GatewayError> {
+    let estimated_cost = if order.order_type == PreviewOrderType::TrailingStop {
+        validate_trailing_offset(order.trailing_amount.as_ref(), order.trailing_percent)?;
+        if order.quantity.value <= Decimal::ZERO
+            || order.limit_price.is_some()
+            || order
+                .stop_price
+                .as_ref()
+                .is_some_and(|price| price.amount <= Decimal::ZERO)
+        {
+            return Err(invalid_preview_values());
+        }
+        None
+    } else {
+        Some(estimate_cost(order)?)
+    };
+    let mut preview = build_preview(order, audit_event_id, estimated_cost, None, None);
+    if preview.estimated_cost.is_none() {
+        preview
+            .warnings
+            .push("A trailing offset cannot determine the execution price or cost".into());
+    }
+    Ok(preview)
+}
+
+/// Creates a priced preview. For trailing stops, use [`create_order_preview_with_optional_cost`]
+/// to distinguish a trailing distance from an estimated cost.
 pub fn create_order_preview(
     order: &ValidatedOrder,
     audit_event_id: AuditEventId,
     estimated_commission: Option<Money>,
     margin_impact: Option<Money>,
 ) -> Result<OrderPreview, GatewayError> {
+    Ok(build_preview(
+        order,
+        audit_event_id,
+        estimate_cost(order)?,
+        estimated_commission,
+        margin_impact,
+    ))
+}
+
+fn estimate_cost(order: &ValidatedOrder) -> Result<Money, GatewayError> {
     let price_basis = preview_price_basis(order)?;
 
     if price_basis.amount <= Decimal::ZERO || order.quantity.value <= Decimal::ZERO {
@@ -82,12 +127,20 @@ pub fn create_order_preview(
         .amount
         .checked_mul(order.quantity.value)
         .ok_or_else(invalid_preview_values)?;
-    let estimated_cost = Money {
+    Ok(Money {
         amount,
         currency: price_basis.currency.clone(),
-    };
+    })
+}
 
-    Ok(OrderPreview {
+fn build_preview<T>(
+    order: &ValidatedOrder,
+    audit_event_id: AuditEventId,
+    estimated_cost: T,
+    estimated_commission: Option<Money>,
+    margin_impact: Option<Money>,
+) -> OrderPreview<T> {
+    OrderPreview {
         preview_id: order.preview_id.clone(),
         validated_order_id: order.validated_order_id.clone(),
         estimated_cost,
@@ -96,7 +149,7 @@ pub fn create_order_preview(
         warnings: order.warnings.clone(),
         expires_at: order.expires_at,
         audit_event_id,
-    })
+    }
 }
 
 fn preview_price_basis(order: &ValidatedOrder) -> Result<&Money, GatewayError> {

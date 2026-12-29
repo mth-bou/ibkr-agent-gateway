@@ -2,7 +2,7 @@
 
 use super::checks::run_risk_checks;
 use super::policy::{RiskDecision, RiskPolicy};
-use crate::internal::domain::{ErrorCode, GatewayError, OrderIntent, PreviewOrderType};
+use crate::internal::domain::{ErrorCode, GatewayError, Money, OrderIntent, PreviewOrderType};
 use rust_decimal::Decimal;
 
 /// Validates typed intent shape and then runs deterministic policy checks.
@@ -38,36 +38,6 @@ pub fn validate_order_intent(
             Some("Provide stop and limit prices".to_string()),
         ));
     }
-    if matches!(intent.order_type, PreviewOrderType::TrailingStop) {
-        match (&intent.trailing_amount, intent.trailing_percent) {
-            (Some(_), Some(_)) | (None, None) => {
-                return Err(GatewayError::new(
-                    ErrorCode::OrderValidationFailed,
-                    "Trailing stop preview requires exactly one trailing amount or percent",
-                    false,
-                    Some("Provide one trailing offset".to_string()),
-                ));
-            }
-            (Some(amount), None) if amount.amount <= Decimal::ZERO => {
-                return Err(GatewayError::new(
-                    ErrorCode::OrderValidationFailed,
-                    "Trailing amount must be positive",
-                    false,
-                    Some("Use a positive trailing amount".to_string()),
-                ));
-            }
-            (None, Some(percent)) if percent <= Decimal::ZERO || percent >= Decimal::from(100) => {
-                return Err(GatewayError::new(
-                    ErrorCode::OrderValidationFailed,
-                    "Trailing percent must be greater than zero and less than 100",
-                    false,
-                    Some("Use a positive trailing percent".to_string()),
-                ));
-            }
-            _ => {}
-        }
-    }
-
     Ok(run_risk_checks(intent, policy))
 }
 
@@ -80,6 +50,16 @@ pub(crate) fn validate_financial_values(intent: &OrderIntent) -> Result<(), Gate
         return Err(financial_error(
             "Stop and trailing stop orders cannot have a limit price",
         ));
+    }
+    if intent.order_type != PreviewOrderType::TrailingStop
+        && (intent.trailing_amount.is_some() || intent.trailing_percent.is_some())
+    {
+        return Err(financial_error(
+            "Trailing offsets require a trailing stop order",
+        ));
+    }
+    if intent.order_type == PreviewOrderType::Limit && intent.stop_price.is_some() {
+        return Err(financial_error("A limit order cannot have a stop price"));
     }
     let mut currency = None;
     if let crate::internal::domain::OrderContractInput::Query {
@@ -111,15 +91,25 @@ pub(crate) fn validate_financial_values(intent: &OrderIntent) -> Result<(), Gate
             return Err(financial_error("Order notional exceeds decimal precision"));
         }
     }
-    if intent
-        .trailing_percent
-        .is_some_and(|percent| percent <= Decimal::ZERO || percent >= Decimal::from(100))
-    {
-        return Err(financial_error(
-            "Trailing percent must be greater than zero and less than 100",
-        ));
+    if intent.order_type == PreviewOrderType::TrailingStop {
+        validate_trailing_offset(intent.trailing_amount.as_ref(), intent.trailing_percent)?;
     }
     Ok(())
+}
+
+pub(crate) fn validate_trailing_offset(
+    amount: Option<&Money>,
+    percent: Option<Decimal>,
+) -> Result<(), GatewayError> {
+    match (amount, percent) {
+        (Some(amount), None) if amount.amount > Decimal::ZERO => Ok(()),
+        (None, Some(percent)) if percent > Decimal::ZERO && percent < Decimal::ONE_HUNDRED => {
+            Ok(())
+        }
+        _ => Err(financial_error(
+            "Provide one positive trailing amount or a percentage strictly between 0 and 100",
+        )),
+    }
 }
 
 fn financial_error(message: &str) -> GatewayError {

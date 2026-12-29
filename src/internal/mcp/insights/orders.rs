@@ -3,7 +3,7 @@ use crate::internal::{
     audit::SqliteAuditWriter,
     backend::{IbkrBackend, account_context::preview_account_mode},
     domain::{AccountId, BrokerBackendKind, ErrorCode, GatewayError, OrderPreviewId},
-    orders::create_order_preview,
+    orders::create_order_preview_with_optional_cost,
 };
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -35,7 +35,8 @@ pub(crate) async fn impact(
     if &order.account_id != account
         || order.preview_id != id
         || order.expires_at <= OffsetDateTime::now_utc()
-        || create_order_preview(order, preview.audit_event_id.clone(), None, None)? != *preview
+        || create_order_preview_with_optional_cost(order, preview.audit_event_id.clone())?
+            != *preview
     {
         return Err(unavailable());
     }
@@ -64,9 +65,12 @@ pub(crate) async fn impact(
     })?;
     // Use the ordinary quote path to preserve configured market data policy.
     let snapshot = backend.market_snapshot(&order.contract_id).await?;
-    if snapshot.contract_id != order.contract_id
-        || snapshot.currency != preview.estimated_cost.currency
-    {
+    let currency = preview
+        .estimated_cost
+        .as_ref()
+        .map(|cost| &cost.currency)
+        .or(record.contract_currency.as_ref());
+    if snapshot.contract_id != order.contract_id || Some(&snapshot.currency) != currency {
         return Err(unavailable());
     }
     result["broker_estimate"] = client.order_impact(order).await?;

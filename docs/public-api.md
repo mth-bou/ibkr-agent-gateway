@@ -97,6 +97,10 @@ the database and keep credentials and raw account identifiers out of logs.
 
 ### `orders`
 
+- Use `create_order_preview_with_optional_cost` for orders that may lack a
+  fixed price. It returns `OrderPreview<Option<Money>>`, with `None` for both
+  trailing amounts and percentages. SQLite preview reads also use this shape.
+  The original `create_order_preview` returns the priced `OrderPreview<Money>`.
 - `RiskPolicy` evaluates [preview rules](order-preview.md#risk-policy).
   A `*_NOT_EVALUATED` warning means the evaluator lacked context for a check.
 - `ApprovalPurpose` binds a decision to paper, a new live order, a specific

@@ -22,6 +22,16 @@ Use `--time-in-force gtc` to prepare a good-till-cancelled order. The
 default is `day`. Both values apply to the broker order after submission.
 Preview and approval expiry still apply.
 
+Choose `--order-type limit` (default), `stop`, `stop-limit` or `trailing-stop`.
+Use the [price fields](#mcp) below with hyphens in CLI flags. For example,
+the following preview uses a 2.5% trail.
+
+```bash
+ibkr-agent orders preview --account DU1234567 --enable-preview \
+  --symbol AAPL --side sell --quantity 1 --order-type trailing-stop \
+  --trailing-percent 2.5 --time-in-force gtc --json
+```
+
 ## Account mode
 
 Exactly one visible account must match the requested ID. Its reported mode
@@ -58,6 +68,10 @@ of the target order.
 | `stop` | `stop_price` |
 | `stop_limit` | Both `limit_price` and `stop_price` |
 | `trailing_stop` | One positive `trailing_amount` or a `trailing_percent` strictly between 0 and 100 |
+
+Trailing previews return `estimated_cost: null` with a warning because an
+offset alone cannot determine execution cost. A stop or trailing stop cannot
+include `limit_price`. Use `stop_limit` to specify a limit.
 
 ### Estimate order impact
 

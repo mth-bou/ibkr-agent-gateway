@@ -85,7 +85,8 @@ async fn demo_has_no_synthetic_fees_or_margin_and_binds_the_preview_to_its_owner
     let missing = OrderPreviewId::new().as_uuid().to_string();
     order.preview_id = OrderPreviewId::new();
     order.expires_at = OffsetDateTime::now_utc() - time::Duration::minutes(1);
-    let expired = create_order_preview(&order, AuditEventId::new(), None, None)?;
+    let expired =
+        crate::internal::orders::create_order_preview(&order, AuditEventId::new(), None, None)?;
     audit.append_order_preview(&expired, &order).await?;
     let old = order.preview_id.as_uuid().to_string();
     for (account, key) in [
@@ -100,6 +101,32 @@ async fn demo_has_no_synthetic_fees_or_margin_and_binds_the_preview_to_its_owner
         assert_eq!(err.code, ErrorCode::OrderValidationFailed);
         assert!(!err.message.contains("DU"));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn trailing_impact_keeps_the_bound_currency_without_inventing_a_cost() -> Test {
+    let audit = db().await?;
+    let account = AccountId::from_static("DU1234567");
+    let preview = handle_order_preview(
+        &McpOrderWorkflowContext {
+            backend: &demo(),
+            audit_writer: &audit,
+        },
+        &ScopeSet::local_with_paper([ORDERS_PREVIEW])?,
+        &json!({"account_id":account,"symbol":"AAPL","side":"sell","quantity":"2",
+            "order_type":"trailing_stop","trailing_percent":"2.5","time_in_force":"gtc"}),
+    )
+    .await?;
+    let id = preview["preview_id"].as_str().ok_or("preview")?;
+    let stored = audit
+        .load_order_preview(&OrderPreviewId::parse(id)?)
+        .await?
+        .ok_or("stored")?;
+    assert_eq!(json!(stored.contract_currency), "USD");
+    let report = impact(&demo(), &audit, &account, id).await?;
+    assert_eq!(report.get("local_estimated_cost"), Some(&Value::Null));
+    assert_eq!(report["broker_submitted"], false);
     Ok(())
 }
 

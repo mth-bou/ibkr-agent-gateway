@@ -221,13 +221,13 @@ pub struct ValidatedOrder {
 
 /// Non-executable order preview result.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct OrderPreview {
+pub struct OrderPreview<Estimate = Money> {
     /// Preview id.
     pub preview_id: OrderPreviewId,
     /// Source validated order id.
     pub validated_order_id: ValidatedOrderId,
-    /// Estimated cost.
-    pub estimated_cost: Money,
+    /// An optional estimate can represent orders with no fixed reference price.
+    pub estimated_cost: Estimate,
     /// Estimated commission.
     pub estimated_commission: Option<Money>,
     /// Estimated margin impact.

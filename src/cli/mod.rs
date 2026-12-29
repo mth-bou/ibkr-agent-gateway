@@ -343,32 +343,7 @@ pub enum OrdersCommand {
         broker_order_id: String,
     },
     /// Create a non-executable order preview.
-    Preview {
-        /// Account id.
-        #[arg(long)]
-        account: String,
-        /// Symbol.
-        #[arg(long)]
-        symbol: String,
-        /// Side.
-        #[arg(long)]
-        side: String,
-        /// Quantity.
-        #[arg(long)]
-        quantity: String,
-        /// Limit price.
-        #[arg(long)]
-        limit_price: String,
-        /// Currency.
-        #[arg(long, default_value = "USD")]
-        currency: String,
-        /// Broker time in force after submission. Preview expiry is unchanged.
-        #[arg(long, default_value = "day", value_parser = ["day", "gtc"])]
-        time_in_force: String,
-        /// Explicitly enable preview for this local command.
-        #[arg(long, default_value_t = false)]
-        enable_preview: bool,
-    },
+    Preview(Box<commands::orders_preview::PreviewRequest>),
     /// Submit a paper order candidate when explicitly enabled.
     Submit {
         /// Account id.
@@ -1000,31 +975,12 @@ async fn execute_command(cli: &Cli, runtime: &CliRuntime) -> Result<(), GatewayE
                 .await
         }
         Command::Orders {
-            command:
-                OrdersCommand::Preview {
-                    account,
-                    symbol,
-                    side,
-                    quantity,
-                    limit_price,
-                    currency,
-                    time_in_force,
-                    enable_preview,
-                },
+            command: OrdersCommand::Preview(request),
         } => {
             commands::orders_preview::preview(
                 &runtime.audit_writer,
                 runtime.backend.as_ref(),
-                commands::orders_preview::PreviewRequest {
-                    account,
-                    symbol,
-                    side,
-                    quantity,
-                    limit_price,
-                    currency,
-                    time_in_force,
-                    enable_preview: *enable_preview,
-                },
+                request,
                 cli.json,
             )
             .await
@@ -1489,12 +1445,12 @@ fn command_audit_metadata(command: &Command) -> Option<CommandAuditMetadata<'_>>
             Some(account),
         )),
         Command::Orders {
-            command: OrdersCommand::Preview { account, .. },
+            command: OrdersCommand::Preview(request),
         } => Some(meta(
             "ibkr_order_preview",
             ORDERS_PREVIEW,
             AuditEventType::OrderPreviewCreated,
-            Some(account),
+            Some(&request.account),
         )),
         Command::Orders {
             command: OrdersCommand::Submit { account, .. },
