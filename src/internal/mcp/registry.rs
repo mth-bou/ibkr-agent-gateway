@@ -8,8 +8,8 @@ use super::{
     tools::{
         approvals::approvals_create_schema,
         order_groups::{
-            bracket_order_preview_schema, live_bracket_order_submit_schema,
-            paper_bracket_order_submit_schema,
+            PAPER_BRACKET_ORDER_SUBMIT_TOOL, bracket_order_preview_schema,
+            live_bracket_order_submit_schema, paper_bracket_order_submit_schema,
         },
         order_preview::order_preview_schema,
         orders_live::{
@@ -172,17 +172,26 @@ pub fn local_tool_schemas() -> Vec<ToolSchema> {
 /// Returns local MCP tool schemas visible to the provided scope set.
 #[must_use]
 pub fn local_tool_schemas_for_scopes(scopes: &ScopeSet) -> Vec<ToolSchema> {
-    visible_tool_schemas(scopes, false)
+    transport_tool_schemas(scopes, false, true)
 }
 
-/// Keep the demo capability separate from the ordinary SDK and OAuth registry.
 pub(crate) fn visible_tool_schemas(
     scopes: &ScopeSet,
     enable_paper_simulation: bool,
 ) -> Vec<ToolSchema> {
+    transport_tool_schemas(scopes, enable_paper_simulation, true)
+}
+
+/// Filter discovery only. Direct calls still run the writer's capability checks.
+pub(crate) fn transport_tool_schemas(
+    scopes: &ScopeSet,
+    enable_paper_simulation: bool,
+    simulate_paper_groups: bool,
+) -> Vec<ToolSchema> {
     local_tool_schemas()
         .into_iter()
         .filter(|tool| scopes.contains(&tool.scope))
+        .filter(|tool| simulate_paper_groups || tool.name != PAPER_BRACKET_ORDER_SUBMIT_TOOL)
         .chain(paper_simulation_schema(scopes, enable_paper_simulation))
         .collect()
 }

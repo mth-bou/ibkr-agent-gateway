@@ -112,7 +112,11 @@ pub async fn serve(
     let summary = match options.transport {
         "stdio" => {
             if options.describe {
-                crate::internal::mcp::server::stdio_summary(scopes, options.enable_paper_simulation)
+                crate::internal::mcp::server::stdio_summary(
+                    scopes,
+                    options.enable_paper_simulation,
+                    options.simulate_paper_groups,
+                )
             } else {
                 crate::cli::runtime::recover_orders(audit_writer, backend).await?;
                 return serve_stdio(
@@ -146,7 +150,7 @@ pub async fn serve(
             let mut config = options.remote_mcp_config.clone();
             config.bind_address = options.bind.to_string();
             if options.describe {
-                crate::internal::mcp::server::http_summary(&config)?
+                crate::internal::mcp::server::http_summary(&config, options.simulate_paper_groups)?
             } else {
                 crate::cli::runtime::recover_orders(audit_writer, backend).await?;
                 return serve_http(
@@ -1150,7 +1154,7 @@ async fn handle_stdio_request(runtime: &StdioToolRuntime<'_>, request: &Value) -
         "tools/list" => Some(jsonrpc_result(
             id,
             json!({
-                "tools": registry::visible_tool_schemas(runtime.scopes, runtime.enable_paper_simulation)
+                "tools": registry::transport_tool_schemas(runtime.scopes, runtime.enable_paper_simulation, runtime.simulate_paper_groups)
                     .into_iter()
                     .map(crate::internal::mcp::ToolSchema::discovery_entry)
                     .collect::<Vec<_>>()
@@ -3963,6 +3967,58 @@ mod runtime_regression_tests {
     }
 
     #[tokio::test]
+    async fn both_transports_list_paper_bracket_submission_only_for_local_candidates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::internal::auth::ORDERS_PAPER_SUBMIT;
+        use crate::internal::mcp::server::{http_summary, stdio_summary};
+        let mut harness = Harness::new().await?;
+        harness.scopes = ScopeSet::local_with_paper([ORDERS_PAPER_SUBMIT])?;
+        harness.remote.allowed_scopes = vec![ORDERS_PAPER_SUBMIT.to_string()];
+        let cache = cached_keys(&harness)?;
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        for simulate_groups in [false, true] {
+            let mut stdio = harness.tools();
+            stdio.simulate_paper_groups = simulate_groups;
+            let mut http = harness.http()?;
+            http.simulate_paper_groups = simulate_groups;
+            let response = handle_http_request(
+                &http,
+                &cache,
+                http_request("/mcp", signed_headers(json!({}))?, request.clone())?,
+            )
+            .await;
+            assert_eq!(response.status, 200);
+            let mut expected = vec!["ibkr_paper_order_submit"];
+            if simulate_groups {
+                expected.push("ibkr_paper_bracket_order_submit");
+            }
+            assert_eq!(
+                stdio_summary(&harness.scopes, false, simulate_groups).tools,
+                expected
+            );
+            assert_eq!(
+                http_summary(&harness.remote, simulate_groups)?.tools,
+                expected
+            );
+            for listing in [
+                handle_stdio_request(&stdio, &request)
+                    .await
+                    .ok_or("stdio listing")?,
+                response_body(&response)?,
+            ] {
+                let listed = listing["result"]["tools"]
+                    .as_array()
+                    .ok_or("tools")?
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect::<Vec<_>>();
+                assert_eq!(listed, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn transport_descriptions_use_the_same_scopes_and_order_as_discovery()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::internal::{
@@ -3986,14 +4042,14 @@ mod runtime_regression_tests {
             .collect::<Vec<_>>();
         assert_eq!(listed.len(), 2);
         for summary in [
-            stdio_summary(&harness.scopes, false),
-            http_summary(&harness.remote)?,
+            stdio_summary(&harness.scopes, false, true),
+            http_summary(&harness.remote, true)?,
         ] {
             assert_eq!(json!(summary.tools), json!(listed));
             assert!(summary.status.contains(" 2 "));
         }
         assert!(
-            http_summary(&harness.remote)?
+            http_summary(&harness.remote, true)?
                 .status
                 .contains("OAuth scopes")
         );
@@ -4217,7 +4273,7 @@ mod runtime_regression_tests {
         assert_eq!(denied["error"]["code"], -32602);
         assert!(registry::find_local_tool_schema(name).is_none());
         assert!(
-            !http_summary(&harness.remote)?
+            !http_summary(&harness.remote, true)?
                 .tools
                 .iter()
                 .any(|tool| tool == name)
@@ -4237,7 +4293,10 @@ mod runtime_regression_tests {
         .ok_or("missing tools")?;
         let tools = listed["result"]["tools"].as_array().ok_or("tools")?;
         assert_eq!(tools.iter().filter(|tool| tool["name"] == name).count(), 1);
-        assert_eq!(tools.len(), stdio_summary(runtime.scopes, true).tools.len());
+        assert_eq!(
+            tools.len(),
+            stdio_summary(runtime.scopes, true, true).tools.len()
+        );
         let request = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
             "params":{"name":name,"arguments":args}});
         let result = successful_data(
